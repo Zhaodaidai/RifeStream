@@ -32,7 +32,6 @@ class SessionTests(unittest.TestCase):
         self.patches.enter_context(patch.object(stream, 'WORKER_SESSION_ID', None))
         self.patches.enter_context(patch.object(webui, 'PLAYBACK', webui.Playback()))
         self.patches.enter_context(patch.object(webui, 'STREAM_PROCESS', None))
-        self.patches.enter_context(patch.object(webui, 'HLS_PLAYLIST', self.manifest))
         self.patches.enter_context(patch.object(webui, 'WEBUI_LOG_FILE', self.root/'web.log'))
         self.playlist = webui.Playlist(self.root/'playlist.json')
         self.items = self.playlist.add_sources(['https://example.com/one', 'https://example.com/two'])
@@ -84,7 +83,7 @@ class SessionTests(unittest.TestCase):
         before = {p:p.read_bytes() for p in (self.pid,self.status,self.store.path,self.manifest,segment)}
         with patch.object(stream,'WORKER_SESSION_ID',old):
             self.assertFalse(stream.write_stream_status(self.source(), 88))
-            stream.release_stream_files(self.manifest,failed=True)
+            stream.release_stream_files(failed=True)
         self.assertEqual(before, {p:p.read_bytes() for p in before})
 
     def source(self):
@@ -95,7 +94,7 @@ class SessionTests(unittest.TestCase):
         self.manifest.write_text('complete')
         with patch.object(stream,'WORKER_SESSION_ID',session):
             self.assertTrue(stream.write_stream_status(self.source(),12))
-            stream.release_stream_files(self.manifest,failed=False)
+            stream.release_stream_files(failed=False)
         self.assertEqual(self.store.read()['state'],'finished')
         self.assertFalse(self.pid.exists());self.assertFalse(self.status.exists())
         self.assertEqual(self.manifest.read_text(),'complete')
@@ -104,9 +103,9 @@ class SessionTests(unittest.TestCase):
         session = self.reserve(pid=os.getpid())
         self.manifest.write_text('partial');(self.root/'seg0.ts').write_bytes(b'x')
         with patch.object(stream,'WORKER_SESSION_ID',session):
-            stream.release_stream_files(self.manifest,failed=True)
+            stream.release_stream_files(failed=True)
         self.assertEqual(self.store.read()['state'],'failed')
-        self.assertFalse(self.manifest.exists());self.assertFalse((self.root/'seg0.ts').exists())
+        self.assertEqual(self.manifest.read_text(), 'partial')
 
     def test_old_status_ignored_even_with_identical_timestamp(self):
         new = self.reserve()
@@ -124,7 +123,7 @@ class SessionTests(unittest.TestCase):
         self.store.publish(session,12345,dict(duration=200,start=12,started_at=100))
         payload=webui.playback_snapshot(True,now=110)
         self.assertEqual(payload['duration'],200)
-        self.assertEqual(payload['position'],22)
+        self.assertEqual(payload['position'],12)
         self.assertEqual(payload['playback_id'],100)
         status=json.loads(self.status.read_text());status['pid']=99;atomic_json(self.status,status)
         self.assertIsNone(webui.read_stream_status())
@@ -157,16 +156,6 @@ class SessionTests(unittest.TestCase):
         self.assertIn('[session=old] Error: old',log)
         self.assertIn(f'[session={session}] Error: current',log)
 
-    def test_external_successor_manifest_is_not_loaded_as_old_item(self):
-        old=self.reserve(self.items[0].id)
-        self.store.invalidate(old)
-        self.reserve(self.items[1].id,pid=222)
-        webui.PLAYBACK.session_id=old
-        webui.PLAYBACK.duration=200
-        with patch.object(webui,'hls_ready',return_value=True):
-            payload=webui.playback_snapshot(False,now=110)
-        self.assertFalse(payload['hls_ready'])
-        self.assertFalse(payload['seekable'])
 
     def test_external_successor_blocks_old_error_and_old_stop(self):
         old=self.reserve()
@@ -218,7 +207,9 @@ class SessionTests(unittest.TestCase):
         failures=[]
         def reader():
             for _ in range(100):
-                try:json.loads(self.status.read_bytes())
+                try:
+                    value = webui.read_file_json(self.status)
+                    if value is not None: self.assertIsInstance(value, dict)
                 except Exception as exc:failures.append(str(exc))
         thread=threading.Thread(target=reader);thread.start()
         for i in range(50):self.store.publish(session,12345,dict(duration=i,padding='x'*4096))
@@ -252,7 +243,7 @@ print('published='+str(store.publish(sys.argv[3],12345,{'duration':1})),flush=Tr
                 child.communicate(timeout=5)
 
     def test_spawn_assigns_session_item_and_marks_launch_failure(self):
-        with patch.object(webui,'stream_command',return_value=['fixture']),patch.object(webui.subprocess,'Popen',side_effect=OSError('fixture launch')):
+        with patch.object(webui,'stream_command',return_value=['fixture']),patch.object(webui.subprocess,'Popen',side_effect=OSError('fixture launch')),patch('rife.native_mpv.validate_player'):
             with self.assertRaises(OSError):webui.spawn_stream('fixture','title',12,0,item_id=self.items[0].id)
         owner=self.store.read()
         self.assertEqual(owner['state'],'failed')
@@ -299,7 +290,7 @@ print('published='+str(store.publish(sys.argv[3],12345,{'duration':1})),flush=Tr
 
     def test_retirement_timeout_refuses_hls_reuse(self):
         with patch.object(paths,'pid_is_running',return_value=True),patch.object(paths.time,'monotonic',side_effect=[0,6]):
-            with self.assertRaisesRegex(RuntimeError,'refusing to reuse HLS'):
+            with self.assertRaisesRegex(RuntimeError,'Previous playback has not stopped'):
                 paths.wait_for_stream_exit(999999999)
 
     def test_paths_replacement_revokes_before_signalling(self):
@@ -314,162 +305,3 @@ print('published='+str(store.publish(sys.argv[3],12345,{'duration':1})),flush=Tr
         self.assertFalse(self.store.publish(session,222,dict(duration=1)))
 
 
-class WorkerBoundaryTests(unittest.TestCase):
-    setUp = SessionTests.setUp
-    tearDown = SessionTests.tearDown
-    reserve = SessionTests.reserve
-    source = SessionTests.source
-    def main_args(self, session):
-        with patch('sys.argv',['stream','fixture','--session-id',session,'--publish-url',str(self.manifest)]):
-            return stream.parse_args()
-
-    def required_tools(self, stack):
-        tool=self.root/'tool';tool.touch()
-        for name in ('VSPIPE','FFMPEG','FFPROBE','RIFE_SCRIPT'):
-            stack.enter_context(patch.object(stream,name,tool))
-        stack.enter_context(patch.object(stream,'ensure_var'))
-        stack.enter_context(patch.object(stream,'ensure_hls_server'))
-
-    def test_delayed_startup_never_replaces_successor(self):
-        old=self.store.reserve('old',0,0)['session_id']
-        new=self.store.reserve('new',0,0)['session_id']
-        args=self.main_args(old)
-        with ExitStack() as stack:
-            self.required_tools(stack)
-            stack.enter_context(patch.object(stream,'parse_args',return_value=args))
-            prepare=stack.enter_context(patch.object(stream,'prepare_input'))
-            replace=stack.enter_context(patch.object(stream,'replace_existing_stream'))
-            stack.enter_context(patch('sys.stderr',io.StringIO()))
-            self.assertEqual(stream.main(),1)
-            prepare.assert_not_called();replace.assert_not_called()
-        self.assertEqual(self.store.read()['session_id'],new)
-        self.assertEqual(self.store.read()['state'],'starting')
-
-    def test_superseded_probe_cannot_reset_manifest_or_launch_pipeline(self):
-        old=self.store.reserve('old',0,0)['session_id']
-        args=self.main_args(old)
-        self.manifest.write_text('successor media')
-        def probe(_):
-            self.store.invalidate(old)
-            self.store.reserve('new',0,0)
-            return self.source()
-        with ExitStack() as stack:
-            self.required_tools(stack)
-            stack.enter_context(patch.object(stream,'parse_args',return_value=args))
-            stack.enter_context(patch.object(stream,'prepare_input',side_effect=probe))
-            reset=stack.enter_context(patch.object(stream,'reset_hls_output'))
-            run=stack.enter_context(patch.object(stream,'run_pipeline'))
-            stack.enter_context(patch('sys.stderr',io.StringIO()))
-            self.assertEqual(stream.main(),1)
-            reset.assert_not_called();run.assert_not_called()
-        self.assertEqual(self.manifest.read_text(),'successor media')
-        self.assertNotEqual(self.store.read()['session_id'],old)
-
-    def test_current_worker_main_finishes_with_tagged_state(self):
-        session=self.store.reserve('item',12,0)['session_id']
-        args=self.main_args(session)
-        def pipeline(*args,**kwargs):
-            status=json.loads(self.status.read_text())
-            self.assertEqual(status['session_id'],session)
-            self.assertEqual(status['pid'],os.getpid())
-            self.assertEqual(self.store.read()['state'],'running')
-            self.manifest.write_text('complete')
-            return 0
-        with ExitStack() as stack:
-            self.required_tools(stack)
-            stack.enter_context(patch.object(stream,'parse_args',return_value=args))
-            stack.enter_context(patch.object(stream,'prepare_input',return_value=self.source()))
-            stack.enter_context(patch.object(stream,'run_pipeline',side_effect=pipeline))
-            stack.enter_context(patch('sys.stdout',io.StringIO()))
-            self.assertEqual(stream.main(),0)
-        self.assertEqual(self.store.read()['state'],'finished')
-        self.assertEqual(self.manifest.read_text(),'complete')
-
-    def test_missing_runtime_marks_only_matching_pending_session_failed(self):
-        session=self.store.reserve('item',0,0)['session_id']
-        args=self.main_args(session)
-        with patch.object(stream,'parse_args',return_value=args),patch.object(stream,'VSPIPE',self.root/'missing'),patch('sys.stderr',io.StringIO()):
-            self.assertEqual(stream.main(),2)
-        self.assertEqual(self.store.read()['state'],'failed')
-
-    def test_live_owner_cannot_be_replaced_without_revocation(self):
-        session=self.reserve()
-        with self.assertRaisesRegex(RuntimeError,'must be stopped'):
-            self.store.reserve('successor',0,0)
-        self.assertEqual(self.store.read()['session_id'],session)
-
-    def test_real_retired_worker_cannot_clear_or_publish_after_successor(self):
-        session=self.store.reserve('old',0,0)['session_id']
-        code=r'''
-import os,sys
-from pathlib import Path
-from rife import stream
-from rife.sessions import SessionStore
-stream.STREAM_PID_FILE=Path(sys.argv[1]);stream.STREAM_STATUS_FILE=Path(sys.argv[2])
-stream.WORKER_SESSION_ID=sys.argv[3]
-store=SessionStore(stream.STREAM_PID_FILE,stream.STREAM_STATUS_FILE)
-assert store.attach(sys.argv[3],os.getpid())
-print('ready',flush=True)
-sys.stdin.readline()
-print('published='+str(store.publish(sys.argv[3],os.getpid(),{'duration':1})),flush=True)
-stream.release_stream_files(Path(sys.argv[4]),failed=True)
-print('retired cleanup done',flush=True)
-'''
-        child=subprocess.Popen([sys.executable,'-B','-c',code,str(self.pid),str(self.status),session,str(self.manifest)],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
-        try:
-            self.assertEqual(child.stdout.readline().strip(),'ready')
-            self.store.invalidate(session)
-            successor=self.reserve('new',pid=222)
-            self.store.publish(successor,222,dict(duration=200))
-            self.manifest.write_text('successor')
-            before={p:p.read_bytes() for p in (self.store.path,self.pid,self.status,self.manifest)}
-            stdout,stderr=child.communicate('finish\n',timeout=10)
-            self.assertEqual(child.returncode,0,stderr)
-            self.assertIn('published=False',stdout)
-            self.assertIn('retired cleanup done',stdout)
-            self.assertEqual(before,{p:p.read_bytes() for p in before})
-        finally:
-            if child.poll() is None:child.kill()
-            child.communicate(timeout=5)
-
-    def test_rapid_real_spawn_and_seek_create_unique_sessions(self):
-        # Real child acknowledges each session, then waits until WebUI retires it.
-        code=r'''
-import os,sys,time
-from pathlib import Path
-from rife.sessions import SessionStore
-store=SessionStore(Path(sys.argv[1]),Path(sys.argv[2]))
-sid=sys.argv[sys.argv.index('--session-id')+1]
-assert store.attach(sid,os.getpid())
-store.publish(sid,os.getpid(),{'duration':200,'start':0,'started_at':time.time()})
-while True:time.sleep(1)
-'''
-        import time
-        children=[];sessions=[]
-        def command(*args,**kwargs):
-            return [sys.executable,'-B','-u','-c',code,str(self.pid),str(self.status)]
-        with patch.object(webui,'stream_command',side_effect=command),patch('sys.stderr',io.StringIO()):
-            try:
-                for i in range(6):
-                    if i%2==0:webui.start_item(self.items[(i//2)%2].id)
-                    else:webui.seek_to(10*i)
-                    session=webui.PLAYBACK.session_id;sessions.append(session)
-                    children.append(webui.STREAM_PROCESS)
-                    deadline=time.monotonic()+5
-                    while self.store.read()['state']!='running' and time.monotonic()<deadline:
-                        time.sleep(0.01)
-                    owner=self.store.read()
-                    self.assertEqual(owner['state'],'running')
-                    self.assertEqual(owner['session_id'],session)
-                    self.assertEqual(owner['item_id'],self.playlist.current().id)
-                    self.assertEqual(webui.read_stream_status()['session_id'],session)
-                self.assertEqual(len(set(sessions)),6)
-            finally:
-                webui.stop_stream()
-        self.assertTrue(all(child.poll() is not None for child in children))
-        self.assertEqual(self.store.read()['state'],'stopped')
-        self.assertFalse(self.status.exists())
-
-
-if __name__=='__main__':
-    unittest.main()

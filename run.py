@@ -8,7 +8,6 @@ if str(ROOT) not in sys.path:
 COMMANDS = {
     "stream": "rife.stream",
     "webui": "rife.webui",
-    "hls": "rife.hls_server",
     "protocol": "rife.protocol",
     "check": "rife.check",
 }

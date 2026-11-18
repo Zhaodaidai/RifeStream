@@ -19,16 +19,13 @@ from urllib.parse import parse_qs, unquote, urlsplit
 import uuid
 import time
 
-from rife.sessions import SessionStore, atomic_json
+from rife.sessions import SessionStore, atomic_json, read_json as read_file_json
 
 from rife.danmaku_match import canonical_bilibili_episode_url, load_item_danmaku
-from rife.hls import clear_hls_output
-from rife.hls_server import ensure as ensure_hls_server
+from rife import mpv_danmaku
 from rife.paths import (
     DETACHED_FLAGS,
-    HLS_PORT,
     HTTP_SCHEMES,
-    HLS_PLAYLIST,
     PLAYLIST_FILE,
     ROOT,
     STREAM_PID_FILE,
@@ -48,6 +45,7 @@ from rife.paths import (
 
 @dataclass
 class Playback:
+    output: str = "mpv"
     session_id: str | None = None
     item_id: str | None = None
     start: float = 0.0
@@ -73,11 +71,13 @@ FILE_SCHEMES = {"file"}
 
 @dataclass
 class SkipSettings:
+    output: str = "mpv"
     intro: float = 0.0
     outro: float = 0.0
     skip_intro: bool = False
     skip_outro: bool = False
-    anime4k: bool = False
+    model: str = "distildrba-v2-lite"
+    scale_1080p: bool = False
 
 
 @dataclass
@@ -188,7 +188,6 @@ class Playlist:
             "play_generation": play_generation,
             "streaming": streaming,
             "last_error": last_error,
-            "hls_url": hls_playlist_url(),
             "settings": settings,
             **playback,
         }
@@ -354,8 +353,6 @@ def lan_ipv4() -> str:
     return ip if ip and not is_loopback_host(ip) else "127.0.0.1"
 
 
-def hls_playlist_url(_host_header: str | None = None) -> str:
-    return f"http://{lan_ipv4()}:{HLS_PORT}/rife/index.m3u8"
 
 
 def parse_sources(text: str) -> list[str]:
@@ -476,12 +473,23 @@ def parse_settings(
             raise ValueError(f"{key} must be a boolean")
         return bool(value)
 
+    output = payload.get("output", base.output)
+    if output != "mpv" and strict:
+        raise ValueError("Only local MPV playback is supported")
+    output = "mpv"
+    model = payload.get("model", base.model)
+    if model != "distildrba-v2-lite":
+        if strict:
+            raise ValueError("Only DistilDRBA v2_lite is supported")
+        model = base.model
     return SkipSettings(
+        scale_1080p=flag("scale_1080p", base.scale_1080p),
+        model=model,
+        output=output,
         intro=seconds("intro", base.intro),
         outro=seconds("outro", base.outro),
         skip_intro=flag("skip_intro", base.skip_intro),
         skip_outro=flag("skip_outro", base.skip_outro),
-        anime4k=flag("anime4k", base.anime4k),
     )
 
 
@@ -504,7 +512,7 @@ def encode_duration(start: float, duration: float | None, settings: SkipSettings
 def outro_reached(position: float, duration: float | None, settings: SkipSettings) -> bool:
     if not settings.skip_outro or settings.outro <= 0 or duration is None or duration <= 0:
         return False
-    # Wall-clock UI position runs even while RIFE is behind; wait extra so
+    # Wall-clock UI position runs even while interpolation is behind; wait extra so
     # skip-outro does not kill the current encode and look like a restart.
     return position >= max(0.0, duration - settings.outro) + 20.0
 
@@ -548,26 +556,6 @@ def reset_playback() -> None:
     PLAYBACK.duration = None
 
 
-def hls_ready(spawned_at: float | None, has_current: bool) -> bool:
-    if not has_current:
-        return False
-    try:
-        if spawned_at is not None and HLS_PLAYLIST.stat().st_mtime < spawned_at:
-            return False
-        with HLS_PLAYLIST.open(encoding="utf-8") as manifest:
-            if manifest.readline().strip() != "#EXTM3U":
-                return False
-            has_duration = False
-            for line in manifest:
-                line = line.strip()
-                if line.startswith("#EXTINF:"):
-                    has_duration = True
-                elif has_duration and line and not line.startswith("#"):
-                    segment = HLS_PLAYLIST.parent / line
-                    return segment.is_file() and segment.stat().st_size > 0
-        return False  # The initial stub has no complete media segment yet.
-    except (OSError, UnicodeError):
-        return False  # FFmpeg can replace/clear output during a state request.
 
 
 _STATUS_UNSET = object()
@@ -619,14 +607,28 @@ def playback_snapshot(
     current_item = PLAYLIST.current() if owner else None
     if owner and current_item and owner.get("item_id") not in (None, current_item.id):
         current_session = False
+    output = "mpv"
+    native_status = None
+    session_id = PLAYBACK.session_id or (status.get("session_id") if status else None)
+    if output == "mpv":
+        position = start
+        if session_id and isinstance(session_id, str) and all(character in "0123456789abcdef" for character in session_id):
+            candidate = read_file_json(STREAM_STATUS_FILE.with_name(f"mpv-{session_id}.json"))
+            if candidate and candidate.get("session_id") == session_id:
+                native_position = finite_seconds(candidate.get("position"))
+                updated_at = finite_seconds(candidate.get("updated_at"))
+                if native_position is not None and updated_at is not None and -2 <= now - updated_at <= 5:
+                    position = max(0.0, native_position)
+                    native_status = candidate
     return {
         "duration": duration,
         "position": position,
+        "paused": native_status.get("paused", False) if native_status else False,
+        "danmaku": native_status.get("danmaku") if native_status else None,
         "start": start,
-        # A fixed HLS URL is reused across episodes and server-side seeks.
         "playback_id": spawned_at,
         "session_id": PLAYBACK.session_id or (status.get("session_id") if status else None),
-        "hls_ready": current_session and hls_ready(spawned_at, has_current),
+        "output": output,
         "seekable": current_session and has_current and duration is not None and duration > 0,
     }
 
@@ -640,7 +642,10 @@ def stream_command(
     start: float = 0.0,
     duration: float = 0.0,
     *,
-    anime4k: bool = False,
+    output: str = "mpv",
+    model: str = "distildrba-v2-lite",
+    factor: int | None = None,
+    scale_1080p: bool = False,
 ) -> list[str]:
     command = cli_command("stream", source, unbuffered=True)
     if title:
@@ -649,8 +654,17 @@ def stream_command(
         command.extend(["--start", format(start, ".12g")])
     if duration > 0:
         command.extend(["--duration", format(duration, ".12g")])
-    if anime4k:
-        command.append("--anime4k")
+    if output != "mpv":
+        raise ValueError("Only local MPV playback is supported")
+    command.extend(["--output", "mpv"])
+    if model != "distildrba-v2-lite":
+        raise ValueError("Only DistilDRBA v2_lite is supported")
+    if factor is not None and (type(factor) is not int or factor not in (2, 3, 4, 5)):
+        raise ValueError("DistilDRBA factor must be 2, 3, 4, or 5")
+    if scale_1080p:
+        command.append("--scale-1080p")
+    if factor is not None:
+        command.extend(["--factor", str(factor)])
     return command
 
 
@@ -722,16 +736,26 @@ def spawn_stream(
     start: float = 0.0,
     duration: float = 0.0,
     *,
-    anime4k: bool = False,
+    output: str = "mpv",
+    model: str = "distildrba-v2-lite",
+    factor: int | None = None,
+    scale_1080p: bool = False,
     item_id: str | None = None,
 ) -> None:
     global STREAM_PROCESS
+    if output == "mpv":
+        from rife.stream import resolve_mpv
+        from rife.native_mpv import validate_player
+        validate_player(resolve_mpv())
     stop_stream()  # Stop even a child still probing, before it has written stream.pid.
-    command = stream_command(source, title, start, duration, anime4k=anime4k)
+    command = stream_command(source, title, start, duration, output=output, model=model, factor=factor, scale_1080p=scale_1080p)
     owner = session_store().reserve(item_id, start, duration)
     session_id = owner["session_id"]
     PLAYBACK.session_id = session_id
+    PLAYBACK.output = output
     command.extend(["--session-id", session_id])
+    if item_id:
+        command.extend(["--danmaku-item-id", item_id])
     extra: dict[str, Any] = {}
     if os.name != "nt":
         extra["start_new_session"] = True
@@ -809,15 +833,6 @@ def stop_stream() -> None:
     if legacy_pid is not None and (process is None or legacy_pid != process.pid):
         stop_pid_tree(legacy_pid)
         wait_for_stream_exit(legacy_pid)
-    with store.locked():
-        current = store.read()
-        same = (current is None and owner is None) or (
-            current is not None and owner is not None
-            and current.get("session_id") == owner.get("session_id")
-            and current.get("state") == "stopped"
-        )
-        if eligible and same:
-            clear_hls_output(HLS_PLAYLIST)
 
 
 def read_json(handler: BaseHTTPRequestHandler) -> dict[str, Any]:
@@ -890,6 +905,17 @@ class WebHandler(BaseHTTPRequestHandler):
             self.send_json({"error": str(exc)}, 400)
             return
         try:
+            if path == "/api/danmaku/settings":
+                current = read_file_json(mpv_danmaku.SETTINGS_FILE)
+                if not body.get("only_if_unconfigured") or current is None:
+                    settings = mpv_danmaku.normalize_settings(body, strict=True, base=mpv_danmaku.read_settings())
+                    if body.get("reload"):
+                        settings["reload_token"] = uuid.uuid4().hex
+                    elif current and current.get("reload_token"):
+                        settings["reload_token"] = current["reload_token"]
+                    atomic_json(mpv_danmaku.SETTINGS_FILE, settings)
+                self.send_json(self.state_payload())
+                return
             if path == "/api/danmaku/source":
                 item_id = body.get("item_id")
                 if not isinstance(item_id, str) or not item_id or "url" not in body:
@@ -952,7 +978,7 @@ class WebHandler(BaseHTTPRequestHandler):
         except ValueError as exc:
             self.send_json({"error": str(exc)}, 400)
             return
-        except OSError as exc:
+        except (OSError, RuntimeError) as exc:
             self.send_json({"error": f"Unable to start playback: {exc}"}, 500)
             return
         self.send_json({"error": "Not found"}, 404)
@@ -1007,7 +1033,9 @@ class WebHandler(BaseHTTPRequestHandler):
         current = PLAYLIST.current()
         running = stream_running()
         playback = playback_snapshot(running, current is not None)
-        return PLAYLIST.snapshot(streaming=running, playback=playback)
+        return {**PLAYLIST.snapshot(streaming=running, playback=playback),
+                "danmaku_settings": mpv_danmaku.read_settings(),
+                "danmaku_configured": mpv_danmaku.SETTINGS_FILE.is_file()}
 
     def send_json(self, payload: dict[str, Any], status: int = 200) -> None:
         if status >= 400:
@@ -1015,7 +1043,7 @@ class WebHandler(BaseHTTPRequestHandler):
             message = str(payload.get("error") or payload)
             if path.startswith("/api/"):
                 print(message, file=sys.stderr, flush=True)
-                if path != "/api/danmaku/source":
+                if path not in {"/api/danmaku/source", "/api/danmaku/settings"}:
                     PLAYLIST.set_error(message)
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
@@ -1037,7 +1065,9 @@ def start_item(item_id: str | None, offset: int = 0, start: float = 0.0) -> Play
         item.title,
         start,
         encode_duration(start, duration, settings),
-        anime4k=settings.anime4k,
+        output=settings.output,
+        model=settings.model,
+        scale_1080p=settings.scale_1080p,
         item_id=item.id,
     )
     remember_playback(item.id, start)
@@ -1057,7 +1087,9 @@ def seek_to(seconds: float) -> PlaylistItem:
         item.title,
         seconds,
         encode_duration(seconds, duration, settings),
-        anime4k=settings.anime4k,
+        output=settings.output,
+        model=settings.model,
+        scale_1080p=settings.scale_1080p,
         item_id=item.id,
     )
     remember_playback(item.id, seconds)
@@ -1065,7 +1097,7 @@ def seek_to(seconds: float) -> PlaylistItem:
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="RIFE playlist web UI")
+    parser = argparse.ArgumentParser(description="DistilDRBA playlist web UI")
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=WEBUI_PORT)
     return parser.parse_args()
@@ -1076,15 +1108,10 @@ def main() -> int:
     if not WEBUI_DIR.is_dir():
         print(f"Missing web files: {WEBUI_DIR}", file=sys.stderr)
         return 2
-    try:
-        ensure_hls_server()
-    except (OSError, RuntimeError) as exc:
-        print(f"Warning: HLS server is not available ({exc})", file=sys.stderr)
     server = ThreadingHTTPServer((args.host, args.port), WebHandler)
     lan = lan_ipv4()
     print(f"Web UI : http://127.0.0.1:{args.port}")
     print(f"LAN    : http://{lan}:{args.port}")
-    print(f"HLS    : http://{lan}:{HLS_PORT}/rife/index.m3u8")
     print("Stop   : Ctrl+C", flush=True)
     try:
         server.serve_forever()

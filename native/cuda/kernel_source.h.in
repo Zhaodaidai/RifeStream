@@ -1,0 +1,5 @@
+#pragma once
+static const char distildrba_kernel_source[] = R"DISTILDRBA(
+@FRAME_DECLARATION@
+@KERNEL_SOURCE@
+)DISTILDRBA";

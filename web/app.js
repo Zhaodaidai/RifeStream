@@ -17,10 +17,8 @@ const playlistEl = document.getElementById("playlist");
 const stopBtn = document.getElementById("stopBtn");
 const introSeconds = document.getElementById("introSeconds");
 const skipIntro = document.getElementById("skipIntro");
-const anime4k = document.getElementById("anime4k");
 
 let savingSettings = false;
-let jumpInFlight = false;
 let stateVersion = 0;
 let requestsInFlight = 0;
 let mutationQueue = Promise.resolve();
@@ -49,32 +47,21 @@ async function performAction(key, button, action) {
 }
 
 function paintAvailability(state) {
-  embeddedPlayer.setActionState(pendingActions.has("play"));
+  playBtn.disabled = !state.current || pendingActions.has("play");
+  previousBtn.disabled = !state.has_prev || pendingActions.has("play");
+  nextBtn.disabled = !state.has_next || pendingActions.has("play");
   stopBtn.disabled = !state.streaming || pendingActions.has("stop");
   document.getElementById("clearBtn").disabled = !state.items.length || pendingActions.has("clear");
   confirmClearBtn.disabled = !state.items.length || pendingActions.has("clear");
   cancelClearBtn.disabled = pendingActions.has("clear");
   document.getElementById("clearSummary").textContent = `共 ${state.items.length} 项媒体 · 清空后无法撤销`;
 }
-const embeddedPlayer = new EmbeddedPlayer({
-  video: document.getElementById("videoPlayer"),
-  progress: document.getElementById("episodeProgress"),
-  timeline: document.getElementById("timeline"),
-  clock: document.getElementById("playbackTime"),
-  hint: document.getElementById("playerHint"),
-  formatTime,
-  seek: seekSeconds,
-  onNavigate: (offset) => play({ offset }),
-  onPlayRequest: () => play({}),
-  saveDanmakuSource: (item_id, url) => api("/api/danmaku/source", {
-    method: "POST", body: JSON.stringify({ item_id, url }),
-  }),
-  onEnded: (state) => {
-    if (state === currentState && state.settings?.skip_outro && state.has_next) play({ offset: 1 });
-  },
-});
-
-const playBtn = embeddedPlayer.ui.elements.controls.querySelector('[data-plyr="play"]');
+const playBtn = document.getElementById("playBtn");
+const previousBtn = document.getElementById("previousBtn");
+const nextBtn = document.getElementById("nextBtn");
+const danmakuSource = document.getElementById("danmakuSource");
+const saveDanmakuBtn = document.getElementById("saveDanmakuBtn");
+let danmakuItemId = null;
 
 async function api(path, options = {}) {
   const modifying = options.method && options.method !== "GET";
@@ -139,14 +126,13 @@ function parseTimeSeconds(value) {
 
 function paintSettings(settings) {
   if (!settings) return;
+  const scale = document.getElementById?.("scale1080p");
+  if (scale && document.activeElement !== scale) scale.checked = Boolean(settings.scale_1080p);
   if (document.activeElement !== introSeconds && introSeconds.getAttribute("aria-invalid") !== "true") {
     introSeconds.value = formatTime(Number(settings.intro) || 0);
   }
   if (document.activeElement !== skipIntro) {
     skipIntro.checked = Boolean(settings.skip_intro);
-  }
-  if (document.activeElement !== anime4k) {
-    anime4k.checked = Boolean(settings.anime4k);
   }
 }
 
@@ -157,8 +143,8 @@ function settingsPayload() {
   return {
     intro,
     skip_intro: skipIntro.checked,
+    scale_1080p: Boolean(document.getElementById?.("scale1080p")?.checked),
     skip_outro: false,
-    anime4k: anime4k.checked,
   };
 }
 
@@ -176,7 +162,7 @@ async function saveSettings() {
   introError.hidden = true;
   savingSettings = true;
   settingsStatus.textContent = "正在保存设置…";
-  skipIntro.disabled = anime4k.disabled = introSeconds.disabled = true;
+  skipIntro.disabled = introSeconds.disabled = true;
   try {
     renderState(await api("/api/settings", {
       method: "POST",
@@ -188,27 +174,34 @@ async function saveSettings() {
     showError(error.message);
   } finally {
     savingSettings = false;
-    skipIntro.disabled = anime4k.disabled = introSeconds.disabled = false;
+    skipIntro.disabled = introSeconds.disabled = false;
   }
 }
 
 function renderState(state) {
   if (requestsInFlight) return; // A queued newer mutation will return the authoritative complete state.
   currentState = state;
-  embeddedPlayer.update(state);
-  document.getElementById("playerEmpty").hidden = Boolean(state.hls_ready || state.streaming);
   document.getElementById("playlistCount").textContent = state.items.length;
   paintAvailability(state);
   const current = state.current;
-  document.querySelector("#playerEmpty h3").textContent = current ? "已就绪，开始播放吧" : "好画面，从这里开始";
-  document.querySelector("#playerEmpty p").textContent = current ? "点击播放，启动补帧与视频转码" : "添加媒体链接，开启流畅观影";
-  document.getElementById("playerAddBtn").lastChild.textContent = current ? "播放所选媒体" : "添加媒体";
-  document.querySelector("#playerAddBtn path").setAttribute("d", current ? "m9 5 11 7-11 7z" : "M12 5v14M5 12h14");
+  if (danmakuItemId !== current?.id) {
+    danmakuItemId = current?.id || null;
+    danmakuSource.value = current?.danmaku_url || "";
+    document.getElementById("danmakuFeedback").textContent = "";
+  }
+  danmakuSource.disabled = !current;
+  saveDanmakuBtn.disabled = !current || pendingActions.has("danmaku");
   paintSettings(state.settings);
-  nowPlaying.textContent = current?.title || "未选择媒体";
+  nativeDanmaku.paint(state);
+  nowPlaying.textContent = current?.title || "选择媒体，开始播放";
   nowPlaying.title = current?.title || "";
-  streamStatus.textContent = state.streaming ? (state.hls_ready ? "转码中" : "准备视频") : state.hls_ready ? "转码完成" : "待机";
+  const hint = document.getElementById("playerHint");
+  hint.textContent = state.streaming
+    ? (state.paused ? "MPV 已暂停 · 在播放器窗口继续播放" : "正在 MPV 播放 · 在播放器窗口暂停、快进和调节音量")
+    : (current ? "已就绪 · 点击播放，在此电脑打开 MPV" : "添加视频链接或本地文件路径，画面将在 MPV 窗口打开");
+  streamStatus.textContent = state.streaming ? (state.paused ? "已暂停" : "播放中") : "待机";
   streamStatus.classList.toggle("live", Boolean(state.streaming));
+  document.getElementById("playLabel").textContent = state.streaming ? "重新播放" : "播放";
   showError(state.last_error, true);
 
   const signature = JSON.stringify([state.items, state.current_id]);
@@ -271,7 +264,7 @@ function paintConnection(message = "", restoreFocus = false) {
   }
   connectionNotice.hidden = !message;
   document.getElementById("connectionMessage").textContent = message
-    ? `${message}。页面会自动重连，已加载的视频不会因此停止。` : "";
+    ? `${message}。页面会自动重连，MPV 播放不受影响。` : "";
 }
 
 async function refresh() {
@@ -336,27 +329,9 @@ async function addSources(event) {
 
 async function play(body) {
   await performAction("play", playBtn, async () => {
-    embeddedPlayer.suspend(true);
-    document.getElementById("playerHint").textContent = "正在启动转码…";
+    document.getElementById("playerHint").textContent = "正在启动 MPV…";
     renderState(await api("/api/play", { method: "POST", body: JSON.stringify(body) }));
   });
-}
-
-async function seekSeconds(seconds) {
-  if (jumpInFlight) return;
-  jumpInFlight = true;
-  try {
-    renderState(await api("/api/seek", {
-      method: "POST",
-      body: JSON.stringify({ seconds, playback_id: currentState?.playback_id, session_id: currentState?.session_id }),
-    }));
-  } catch (error) {
-    showError(error.message);
-    await refresh(); // Reconcile server truth before recovering a rejected or timed-out seek.
-    throw error;
-  } finally {
-    jumpInFlight = false;
-  }
 }
 
 document.getElementById("openAddBtn").addEventListener("click", () => {
@@ -365,7 +340,9 @@ document.getElementById("openAddBtn").addEventListener("click", () => {
   addDialog.showModal();
   sourceInput.focus();
 });
-document.getElementById("playerAddBtn").addEventListener("click", () => currentState?.current ? play({}) : document.getElementById("openAddBtn").click());
+playBtn.addEventListener("click", () => play({}));
+previousBtn.addEventListener("click", () => play({offset: -1}));
+nextBtn.addEventListener("click", () => play({offset: 1}));
 document.getElementById("cancelAddBtn").addEventListener("click", () => {
   if (!addingSources) addDialog.close();
 });
@@ -393,7 +370,6 @@ document.getElementById("clearForm").addEventListener("submit", async (event) =>
   if (!currentState?.items.length || pendingActions.has("clear")) return;
   clearError.hidden = true;
   const success = await performAction("clear", confirmClearBtn, async () => {
-    embeddedPlayer.suspend(false);
     renderState(await api("/api/clear", { method: "POST", body: "{}" }));
   });
   if (success) clearDialog.close();
@@ -404,10 +380,22 @@ document.getElementById("clearForm").addEventListener("submit", async (event) =>
   }
 });
 retryConnectionBtn.addEventListener("click", refresh);
+document.getElementById("danmakuSourceForm").addEventListener("submit", async event => {
+  event.preventDefault();
+  const itemId = currentState?.current?.id;
+  if (!itemId) return;
+  const url = danmakuSource.value.trim();
+  const success = await performAction("danmaku", saveDanmakuBtn, async () => {
+    await api("/api/danmaku/source", {method: "POST", body: JSON.stringify({item_id: itemId, url})});
+  });
+  if (currentState?.current?.id === itemId) {
+    document.getElementById("danmakuFeedback").textContent = success ? "弹幕来源已保存" : "保存失败，请重试";
+  }
+  await refresh();
+});
 stopBtn.addEventListener("click", async () => {
   await performAction("stop", stopBtn, async () => {
-    embeddedPlayer.suspend(false);
-    document.getElementById("playerHint").textContent = "正在停止转码…";
+    document.getElementById("playerHint").textContent = "正在停止 MPV…";
     renderState(await api("/api/stop", { method: "POST", body: "{}" }));
   });
 });
@@ -419,7 +407,8 @@ introSeconds.addEventListener("keydown", (event) => {
   }
 });
 skipIntro.addEventListener("change", saveSettings);
-anime4k.addEventListener("change", saveSettings);
+document.getElementById("scale1080p").addEventListener("change", saveSettings);
 
+const nativeDanmaku = new MpvDanmakuSettings({api, renderState, showError});
 refresh();
 setInterval(refresh, 1500);

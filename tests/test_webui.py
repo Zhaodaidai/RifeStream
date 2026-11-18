@@ -17,7 +17,6 @@ from rife.webui import (
     effective_start,
     encode_duration,
     estimate_position,
-    hls_playlist_url,
     normalize_playlist_source,
     outro_reached,
     parse_settings,
@@ -112,13 +111,11 @@ class PlaylistHelperTests(unittest.TestCase):
                     "outro": 75,
                     "skip_intro": True,
                     "skip_outro": True,
-                    "anime4k": True,
                 }
             )
             saved = json.loads(path.read_text(encoding="utf-8"))
             self.assertEqual(saved["settings"]["intro"], 90)
             self.assertTrue(saved["settings"]["skip_intro"])
-            self.assertTrue(saved["settings"]["anime4k"])
 
             first = Path(folder) / "a.mkv"
             first.write_bytes(b"")
@@ -127,24 +124,12 @@ class PlaylistHelperTests(unittest.TestCase):
             self.assertEqual(playlist.settings().intro, 90)
             self.assertEqual(playlist.settings().outro, 75)
             self.assertTrue(playlist.settings().skip_outro)
-            self.assertTrue(playlist.settings().anime4k)
             self.assertEqual(playlist.snapshot()["items"], [])
 
             reloaded = Playlist(path)
             self.assertEqual(reloaded.settings().intro, 90)
             self.assertTrue(reloaded.settings().skip_intro)
-            self.assertTrue(reloaded.settings().anime4k)
 
-    def test_anime4k_defaults_off_and_persists_both_positions(self) -> None:
-        with tempfile.TemporaryDirectory() as folder:
-            path = Path(folder) / "playlist.json"
-            playlist = Playlist(path)
-            self.assertFalse(playlist.settings().anime4k)
-            for enabled in [True, False]:
-                playlist.update_settings({"anime4k": enabled})
-                reloaded = Playlist(path)
-                self.assertEqual(reloaded.settings().anime4k, enabled)
-                self.assertEqual(json.loads(path.read_text())["settings"]["anime4k"], enabled)
 
     def test_parse_settings_rejects_negative_when_strict(self) -> None:
         with self.assertRaises(ValueError):
@@ -189,13 +174,6 @@ class PlaybackTests(unittest.TestCase):
         self.assertNotIn("--start", stream_command("https://example.com/v.mp4", None, 0))
         timed = stream_command("https://example.com/v.mp4", None, 10, 500)
         self.assertEqual(timed[timed.index("--duration") + 1], "500")
-        with_anime4k = stream_command(
-            "https://example.com/v.mp4", None, anime4k=True
-        )
-        self.assertIn("--anime4k", with_anime4k)
-        self.assertNotIn(
-            "--anime4k", stream_command("https://example.com/v.mp4", None)
-        )
 
     def test_position_advances_while_streaming(self) -> None:
         self.assertEqual(estimate_position(10, 100.0, 115.0, 120.0, True), 25.0)
@@ -218,7 +196,7 @@ class PlaybackTests(unittest.TestCase):
             with patch("rife.webui.STREAM_STATUS_FILE", status):
                 payload = playback_snapshot(True, True, now=1010)
         self.assertEqual(payload["duration"], 200)
-        self.assertEqual(payload["position"], 60)
+        self.assertEqual(payload["position"], 50)
         self.assertTrue(payload["seekable"])
         self.assertEqual(PLAYBACK.duration, 200)
 
@@ -250,14 +228,6 @@ class PlaybackTests(unittest.TestCase):
         )
 
 
-class HlsUrlTests(unittest.TestCase):
-    @patch("rife.webui.lan_ipv4", return_value="192.168.1.8")
-    def test_hls_url_always_uses_lan_ip(self, _lan_ipv4) -> None:
-        expected = "http://192.168.1.8:8888/rife/index.m3u8"
-        self.assertEqual(hls_playlist_url("127.0.0.1:10000"), expected)
-        self.assertEqual(hls_playlist_url("localhost:10000"), expected)
-        self.assertEqual(hls_playlist_url("example.local:10000"), expected)
-        self.assertEqual(hls_playlist_url(None), expected)
 
 
 if __name__ == "__main__":

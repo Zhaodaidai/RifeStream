@@ -353,7 +353,7 @@ class EmbeddedPlayer {
     this.danmaku?.setItem(state.current);
     this.setActionState(Boolean(this.actionPending));
     if (this.ui) this.ui.config.title = state.current?.title || "RIFE 视频播放器";
-    const key = state.current && state.hls_ready
+    const key = state.output !== "mpv" && state.current && state.hls_ready
       ? JSON.stringify([state.current.id, state.session_id || state.playback_id, state.start, state.hls_url]) : null;
     if (key !== this.key) {
       this.key = key;
@@ -362,6 +362,7 @@ class EmbeddedPlayer {
       if (key) this.load(key, this.resumeAt);
     }
     if (!key) this.hint.textContent = state.streaming ? "等待新一集 / 跳转位置生成分片…" : "选择一集后点击播放";
+    if (state.output === "mpv" && state.streaming) this.hint.textContent = "正在后端电脑的 MPV 窗口播放（本地管道）";
     this.timeline.disabled = this.seeking || !state.seekable || !(Number(state.duration) > 0);
     this.timeline.max = Number(state.duration) || 0;
     this.paint();

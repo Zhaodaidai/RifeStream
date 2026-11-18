@@ -26,7 +26,15 @@ def atomic_write(path: Path, data: bytes) -> None:
         with os.fdopen(descriptor, "wb") as output:
             output.write(data)
             output.flush()
-        os.replace(temporary, path)
+        # Windows readers can briefly hold the destination without delete sharing.
+        for attempt in range(20):
+            try:
+                os.replace(temporary, path)
+                break
+            except PermissionError:
+                if os.name != "nt" or attempt == 19:
+                    raise
+                time.sleep(0.01)
     finally:
         Path(temporary).unlink(missing_ok=True)
 

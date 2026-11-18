@@ -11,20 +11,13 @@ from urllib.parse import urlsplit
 ROOT = Path(__file__).resolve().parent.parent
 RUNTIME = ROOT / "runtime"
 VAR = ROOT / "var"
-VSPIPE = RUNTIME / "VSPipe.exe"
-FFMPEG = RUNTIME / "ffmpeg" / "ffmpeg.exe"
-FFPROBE = RUNTIME / "ffmpeg" / "ffprobe.exe"
+FFPROBE = RUNTIME / "mpv-native" / "ffprobe.exe"
 PYTHON = RUNTIME / "python.exe"
-RIFE_SCRIPT = ROOT / "vs" / "rife_stream.vpy"
-PROBE_SCRIPT = ROOT / "vs" / "probe_plugins.vpy"
 CLI = ROOT / "run.py"
 STREAM_CLI = CLI
 PROTOCOL_CLI = ROOT / "rife" / "protocol.py"
 STREAM_PID_FILE = VAR / "stream.pid"
 STREAM_STATUS_FILE = VAR / "stream.status.json"
-HLS_SERVER_PID_FILE = VAR / "hls_server.pid"
-HLS_SERVER_DIR_FILE = VAR / "hls_server.dir"
-HLS_SERVER_LOG_FILE = VAR / "hls_server.log"
 
 
 def windows_rife_dir() -> Path:
@@ -32,16 +25,8 @@ def windows_rife_dir() -> Path:
     return Path(base) / "rife"
 
 
-def windows_hls_dir() -> Path:
-    return windows_rife_dir() / "hls"
 
 
-def default_hls_dir(_root: Path = ROOT) -> Path:
-    # Always local NTFS on Windows. Z: and UNC cannot rename HLS playlists,
-    # and a server started from the share would keep serving stale .ts names.
-    if os.name == "nt":
-        return windows_hls_dir()
-    return _root / ".hls"
 
 
 def default_engine_dir(_root: Path = ROOT) -> Path:
@@ -52,9 +37,7 @@ def default_engine_dir(_root: Path = ROOT) -> Path:
     return _root / ".engines"
 
 
-HLS_DIR = default_hls_dir()
 ENGINE_DIR = default_engine_dir()
-HLS_PLAYLIST = HLS_DIR / "rife" / "index.m3u8"
 PROTOCOL_LOG_FILE = VAR / "protocol.log"
 PLAYLIST_FILE = VAR / "playlist.json"
 WEBUI_DIR = ROOT / "web"
@@ -86,7 +69,6 @@ else:
     CONSOLE_FLAGS = 0
     DETACHED_FLAGS = 0
 HTTP_SCHEMES = {"http", "https"}
-HLS_PORT = 8888
 WEBUI_PORT = 10000
 
 
@@ -157,7 +139,7 @@ def stop_pid_tree(pid: int) -> tuple[bool, str]:
 
 
 def wait_for_stream_exit(pid: int, timeout: float = 5.0) -> None:
-    """Do not reuse shared HLS output while a retired worker can still write it."""
+    """Wait until a retired playback worker exits."""
     deadline = time.monotonic() + timeout
     while pid_is_running(pid):
         if os.name != "nt":
@@ -168,7 +150,7 @@ def wait_for_stream_exit(pid: int, timeout: float = 5.0) -> None:
             except OSError:
                 pass
         if time.monotonic() >= deadline:
-            raise RuntimeError("Previous stream has not stopped; refusing to reuse HLS output")
+            raise RuntimeError("Previous playback has not stopped")
         time.sleep(0.05)
 
 

@@ -15,13 +15,13 @@ class TimelineTests(unittest.TestCase):
             'https://example.com/video.mp4' if network else '/tmp/video.mkv',
             None, [], None,
             stream.MediaInfo(Fraction(24000, 1001), 1920, 1080, duration),
-            Fraction(24000, 1001), subtitle='/tmp/sub.ass',
+            Fraction(24000, 1001),
         )
 
     def args(self, **changes):
         values = dict(start=12.5, duration=10.25, factor=2, max_height=1080,
                       gpu=0, gpu_threads=2, scene_mode=1, workspace_mib=0,
-                      anime4k=False, http_proxy=None, no_audio=False, gop=0,
+                      http_proxy=None, no_audio=False, gop=0,
                       quality=12, audio_codec='aac', publish_url='/tmp/index.m3u8')
         values.update(changes)
         return argparse.Namespace(**values)
@@ -79,43 +79,7 @@ class TimelineTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 stream.Timeline.resolve(rate, factor, 0, 0, 60)
 
-    def test_same_timeline_controls_video_audio_subtitle_and_environment(self):
-        source, args = self.source(), self.args()
-        t = stream.build_timeline(source, args)
-        # Conflicting CLI values must not override the already resolved timeline.
-        args.start, args.duration, args.factor = 99, 98, 4
-        source.rate = Fraction(60)
-        decoder = stream.build_decoder_command(source, args, timeline=t)
-        encoder = stream.build_encoder_command(source, args, timeline=t)
-        env = stream.build_environment(source, args, timeline=t)
-        for command in (decoder, encoder):
-            self.assertEqual(command[command.index('-ss') + 1], '12.5')
-            self.assertEqual(command[command.index('-t') + 1], '10.25')
-        self.assertIn('fps=24000/1001', decoder[decoder.index('-vf') + 1])
-        self.assertIn('setpts=PTS+12.5/TB', encoder[encoder.index('-vf') + 1])
-        self.assertEqual(encoder[encoder.index('-g') + 1], '95')
-        self.assertEqual(env['RIFE_FACTOR'], '2')
-        self.assertEqual(env['RIFE_PIPE_FPS_NUM'], '24000')
-        self.assertEqual(env['RIFE_PIPE_FPS_DEN'], '1001')
-        self.assertEqual(env['RIFE_PIPE_FRAMES'], str(t.pipe_frames))
 
-    def test_pipeline_passes_identical_timeline_to_all_builders(self):
-        source, args = self.source(), self.args()
-        timeline = stream.build_timeline(source, args)
-        children = [Mock(), Mock(), Mock()]
-        for child in children:
-            child.wait.return_value = 0
-            child.poll.return_value = 0
-            child.returncode = 0
-            child.stderr = None
-        with patch.object(stream.subprocess, 'Popen', side_effect=children), \
-             patch.object(stream, 'stop_process'), \
-             patch.object(stream, 'build_decoder_command', return_value=['decoder']) as dec, \
-             patch.object(stream, 'build_encoder_command', return_value=['encoder']) as enc, \
-             patch.object(stream, 'build_environment', return_value={}) as env:
-            self.assertEqual(stream.run_pipeline(source, args, timeline=timeline), 0)
-            for builder in (dec, enc, env):
-                self.assertIs(builder.call_args.kwargs['timeline'], timeline)
 
 
 if __name__ == '__main__':

@@ -54,13 +54,50 @@ const flush=async()=>{for(let i=0;i<12;i++)await Promise.resolve();};
   assert.equal(rejectedAction,false);
   assert.equal(await recovery.action('play',button,async()=>{}),true);
   assert.equal(reconciles,1);assert.equal(button.disabled,false);
-  // The actual seek function carries the UUID as well as the legacy clock token.
-  let seekBody;
-  const scoped={api:async(path,options)=>{seekBody=JSON.parse(options.body);return {};},renderState(){},showError(){},refresh:async()=>{}};
-  vm.createContext(scoped);
-  vm.runInContext(`let jumpInFlight=false,currentState={playback_id:100,session_id:'current-uuid'};${take('async function seekSeconds(', '\ndocument.getElementById')};this.jump=seekSeconds;`,scoped);
-  await scoped.jump(42);
-  assert.deepEqual(seekBody,{seconds:42,playback_id:100,session_id:'current-uuid'});
-  console.log('PASS: seek carries session UUID while preserving the legacy playback_id field');
+  const scaleControl = {checked: false};
+  const settingsContext = {
+    document: {activeElement: null, getElementById: () => scaleControl}, playbackOutput: {},
+    distildrbaFactor: {}, distildrbaFactorField: {}, savingSettings: false,
+    introSeconds: {value: '0', getAttribute() { return null; }},
+    skipIntro: {}, formatTime: String, parseTimeSeconds: Number,
+  };
+  vm.createContext(settingsContext);
+  vm.runInContext(`${take('function paintSettings(', '\nasync function saveSettings(')}
+    this.paint=paintSettings;this.payload=settingsPayload;`, settingsContext);
+  settingsContext.paint({model: 'distildrba-v2-lite', output: 'mpv', distildrba_factor: 5});
+  settingsContext.paint({distildrba_factor: 5, scale_1080p: true});
+  assert.equal(scaleControl.checked, true);
+  assert.equal(settingsContext.payload().scale_1080p, true);
+  assert.equal('model' in settingsContext.payload(), false);
+  assert.equal('output' in settingsContext.payload(), false);
+  assert.equal('distildrba_factor' in settingsContext.payload(), false);
+  // Exercise the real save path without the removed model selector.
+  const controls = ['skipIntro', 'introSeconds'];
+  let finishSave;
+  settingsContext.introSeconds.removeAttribute = () => {};
+  settingsContext.introError = {};
+  settingsContext.settingsStatus = {};
+  settingsContext.renderState = () => {};
+  settingsContext.showError = message => errors.push(message);
+  settingsContext.api = (path, options) => {
+    assert.equal(path, '/api/settings');
+    assert.equal('distildrba_factor' in JSON.parse(options.body), false);
+    return new Promise(resolve => { finishSave = resolve; });
+  };
+  settingsContext.savingSettings = false;
+  settingsContext.distildrbaFactor.value = '4';
+  vm.runInContext(`${take('async function saveSettings(', '\nfunction renderState(')}this.save=saveSettings;`, settingsContext);
+  const saving = settingsContext.save();
+  for (const name of controls) assert.equal(settingsContext[name].disabled, true);
+  finishSave({});
+  await saving;
+  assert.equal(settingsContext.settingsStatus.textContent, '设置已保存');
+  for (const name of controls) assert.equal(settingsContext[name].disabled, false);
+  settingsContext.api = async () => { throw new Error('settings rejected'); };
+  await settingsContext.save();
+  assert.equal(settingsContext.settingsStatus.textContent, '保存失败，请重试');
+  assert.equal(errors.at(-1), 'settings rejected');
+  for (const name of controls) assert.equal(settingsContext[name].disabled, false);
+  console.log('PASS: settings save without a manual multiplier');
   console.log('PASS: ordered mutations; single-flight polls; stale response ignored; queued-stop render barrier; timeout/queue recovery; connection failure/retry and stale-status isolation');
 })().catch(e=>{console.error(e);process.exitCode=1;});
