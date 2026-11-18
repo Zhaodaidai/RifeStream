@@ -22,7 +22,7 @@ import time
 from rife.sessions import SessionStore, atomic_json, read_json as read_file_json
 
 from rife.danmaku_match import canonical_bilibili_episode_url, load_item_danmaku
-from rife import mpv_danmaku
+from rife import mpv_danmaku, online
 from rife.paths import (
     DETACHED_FLAGS,
     HTTP_SCHEMES,
@@ -51,6 +51,8 @@ class Playback:
     start: float = 0.0
     spawned_at: float | None = None
     duration: float | None = None
+    resolved_source: str | None = None
+    prepared_input: dict | None = None
 
 
 PLAYBACK = Playback()
@@ -218,24 +220,28 @@ class Playlist:
                 return item, index
         return None, None
 
-    def add_sources(self, sources: list[str]) -> list[PlaylistItem]:
+    def add_sources(self, sources: list[str], *, online_title: str = "") -> list[PlaylistItem]:
         added: list[PlaylistItem] = []
         errors: list[str] = []
         with self._lock:
-            existing = {item.source for item in self.state.items}
+            existing = {online.official_playback_url(item.source) or item.source for item in self.state.items}
             for raw in sources:
                 try:
                     source = normalize_playlist_source(raw)
                 except ValueError as exc:
                     errors.append(str(exc))
                     continue
+                official = online.official_playback_url(source)
+                if official:
+                    source = official
                 if source in existing:
                     continue
                 item = PlaylistItem(
                     id=str(uuid.uuid4()),
                     source=source,
-                    title=display_title(source),
+                    title=online_title or display_title(source),
                     kind=source_kind(source),
+                    danmaku_url=official if official and "/bangumi/play/" in official else None,
                 )
                 self.state.items.append(item)
                 existing.add(source)
@@ -292,7 +298,7 @@ class Playlist:
         with self._lock:
             return self.state.settings
 
-    def select(self, item_id: str | None = None, offset: int = 0) -> PlaylistItem:
+    def select(self, item_id: str | None = None, offset: int = 0, *, commit: bool = True) -> PlaylistItem:
         with self._lock:
             if item_id:
                 item = self.item(item_id)
@@ -308,6 +314,8 @@ class Playlist:
                 if index < 0 or index >= len(self.state.items):
                     raise ValueError("No more items in that direction")
                 item = self.state.items[index]
+            if not commit:
+                return item
             self.state.current_id = item.id
             self.state.play_generation += 1
             self.state.last_error = None
@@ -554,6 +562,8 @@ def reset_playback() -> None:
     PLAYBACK.start = 0.0
     PLAYBACK.spawned_at = None
     PLAYBACK.duration = None
+    PLAYBACK.resolved_source = None
+    PLAYBACK.prepared_input = None
 
 
 
@@ -741,6 +751,7 @@ def spawn_stream(
     factor: int | None = None,
     scale_1080p: bool = False,
     item_id: str | None = None,
+    prepared_input: dict | None = None,
 ) -> None:
     global STREAM_PROCESS
     if output == "mpv":
@@ -751,6 +762,12 @@ def spawn_stream(
     command = stream_command(source, title, start, duration, output=output, model=model, factor=factor, scale_1080p=scale_1080p)
     owner = session_store().reserve(item_id, start, duration)
     session_id = owner["session_id"]
+    if prepared_input is not None:
+        with session_store().locked() as store:
+            active = store.read()
+            if active and active.get("session_id") == session_id:
+                active["prepared_input"] = prepared_input
+                atomic_json(store.path, active)
     PLAYBACK.session_id = session_id
     PLAYBACK.output = output
     command.extend(["--session-id", session_id])
@@ -783,9 +800,10 @@ def spawn_stream(
         raise
     process.rife_session_id = session_id
     STREAM_PROCESS = process
+    log_source = urlsplit(source)._replace(query="", fragment="").geturl() if is_http_source(source) else source
     threading.Thread(
         target=relay_stream_output,
-        args=(process.stdout, f"\nPlay: {source} start={start} session={session_id}\n", process, session_id),
+        args=(process.stdout, f"\nPlay: {log_source} start={start} session={session_id}\n", process, session_id),
         daemon=True,
         name="rife-stream-log",
     ).start()
@@ -862,6 +880,15 @@ def content_type(path: Path) -> str:
 PLAYLIST = Playlist()
 
 
+class WebServer(ThreadingHTTPServer):
+    allow_reuse_address = os.name != "nt"
+
+    def server_bind(self) -> None:
+        if os.name == "nt":
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
+
 class WebHandler(BaseHTTPRequestHandler):
     server_version = "RifeWebUI/1.0"
 
@@ -875,6 +902,25 @@ class WebHandler(BaseHTTPRequestHandler):
         path = unquote(parsed.path)
         if path == "/api/state":
             self.send_json(self.state_payload())
+            return
+        if path == "/api/online/resolvers":
+            self.send_json(online.public_resolvers())
+            return
+        if path in {"/api/online/search", "/api/online/episodes"}:
+            query = parse_qs(parsed.query)
+            provider = query.get("provider", [""])[0]
+            try:
+                if path.endswith("/search"):
+                    result = {"results": online.search(provider, query.get("q", [""])[0])}
+                else:
+                    result = {"episodes": online.episodes(provider, query.get("id", [""])[0])}
+                self.send_json(result)
+            except online.OnlineError as exc:
+                self.send_json({"error": str(exc)}, 502)
+            except (TypeError, KeyError, AttributeError, json.JSONDecodeError):
+                self.send_json({"error": "平台返回的搜索或分集数据格式已变更"}, 502)
+            except ValueError as exc:
+                self.send_json({"error": str(exc)}, 400)
             return
         if path == "/api/danmaku":
             # Explicit olink first; otherwise conservatively auto-match Bilibili.
@@ -905,6 +951,23 @@ class WebHandler(BaseHTTPRequestHandler):
             self.send_json({"error": str(exc)}, 400)
             return
         try:
+            if path == "/api/online/resolvers":
+                self.send_json(online.save_resolvers(body))
+                return
+            if path == "/api/online/items":
+                url = online.official_playback_url(body.get("url"))
+                if not url:
+                    raise ValueError("需要哔哩哔哩、腾讯视频或爱奇艺的官方播放链接")
+                label = body.get("title")
+                label = label.strip()[:200] if isinstance(label, str) else ""
+                added = PLAYLIST.add_sources([url], online_title=label)
+                item = added[0] if added else next(
+                    item for item in PLAYLIST.state.items if online.official_playback_url(item.source) == url
+                )
+                if body.get("play") is True:
+                    start_item(item.id)
+                self.send_json(self.state_payload())
+                return
             if path == "/api/danmaku/settings":
                 current = read_file_json(mpv_danmaku.SETTINGS_FILE)
                 if not body.get("only_if_unconfigured") or current is None:
@@ -978,6 +1041,9 @@ class WebHandler(BaseHTTPRequestHandler):
         except ValueError as exc:
             self.send_json({"error": str(exc)}, 400)
             return
+        except online.OnlineError as exc:
+            self.send_json({"error": str(exc)}, 502)
+            return
         except (OSError, RuntimeError) as exc:
             self.send_json({"error": f"Unable to start playback: {exc}"}, 500)
             return
@@ -1043,7 +1109,8 @@ class WebHandler(BaseHTTPRequestHandler):
             message = str(payload.get("error") or payload)
             if path.startswith("/api/"):
                 print(message, file=sys.stderr, flush=True)
-                if path not in {"/api/danmaku/source", "/api/danmaku/settings"}:
+                if (path not in {"/api/danmaku/source", "/api/danmaku/settings"}
+                        and not path.startswith("/api/online/")):
                     PLAYLIST.set_error(message)
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
@@ -1056,12 +1123,20 @@ class WebHandler(BaseHTTPRequestHandler):
 
 @serialized_control
 def start_item(item_id: str | None, offset: int = 0, start: float = 0.0) -> PlaylistItem:
-    item = PLAYLIST.select(item_id, offset)
+    item = PLAYLIST.select(item_id, offset, commit=False)
+    official = online.official_playback_url(item.source)
+    prepared = None
+    source = item.source
+    if official:
+        from rife.stream import prepared_input_payload
+        source, inspected = online.resolve_playback(official, prepared=True)
+        prepared = prepared_input_payload(inspected, source)
+    PLAYLIST.select(item.id)
     settings = PLAYLIST.settings()
     duration = PLAYBACK.duration if PLAYBACK.item_id == item.id else None
     start = clamp_seek(effective_start(start, settings), duration)
     spawn_stream(
-        item.source,
+        source,
         item.title,
         start,
         encode_duration(start, duration, settings),
@@ -1069,8 +1144,11 @@ def start_item(item_id: str | None, offset: int = 0, start: float = 0.0) -> Play
         model=settings.model,
         scale_1080p=settings.scale_1080p,
         item_id=item.id,
+        **({"prepared_input": prepared} if prepared else {}),
     )
     remember_playback(item.id, start)
+    PLAYBACK.resolved_source = source if official else None
+    PLAYBACK.prepared_input = prepared
     return item
 
 
@@ -1082,8 +1160,18 @@ def seek_to(seconds: float) -> PlaylistItem:
     settings = PLAYLIST.settings()
     duration = playback_snapshot(stream_running(), True)["duration"]
     seconds = clamp_seek(seconds, duration)
+    official = online.official_playback_url(item.source)
+    source = item.source
+    prepared = None
+    if official:
+        if PLAYBACK.item_id == item.id and PLAYBACK.resolved_source:
+            source, prepared = PLAYBACK.resolved_source, PLAYBACK.prepared_input
+        else:
+            from rife.stream import prepared_input_payload
+            source, inspected = online.resolve_playback(official, prepared=True)
+            prepared = prepared_input_payload(inspected, source)
     spawn_stream(
-        item.source,
+        source,
         item.title,
         seconds,
         encode_duration(seconds, duration, settings),
@@ -1091,8 +1179,11 @@ def seek_to(seconds: float) -> PlaylistItem:
         model=settings.model,
         scale_1080p=settings.scale_1080p,
         item_id=item.id,
+        **({"prepared_input": prepared} if prepared else {}),
     )
     remember_playback(item.id, seconds)
+    PLAYBACK.resolved_source = source if official else None
+    PLAYBACK.prepared_input = prepared
     return item
 
 
@@ -1108,7 +1199,9 @@ def main() -> int:
     if not WEBUI_DIR.is_dir():
         print(f"Missing web files: {WEBUI_DIR}", file=sys.stderr)
         return 2
-    server = ThreadingHTTPServer((args.host, args.port), WebHandler)
+    # Windows SO_REUSEADDR permits two listeners to share the same port.
+    # Exclusive binding ensures requests cannot alternate between server versions.
+    server = WebServer((args.host, args.port), WebHandler)
     lan = lan_ipv4()
     print(f"Web UI : http://127.0.0.1:{args.port}")
     print(f"LAN    : http://{lan}:{args.port}")

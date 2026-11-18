@@ -435,11 +435,32 @@ local function remove_thumbnail_files()
 end
 
 local activity_timer
+local hls_preview = false
+local submitted_time
+local rendered_time
+local segment_seek_timer
+local helper_request
+local restarting_helper = false
+local seek_deadline = 0
+local segment_seek_delay = 0.12
+local segment_seek_timeout = 5
+
+local function preview_path()
+    if properties["demuxer-via-network"] then
+        return properties["stream-open-filename"] or properties["path"]
+    end
+    return properties["path"]
+end
+
+local function mark_submitted(time)
+    submitted_time = time
+    seek_deadline = mp.get_time() + segment_seek_timeout
+end
 
 local function spawn(time)
     if disabled then return end
 
-    local path = properties["path"]
+    local path = preview_path()
     if path == nil then return end
 
     if options.quit_after_inactivity > 0 then
@@ -449,13 +470,9 @@ local function spawn(time)
         activity_timer:resume()
     end
 
-    local open_filename = properties["stream-open-filename"]
-    local ytdl = open_filename and properties["demuxer-via-network"] and path ~= open_filename
-    if ytdl then
-        path = open_filename
-    end
-
     remove_thumbnail_files()
+    real_w, real_h = nil, nil
+    rendered_time = nil
 
     local vid = properties["vid"]
     has_vid = vid or 0
@@ -464,14 +481,20 @@ local function spawn(time)
         mpv_path, "--no-config", "--msg-level=all=no", "--idle", "--pause", "--keep-open=always", "--really-quiet", "--no-terminal",
         "--load-scripts=no", "--osc=no", "--ytdl=no", "--load-stats-overlay=no", "--load-osd-console=no", "--load-auto-profiles=no",
         "--edition="..(properties["edition"] or "auto"), "--vid="..(vid or "auto"), "--no-sub", "--no-audio",
-        "--start="..time, allow_fast_seek and "--hr-seek=no" or "--hr-seek=yes",
-        "--ytdl-format=worst", "--demuxer-readahead-secs=0", "--demuxer-max-bytes=128KiB",
+        "--start="..time, allow_fast_seek and not hls_preview and "--hr-seek=no" or "--hr-seek=yes",
+        "--ytdl-format=worst", "--demuxer-readahead-secs=0", "--demuxer-max-bytes="..(hls_preview and "4MiB" or "128KiB"),
         "--vd-lavc-skiploopfilter=all", "--vd-lavc-software-fallback=1", "--vd-lavc-fast", "--vd-lavc-threads=2", "--hwdec="..(options.hwdec and "auto" or "no"),
         "--vf="..vf_string(filters_all, true),
         "--sws-scaler=fast-bilinear",
         "--video-rotate="..last_rotate,
         "--ovc=rawvideo", "--of=image2", "--ofopts=update=1", "--o="..options.thumbnail
     }
+
+    -- HLS needs enough room for a UHD keyframe while seeking among segments.
+    -- Keep the helper on the same transport policy as the main HLS player.
+    if hls_preview then
+        table.insert(args, "--demuxer-lavf-o-append=http_persistent=0")
+    end
 
     -- The helper has --no-config, so forward only source access options.
     -- Never inherit the main player's interpolation filter or scripts.
@@ -522,9 +545,23 @@ local function spawn(time)
 
     spawned = true
     spawn_waiting = true
+    if hls_preview then mark_submitted(time) end
 
-    subprocess(args, true,
+    local request
+    request = subprocess(args, true,
         function(success, result)
+            if request ~= helper_request then return end
+            helper_request = nil
+            if restarting_helper then
+                restarting_helper = false
+                spawned = false
+                if last_seek_time then
+                    segment_seek_timer:kill()
+                    segment_seek_timer.timeout = segment_seek_delay
+                    segment_seek_timer:resume()
+                end
+                return
+            end
             if spawn_waiting and (success == false or (result.status ~= 0 and result.status ~= -2)) then
                 spawned = false
                 spawn_waiting = false
@@ -566,6 +603,7 @@ local function spawn(time)
             end
         end
     )
+    helper_request = request
 end
 
 local function run(command)
@@ -576,7 +614,7 @@ local function run(command)
         if hPipe ~= winapi.INVALID_HANDLE_VALUE then
             local buf = command .. "\n"
             winapi.C.SetNamedPipeHandleState(hPipe, winapi.PIPE_NOWAIT, nil, nil)
-            winapi.C.WriteFile(hPipe, buf, #buf + 1, winapi._lpNumberOfBytesWritten, nil)
+            winapi.C.WriteFile(hPipe, buf, #buf, winapi._lpNumberOfBytesWritten, nil)
             winapi.C.CloseHandle(hPipe)
         end
 
@@ -607,8 +645,18 @@ local function run(command)
     end
 end
 
+local function remove_overlay()
+    if script_name then return end
+    if pre_0_30_0 then
+        mp.command_native({"overlay-remove", options.overlay_id})
+    else
+        mp.command_native_async({"overlay-remove", options.overlay_id}, function() end)
+    end
+end
+
 local function draw(w, h, script)
     if not w or not show_thumbnail then return end
+    if hls_preview and rendered_time ~= last_seek_time then return end
     if x ~= nil then
         local scale_w, scale_h = options.scale_factor ~= 1 and (w * options.scale_factor) or nil, options.scale_factor ~= 1 and (h * options.scale_factor) or nil
         if pre_0_30_0 then
@@ -692,6 +740,34 @@ local function request_seek()
     end
 end
 
+-- Keep only the latest hover while a costly segment seek is in flight.
+local function schedule_segment_seek(delay)
+    segment_seek_timer:kill()
+    segment_seek_timer.timeout = delay
+    segment_seek_timer:resume()
+end
+
+segment_seek_timer = mp.add_timeout(segment_seek_delay, function()
+    if not last_seek_time or restarting_helper then return end
+    if not spawned then
+        -- The helper already seeks to this position via --start.
+        spawn(last_seek_time)
+    elseif last_seek_time ~= submitted_time then
+        local remaining = seek_deadline - mp.get_time()
+        if remaining > 0 then
+            schedule_segment_seek(remaining)
+        elseif seek_deadline > 0 and helper_request and mp.abort_async_command then
+            -- Let the timed-out helper exit before reusing the output path.
+            restarting_helper = true
+            mp.abort_async_command(helper_request)
+        else
+            mark_submitted(last_seek_time)
+            seek()
+        end
+    end
+end)
+segment_seek_timer:kill()
+
 local function check_new_thumb()
     -- the slave might start writing to the file after checking existance and
     -- validity but before actually moving the file, so move to a temporary
@@ -704,6 +780,15 @@ local function check_new_thumb()
     spawn_waiting = false
     local w, h = real_res(effective_w, effective_h, finfo.size)
     if w then -- only accept valid thumbnails
+        if hls_preview then
+            if restarting_helper then return false end
+            seek_deadline = 0
+            if last_seek_time and last_seek_time ~= submitted_time then
+                schedule_segment_seek(segment_seek_delay)
+                return false
+            end
+            rendered_time = submitted_time
+        end
         move_file(tmp, options.thumbnail..".bgra")
 
         real_w, real_h = w, h
@@ -728,6 +813,7 @@ end)
 file_timer:kill()
 
 local function clear()
+    segment_seek_timer:kill()
     file_timer:kill()
     seek_timer:kill()
     if options.quit_after_inactivity > 0 then
@@ -740,12 +826,7 @@ local function clear()
     show_thumbnail = false
     last_x = nil
     last_y = nil
-    if script_name then return end
-    if pre_0_30_0 then
-        mp.command_native({"overlay-remove", options.overlay_id})
-    else
-        mp.command_native_async({"overlay-remove", options.overlay_id}, function() end)
-    end
+    remove_overlay()
 end
 
 local function quit()
@@ -776,7 +857,13 @@ local function thumb(time, r_x, r_y, script)
     end
 
     script_name = script
-    if last_x ~= x or last_y ~= y or not show_thumbnail then
+    local previous_time = last_seek_time
+    local changed = time ~= previous_time
+    last_seek_time = time
+    if hls_preview and changed and rendered_time and rendered_time == previous_time then
+        remove_overlay()
+    end
+    if last_x ~= x or last_y ~= y or not show_thumbnail or (hls_preview and changed) then
         show_thumbnail = true
         last_x, last_y = x, y
         draw(real_w, real_h, script)
@@ -789,10 +876,13 @@ local function thumb(time, r_x, r_y, script)
         activity_timer:resume()
     end
 
-    if time == last_seek_time then return end
-    last_seek_time = time
-    if not spawned then spawn(time) end
-    request_seek()
+    if not changed then return end
+    if hls_preview then
+        schedule_segment_seek(segment_seek_delay)
+    else
+        if not spawned then spawn(time) end
+        request_seek()
+    end
     if not file_timer:is_enabled() then file_timer:resume() end
 end
 
@@ -904,8 +994,14 @@ local function sync_changes(prop, val)
 end
 
 local function file_load()
+    run("quit")
     clear()
     spawned = false
+    local path = preview_path() or ""
+    hls_preview = mp.get_property("file-format") == "hls"
+        or (path:match("^[^?#]+") or path):lower():match("%.m3u8$") ~= nil
+    submitted_time, rendered_time, seek_deadline = nil, nil, 0
+    restarting_helper = false
     real_w, real_h = nil, nil
     last_real_w, last_real_h = nil, nil
     last_tone_mapping = nil

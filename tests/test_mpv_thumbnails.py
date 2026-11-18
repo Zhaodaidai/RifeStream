@@ -23,6 +23,10 @@ class ThumbnailTests(unittest.TestCase):
             subprocess.run([str(FFMPEG), '-v', 'error', '-f', 'lavfi', '-i',
                 'testsrc2=size=640x360:rate=24', '-t', '4', '-c:v', 'mpeg4',
                 '-q:v', '5', '-movflags', '+faststart', str(video)], check=True, creationflags=FLAGS)
+            subprocess.run([str(FFMPEG), '-v', 'error', '-f', 'lavfi', '-i',
+                'testsrc2=size=640x360:rate=24', '-t', '6', '-c:v', 'libx264',
+                '-preset', 'ultrafast', '-g', '24', '-f', 'hls', '-hls_time', '1',
+                '-hls_list_size', '0', str(root / 'sample.m3u8')], check=True, creationflags=FLAGS)
             requests = []
             class Handler(SimpleHTTPRequestHandler):
                 def do_GET(self):
@@ -30,7 +34,11 @@ class ThumbnailTests(unittest.TestCase):
                     if requests[-1] != 'required':
                         self.send_error(403)
                         return
-                    payload = video.read_bytes()
+                    path = Path(self.translate_path(self.path))
+                    if not path.is_file():
+                        self.send_error(404)
+                        return
+                    payload = path.read_bytes()
                     start, end = 0, len(payload) - 1
                     requested = self.headers.get('Range')
                     if requested:
@@ -39,7 +47,9 @@ class ThumbnailTests(unittest.TestCase):
                         end = min(end, int(last)) if last else end
                     self.send_response(206 if requested else 200)
                     self.send_header('Accept-Ranges', 'bytes')
-                    self.send_header('Content-Type', 'video/mp4')
+                    content_type = ('application/vnd.apple.mpegurl' if path.suffix == '.m3u8'
+                                    else 'video/mp2t' if path.suffix == '.ts' else 'video/mp4')
+                    self.send_header('Content-Type', content_type)
                     self.send_header('Content-Length', str(end - start + 1))
                     if requested: self.send_header('Content-Range', f'bytes {start}-{end}/{len(payload)}')
                     self.end_headers()
@@ -53,14 +63,19 @@ class ThumbnailTests(unittest.TestCase):
             script.write_text('''
 local utils = require 'mp.utils'
 local info
+local first
+local target = 1
 mp.register_script_message('thumbfast-info', function(json) info = utils.parse_json(json) end)
 mp.add_periodic_timer(0.2, function()
     if info and not info.disabled then
-        mp.commandv('script-message-to', 'thumbfast', 'thumb', '1', '10', '10')
+        mp.commandv('script-message-to', 'thumbfast', 'thumb', tostring(target), '10', '10')
         local f = io.open(info.thumbnail .. '.bgra', 'rb')
         if f then
-            local bytes = f:seek('end'); f:close()
-            if bytes == info.width * info.height * 4 then
+            local data = f:read('*a'); f:close()
+            if #data == info.width * info.height * 4 and target == 1 then
+                first = data
+                target = 3
+            elseif #data == info.width * info.height * 4 and data ~= first then
                 local output = io.open(os.getenv('THUMB_TEST_RESULT'), 'w')
                 output:write(utils.format_json(info)); output:close()
                 mp.commandv('quit')
@@ -71,7 +86,8 @@ end)
 mp.add_timeout(12, function() mp.msg.error(utils.format_json(info or {})); mp.commandv('quit', '2') end)
 ''', encoding='utf-8')
             try:
-                for source in [str(video), f'http://127.0.0.1:{server.server_port}/sample.mp4']:
+                for source in [str(video), f'http://127.0.0.1:{server.server_port}/sample.mp4',
+                               f'http://127.0.0.1:{server.server_port}/sample.m3u8?token=required']:
                     result = root / 'result.json'
                     result.unlink(missing_ok=True)
                     env = dict(os.environ, DISTILDRBA_THUMBFAST_MPV=str(MPV), THUMB_TEST_RESULT=str(result))

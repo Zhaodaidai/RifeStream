@@ -67,7 +67,8 @@ async function api(path, options = {}) {
   const modifying = options.method && options.method !== "GET";
   const request = async () => {
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 20000);
+    const timeout = setTimeout(() => controller.abort(),
+      ["/api/play", "/api/seek", "/api/online/items"].includes(path) ? 60000 : 20000);
     try {
       const response = await fetch(path, {
         headers: { "Content-Type": "application/json" },

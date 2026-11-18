@@ -85,7 +85,7 @@ def port_open(port: int, timeout: float = 0.5) -> bool:
 
 
 def capture(
-    command: list[str], *, cwd: Path | None = ROOT
+    command: list[str], *, cwd: Path | None = ROOT, timeout: float | None = None
 ) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         command,
@@ -95,6 +95,7 @@ def capture(
         encoding="utf-8",
         errors="replace",
         check=False,
+        timeout=timeout,
         creationflags=PROCESS_FLAGS,
     )
 

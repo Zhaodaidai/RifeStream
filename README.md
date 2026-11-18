@@ -42,6 +42,18 @@ MPV 窗口在运行后端的电脑上打开，暂停、跳转、音量、字幕�
 旧设置中的 HLS 自动迁移到 MPV；显式请求 HLS 输出会报错。
 设置保存中的 `interpolationModel is not defined` 已修复，模型固定为 DistilDRBA v2_lite。
 
+## 在线搜片与选集
+
+在 WebUI 顶栏点「搜索」，选择哔哩哔哩、腾讯视频或爱奇艺。可搜索片名，选中作品后挑选一集，也可直接输入「凡人修仙传 200集」或粘贴官方播放链接。选中后可以打开官方播放页、加入列表或启动补帧播放。
+
+顶栏「解析接口管理」直接填写完整接口链接，例如 `https://example.com/api/?4k&key=…&url=`，播放时自动在末尾拼接经过编码的官方播放地址。可另填备用接口链接，在 DASH 分片不可读时回退；留空关闭回退。支持自定义 HTTP/HTTPS 接口，无需单独填写密钥。配置保存在本机 `var/resolvers.json`，原 Coffee / VIP 密钥配置自动转换为完整链接。
+
+选择播放时会重新解析官方链接，同一播放会话内拖动进度时复用直链。B 站分集自动使用该集的官方弹幕。
+
+搜索和选集隐藏预告、先导片与抢先看内容。默认优先请求 4K，没有 4K 时使用接口返回的较低清晰度；可在接口管理中勾选「仅限 4K」。
+
+平台搜索与分集接口参考 [danmu_api](https://github.com/huangxd-/danmu_api/tree/main/danmu_api/sources) 和 [Bilibili API Collect](https://github.com/SocialSisterYi/bilibili-API-collect)。
+
 ## GPU 缩放后补帧
 
 网页勾选「缩小到 1080P 后补帧」，下次播放生效；CLI 使用 `--scale-1080p`。
@@ -97,3 +109,14 @@ MPV 的 uosc 进度条支持鼠标悬停画面预览，使用项目内附带的 
 本地文件和可定位的 HTTP/HTTPS 视频均启用；网络请求头与代理自动继承。
 预览按需生成，最大 320×180，闲置 15 秒后释放预览进程；主播放补帧不受预览滤镜影响。
 首次悬停或网络跳转可能需要短暂等待。不支持定位的直播流不显示缩略图。
+连续悬停时合并 HLS 定位请求，只处理最新位置，并复用已生成的当前预览。HLS 预览从目标附近的分片取帧，分片边界处的画面时间可能和鼠标位置略有偏差。
+
+静态单文件 DASH（SegmentBase）按原清单拆出视频与音频地址交给 MPV，保持原始分辨率和音轨，
+避免 DASH 解复用器在未缓存位置 seek 卡住；thumbfast 直接读取同一视频轨。
+实现参考 [yt-dlp 的 Bilibili DASH 分轨](https://github.com/yt-dlp/yt-dlp/blob/master/yt_dlp/extractor/bilibili.py)
+与 [MPV 独立音轨加载](https://github.com/mpv-player/mpv/blob/master/player/loadfile.c)，预览沿用
+[thumbfast](https://github.com/po5/thumbfast)。
+清单选轨和媒体信息在同一次播放会话中复用，启动子进程及网页跳转不重复解析和探测。
+没有视频下载、重封装或 Python 像素管道，主播放仍走 NVDEC → CUDA/TensorRT → Vulkan；
+独立缩略图进程的软件缩图不计入主播放的 GPU 零拷贝路径。
+动态 DASH、加密清单、多 Period 和 SegmentTemplate 保留 MPV 原生解复用。

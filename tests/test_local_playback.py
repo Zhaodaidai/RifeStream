@@ -7,6 +7,48 @@ from rife import stream, webui
 
 
 class LocalPlaybackTests(unittest.TestCase):
+    def test_hls_player_disables_segment_connection_reuse_only_for_hls(self):
+        for extension in ("m3u8", "mp4"):
+            source = self.source()
+            source.video = "https://example.test/video." + extension + "?signed=1"
+            with patch.object(stream, "resolve_mpv", return_value="/fixture/mpv"):
+                command = stream.build_mpv_command(self.arguments(), source)
+            self.assertEqual("--demuxer-lavf-o-append=http_persistent=0" in command,
+                             extension == "m3u8")
+    def test_prepared_session_reuses_tracks_without_probe_or_manifest_request(self):
+        args = self.arguments('--session-id', 'session-one')
+        args.input = "https://cdn.test/a.mpd"
+        prepared = self.source()
+        prepared.video = "https://cdn.test/video.m4s?signature=keep"
+        prepared.audio = "https://cdn.test/audio.m4s?signature=keep"
+        prepared.headers = ["User-Agent: libmpv"]
+        record = {"session_id": "session-one",
+                  "prepared_input": stream.prepared_input_payload(prepared, args.input)}
+        with patch.object(stream, "session_store") as store, \
+                patch.object(stream, "probe_media") as probe, \
+                patch("rife.dash.split_static_dash") as split:
+            store.return_value.read.return_value = record
+            restored = stream.prepare_input(args)
+            self.assertEqual(restored.video, prepared.video)
+            self.assertEqual(restored.audio, prepared.audio)
+            self.assertEqual(restored.info, prepared.info)
+            probe.assert_not_called()
+            split.assert_not_called()
+            args.input = "https://cdn.test/other.mpd"
+            self.assertIsNone(stream.restore_prepared_input(args))
+            args.input = "https://cdn.test/a.mpd"
+            args.session_id = "session-two"
+            self.assertIsNone(stream.restore_prepared_input(args))
+
+    def test_dash_player_uses_same_user_agent_as_probe(self):
+        source = self.source()
+        source.video = "https://example.test/a.mpd"
+        source.headers = ["User-Agent: libmpv"]
+        with patch.object(stream, "resolve_mpv", return_value="/fixture/mpv"):
+            command = stream.build_mpv_command(self.arguments(), source)
+        self.assertIn("--user-agent=libmpv", command)
+        self.assertNotIn("--http-header-fields-append=User-Agent: libmpv", command)
+
     def arguments(self, *extra):
         with patch('sys.argv', ['stream', '/fixture/video.mkv', *extra]):
             return stream.parse_args()

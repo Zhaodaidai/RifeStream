@@ -51,3 +51,14 @@ dialog{width:min(540px,calc(100% - 32px));max-height:calc(100dvh - 32px);padding
 .danmaku-panel .danmaku-link-actions button { flex: 1; min-height: 34px; padding: 6px 10px; font-size: 12px; color: var(--text); background: var(--panel-2); border: 1px solid var(--line); border-radius: 5px; }
 .danmaku-panel .danmaku-link-actions button:first-child { color: var(--accent); }
 .danmaku-panel .danmaku-link-actions button:disabled { opacity: .5; cursor: default; }
+.online-search{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:8px}
+.online-search input,.online-field select{min-width:0;width:100%}
+.online-field{display:grid;grid-template-columns:auto minmax(0,1fr);align-items:center;gap:12px;margin-top:14px;font-size:13px}
+.online-link{display:inline-block;color:var(--accent);font-size:13px;margin-top:14px}
+#onlineStatus,#onlineError{margin-top:10px}
+#onlineDialog .dialog-actions{flex-wrap:wrap}
+@media(max-width:420px){.online-search{grid-template-columns:1fr auto}.online-search select{grid-column:1/-1}}
+.header-meta button{font-size:12px;min-height:36px;padding:7px 12px;white-space:nowrap}
+#resolverForm{display:flex;flex-direction:column;gap:14px}
+#resolverForm input[type=url]{min-width:0;width:100%;color:var(--text);background:var(--panel);border:1px solid var(--line);padding:10px;border-radius:7px}
+@media(max-width:740px){.top-inner{flex-wrap:wrap;gap:12px}.header-meta{gap:8px;flex-wrap:wrap}.header-meta button{padding:7px 10px}}

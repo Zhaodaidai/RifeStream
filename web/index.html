@@ -13,7 +13,7 @@
   <header class="top">
     <div class="top-inner">
       <div class="brand"><span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 5 11 7-11 7z"/></svg></span><h1>DistilDRBA<span>视频工作台</span></h1></div>
-      <div class="header-meta"><span class="status" id="streamStatus" role="status">待机</span><span class="local-label">本地 MPV 控制台</span></div>
+      <div class="header-meta"><button type="button" id="openOnlineBtn" aria-haspopup="dialog" aria-controls="onlineDialog">搜索</button><button type="button" id="openResolversBtn" aria-haspopup="dialog" aria-controls="resolverDialog">解析接口管理</button><span class="status" id="streamStatus" role="status">待机</span></div>
     </div>
   </header>
   <main id="main" tabindex="-1">
@@ -78,6 +78,45 @@
       <div class="dialog-actions"><button type="button" id="cancelAddBtn">取消</button><button type="submit" id="finishAddBtn" class="primary">完成</button></div>
     </form>
   </dialog>
+  <dialog id="resolverDialog" aria-labelledby="resolverTitle">
+    <form id="resolverForm">
+      <div class="dialog-heading"><div><h2 id="resolverTitle">解析接口管理</h2><p>粘贴完整接口链接，以 url= 结尾，播放时自动拼接官方播放地址。</p></div></div>
+      <label for="resolverEndpoint">解析接口链接</label>
+      <input id="resolverEndpoint" type="url" required autocomplete="off" spellcheck="false" placeholder="https://example.com/api/?key=…&amp;url=">
+      <label for="resolverFallbackEndpoint">备用接口链接（可选）</label>
+      <input id="resolverFallbackEndpoint" type="url" autocomplete="off" spellcheck="false" placeholder="DASH 分片不可读时使用，留空关闭回退">
+      <p class="hint">默认优先 4K，没有 4K 时使用片源提供的较低清晰度。</p>
+      <label class="switch"><input id="resolverRequire4k" type="checkbox">仅限 4K（可选，缺少 4K 时取消播放）</label>
+      <p id="resolverFeedback" class="hint" role="status"></p>
+      <div class="dialog-actions"><button type="button" id="resolverClose">关闭</button><button type="submit" id="resolverSave" class="primary">保存</button></div>
+    </form>
+  </dialog>
+  <dialog id="onlineDialog" aria-labelledby="onlineTitle">
+    <div class="dialog-heading"><div><h2 id="onlineTitle">搜片选集</h2><p>选择平台并搜索片名，支持输入集号，例如「凡人修仙传 200集」。</p></div></div>
+    <form id="onlineSearchForm" class="online-search">
+      <select id="onlineProvider" aria-label="搜索平台">
+        <option value="bilibili">哔哩哔哩</option>
+        <option value="tencent">腾讯视频</option>
+        <option value="iqiyi">爱奇艺</option>
+      </select>
+      <input type="text" id="onlineQuery" aria-label="片名或官方播放链接" placeholder="输入片名或官方链接" required maxlength="2048" autofocus>
+      <button type="submit" id="onlineSearchBtn">搜索</button>
+    </form>
+    <div id="onlineResultRow" class="online-field" hidden>
+      <label for="onlineResult">作品</label><select id="onlineResult"></select>
+    </div>
+    <div id="onlineEpisodeRow" class="online-field" hidden>
+      <label for="onlineEpisode">分集</label><select id="onlineEpisode"></select>
+    </div>
+    <a id="onlineOfficial" class="online-link" target="_blank" rel="noopener noreferrer" hidden>打开官方播放页 ↗</a>
+    <p id="onlineStatus" class="hint" role="status"></p>
+    <p id="onlineError" class="error" role="alert" hidden></p>
+    <div class="dialog-actions">
+      <button type="button" id="onlineClose">关闭</button>
+      <button type="button" id="onlineAdd" disabled>加入列表</button>
+      <button type="button" id="onlinePlay" class="primary" disabled>补帧播放</button>
+    </div>
+  </dialog>
   <dialog id="clearDialog" aria-labelledby="clearDialogTitle" aria-describedby="clearDescription">
     <form id="clearForm">
       <div class="dialog-heading"><div><h2 id="clearDialogTitle">清空播放列表？</h2><p id="clearDescription">将移除列表中的全部媒体，并停止当前播放。此操作不会删除源文件。</p></div></div>
@@ -94,5 +133,6 @@
   <script src="/danmaku.js"></script>
   <script src="/mpv-danmaku.js?v=20261118-1"></script>
   <script src="/app.js?v=20261118-mpv"></script>
+  <script src="/online.js"></script>
 </body>
 </html>

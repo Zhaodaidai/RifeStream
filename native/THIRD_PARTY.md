@@ -17,3 +17,8 @@ Mozilla Public License 2.0; license included in `mpv/thumbfast/LICENSE`.
 Local changes: select the pipeline MPV through `DISTILDRBA_THUMBFAST_MPV`,
 and forward HTTP headers, user agent, referrer, proxy and cookie options to the helper.
 The helper runs without project scripts or the DistilDRBA filter.
+For HLS, the helper disables persistent segment connections and allows a 4 MiB
+demuxer buffer for UHD keyframes; other sources keep upstream buffer defaults.
+HLS previews seek without extra demuxer preroll to avoid decoding earlier
+segments. The preview scheduler coalesces hover requests and reuses the current
+frame.

@@ -40,6 +40,7 @@ DEFAULT_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36"
 )
+DASH_USER_AGENT = "libmpv"
 BITMAP_SUBTITLE_CODECS = {
     "dvd_subtitle",
     "dvb_subtitle",
@@ -224,8 +225,17 @@ def ffmpeg_input_options(
         # HLS demuxer only. The HTTP protocol used for .mp4 rejects this option.
         if parsed.path.lower().endswith(".m3u8"):
             options.extend(["-http_persistent", "0"])
-    if headers:
-        options.extend(["-headers", "\r\n".join(headers) + "\r\n"])
+    raw_headers = []
+    for header in headers:
+        name, _, value = header.partition(":")
+        if name.strip().lower() == "user-agent":
+            # DASH demuxers propagate the protocol option to audio/video requests.
+            # A raw header can conflict with the nested request's default User-Agent.
+            options.extend(["-user_agent", value.strip()])
+        else:
+            raw_headers.append(header)
+    if raw_headers:
+        options.extend(["-headers", "\r\n".join(raw_headers) + "\r\n"])
     if proxy:
         options.extend(["-http_proxy", proxy])
     return options
@@ -240,7 +250,7 @@ def safe_float(value: object) -> float | None:
 
 
 def probe_media(
-    input_source: str, headers: list[str], proxy: str | None
+    input_source: str, headers: list[str], proxy: str | None, *, timeout: float | None = None
 ) -> tuple[MediaInfo, list[SubtitleTrack]]:
     command = [
         str(FFPROBE),
@@ -254,7 +264,7 @@ def probe_media(
         "json",
         input_source,
     ]
-    result = capture(command)
+    result = capture(command, timeout=timeout) if timeout is not None else capture(command)
     if result.returncode != 0:
         detail = result.stderr.strip()
         if detail:
@@ -448,6 +458,9 @@ def parse_args() -> argparse.Namespace:
 
 
 def prepare_input(args: argparse.Namespace) -> StreamInput:
+    cached = restore_prepared_input(args)
+    if cached is not None:
+        return cached
     headers = normalize_headers(args.http_header_field)
     video = normalize_source(args.input, "Input")
     audio = normalize_source(args.audio_input, "Audio input") if args.audio_input else None
@@ -464,17 +477,49 @@ def prepare_input(args: argparse.Namespace) -> StreamInput:
     if is_http_source(video) and not any(
         header.lower().startswith("user-agent:") for header in headers
     ):
-        headers = [f"User-Agent: {DEFAULT_USER_AGENT}", *headers]
-    info, tracks = probe_media(video, headers, args.http_proxy)
-    rate = info.frame_rate
-    return StreamInput(
-        video,
-        audio,
-        headers,
-        title,
-        info,
-        rate,
-    )
+        agent = DASH_USER_AGENT if urlsplit(video).path.lower().endswith(".mpd") else DEFAULT_USER_AGENT
+        headers = [f"User-Agent: {agent}", *headers]
+    return inspect_input(video, headers, args.http_proxy, audio=audio, title=title)
+
+
+def inspect_input(video, headers, proxy=None, *, audio=None, title=None, timeout=None):
+    from rife.dash import split_static_dash
+    video, dash_audio = split_static_dash(video, headers, proxy)
+    info, _ = probe_media(video, headers, proxy, timeout=timeout) if timeout else probe_media(video, headers, proxy)
+    return StreamInput(video, audio or dash_audio, headers, title, info, info.frame_rate)
+
+
+def prepared_input_payload(source, original):
+    return {"original": original, "video": source.video, "audio": source.audio,
+            "headers": source.headers, "width": source.info.width, "height": source.info.height,
+            "duration": source.info.duration, "rate": str(source.rate)}
+
+
+def restore_prepared_input(args):
+    # Only the matching worker session can reuse metadata from its parent.
+    # Nothing is cached across independent playback requests or refreshed URLs.
+    session = getattr(args, "session_id", None)
+    if (not session or args.http_proxy or args.ytdl_format or args.http_header_field
+            or args.audio_input):
+        return None
+    owner = session_store().read()
+    if not owner or owner.get("session_id") != session:
+        return None
+    cached = owner.get("prepared_input") or {}
+    if cached.get("original") != args.input:
+        return None
+    try:
+        rate = Fraction(cached["rate"])
+        width, height = int(cached["width"]), int(cached["height"])
+        if rate <= 0 or width <= 0 or height <= 0:
+            return None
+        video = normalize_source(cached["video"], "Video")
+        audio = normalize_source(cached["audio"], "Audio") if cached.get("audio") else None
+        headers = normalize_headers(cached["headers"])
+        info = MediaInfo(rate, width, height, safe_float(cached.get("duration")))
+        return StreamInput(video, audio, headers, args.title, info, rate)
+    except (KeyError, TypeError, ValueError, ZeroDivisionError):
+        return None
 
 
 def session_store() -> SessionStore:
@@ -574,12 +619,20 @@ def build_mpv_command(args: argparse.Namespace, source: StreamInput) -> list[str
         command.append(f"--length={args.duration}")
     if source.title:
         command.append(f"--force-media-title={source.title}")
+    if urlsplit(source.video).path.lower().endswith(".m3u8"):
+        # Match FFprobe's HLS transport: resolver/CDN segment connections can
+        # close between requests, so do not reuse them for subsequent segments.
+        command.append("--demuxer-lavf-o-append=http_persistent=0")
     if args.no_audio:
         command.append("--audio=no")
     elif source.audio:
         command += [f"--audio-file={source.audio}", "--aid=auto"]
     for header in source.headers:
-        command.append("--http-header-fields-append=" + header)
+        name, _, value = header.partition(":")
+        if name.strip().lower() == "user-agent":
+            command.append("--user-agent=" + value.strip())
+        else:
+            command.append("--http-header-fields-append=" + header)
     if args.http_proxy:
         command.append(f"--http-proxy={args.http_proxy}")
     if args.no_subtitles:

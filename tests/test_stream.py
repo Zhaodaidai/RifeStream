@@ -22,6 +22,13 @@ from rife.stream import (
 
 
 class StreamInputTests(unittest.TestCase):
+    def test_dash_user_agent_is_a_protocol_option_not_a_raw_header(self):
+        options = ffmpeg_input_options("https://example.test/a.mpd", [
+            "User-Agent: libmpv", "Referer: https://example.test/",
+        ], None)
+        self.assertEqual(options[options.index("-user_agent") + 1], "libmpv")
+        self.assertEqual(options[options.index("-headers") + 1], "Referer: https://example.test/\r\n")
+
     def test_probe_media_reads_video_and_subtitles_in_one_probe(self) -> None:
         result = mock.Mock(
             returncode=0,
