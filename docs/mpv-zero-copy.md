@@ -5,7 +5,7 @@
 
 ## 模型与路径
 
-本项目只保留 **DistilDRBA v2_lite**，默认自动选择整数倍率：低于 60 FPS 时取不超过 120 FPS 的最大整数倍率；60 FPS 及以上统一 ×2。
+本项目只保留 **DistilDRBA v2_lite**，默认自动选择整数倍率。低于 60 FPS 时取不超过 130 FPS 的最大整数倍率，60 FPS 及以上统一 ×2。
 已删除 RIFE 的 VS 推理分支、ONNX 选择、TensorRT 双模型分支、固定 2 倍规则和 UI 模型切换。
 旧播放列表中的 RIFE 设置读取时迁移为 DistilDRBA，旧倍率忽略，自动选择；CLI/API 显式选择 RIFE 会报错。
 为避免破坏共享目录、协议和现有配置，Python 包名 `rife` 和通用 `RIFE_*` 环境变量仍保留。
@@ -99,7 +99,7 @@ runtime\python.exe run.py stream "D:\video\input.mkv" --output mpv --factor 3
 首次播放会在独立 Python 子进程导出 DistilDRBA ONNX，再在播放 GPU 上用 `trtexec` 生成 TensorRT 引擎。
 模型导出需要已安装的 CUDA PyTorch、`vsdrba_distilled` 和 `onnx`；导出结束后释放子进程，播放时不使用 PyTorch 搬帧。
 2/3/4/5 倍共享同尺寸引擎，缓存按模型摘要、原始尺寸、GPU UUID、驱动和构建工具摘要隔离并校验。
-缓存位于 `%LOCALAPPDATA%\rife\engines\native`，不是旧 RIFE ONNX/引擎目录。
+ONNX 模型和 TensorRT 引擎都缓存在项目根目录下的 `.engines/native/`。
 
 ## 支持边界与验收
 

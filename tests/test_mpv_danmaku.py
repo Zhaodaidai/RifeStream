@@ -19,6 +19,14 @@ class MpvDanmakuTests(unittest.TestCase):
         self.assertEqual(dm.normalize_settings({'enabled': False, 'speed': 1.5})['enabled'], False)
         self.assertEqual(dm.normalize_settings({'speed': -2})['speed'], 1)
 
+    def test_speed_accepts_point_one_and_rejects_values_below_it(self):
+        self.assertEqual(dm.normalize_settings({'speed': 0.1}, strict=True)['speed'], 0.1)
+        with self.assertRaises(ValueError):
+            dm.normalize_settings({'speed': 0.09}, strict=True)
+        entries = dm.layout_comments([dict(time=0, text='slow', mode=1)],
+                                    {**dm.DEFAULTS, 'speed': 0.1})
+        self.assertAlmostEqual(entries[0]['end'] - entries[0]['time'], 80)
+
     def test_safe_plain_text_preserves_emoji_alt_without_remote_image_markup(self):
         text = dm.plain_text('中文 <img src="https://x/a" alt="[开心]" onerror="x"> &amp; <img src="a">\nnext')
         self.assertEqual(text, '中文 [开心] & □ next')

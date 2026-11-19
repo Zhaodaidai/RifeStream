@@ -5,6 +5,7 @@ function fixture(saved=null) {
   const fields={}, calls=[], errors=[], renders=[];
   const local={value:saved};
   const document={activeElement:null,createElement(){return {};},getElementById(id){
+    if (id === 'nativeDanmakuDelay') return null;
     return fields[id] ||= {value:'',checked:false,options:[25,50,75,100].map(value=>({value:String(value)})),
       addEventListener(name,fn){this[name]=fn;},reportValidity(){return true;},appendChild(option){this.options.push(option);}};
   }};
@@ -28,6 +29,7 @@ const state={danmaku_configured:true,danmaku_settings:{enabled:true,opacity:80,f
  const pending=f.ui.save();f.ui.save();assert.equal(f.calls.length,1);
  assert.equal(f.calls[0].path,'/api/danmaku/settings');
  assert.equal(f.calls[0].body.fontSize,27);
+ assert.equal('delay' in f.calls[0].body,false);
  assert.equal(f.fields.nativeDanmakuEnabled.disabled,true);
  f.resolve(state);await pending;assert.equal(f.renders.length,1);
  assert.equal(f.fields.nativeDanmakuEnabled.disabled,false);

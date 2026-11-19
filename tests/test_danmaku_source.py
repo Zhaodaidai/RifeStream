@@ -11,6 +11,39 @@ URL = 'https://www.bilibili.com/bangumi/play/ep3854813'
 
 
 class ManualDanmakuTests(unittest.TestCase):
+    def test_official_playlist_sources_load_exact_episode_on_all_platforms(self):
+        urls = [
+            "https://v.qq.com/x/cover/mzc002003lw1kp8/b4101yrsacv.html",
+            "https://www.iqiyi.com/v_123abc.html",
+            "https://v.youku.com/v_show/id_XNjUwMjYwNTE3Ng==.html",
+            "https://www.mgtv.com/b/315592/3986748.html",
+        ]
+        with tempfile.TemporaryDirectory() as folder:
+            playlist = webui.Playlist(Path(folder) / "playlist.json")
+            playlist.add_sources(urls)
+            reloaded = webui.Playlist(playlist.path)
+            for item in reloaded.state.items:
+                with self.subTest(source=item.source), \
+                        patch.object(dm, "load_resolved_danmaku", return_value=[{"time": 1, "text": "test"}]) as load, \
+                        patch.object(dm, "_cached_auto") as auto:
+                    result = dm.load_item_danmaku(vars(item))
+                    load.assert_called_once_with(item.source)
+                    self.assertEqual(result["source_url"], item.source)
+                    auto.assert_not_called()
+            playlist.add_sources([URL])
+            item = vars(webui.Playlist(playlist.path).state.items[-1])
+            for source in (item, {**item, "danmaku_url": URL, "olink": "https://example.com/legacy"}):
+                with self.subTest(source=source), \
+                        patch.object(dm, "load_danmaku", return_value=[{"time": 1, "text": "test"}]) as direct, \
+                        patch.object(dm, "load_resolved_danmaku") as resolver, \
+                        patch.object(dm, "_cached_auto") as auto:
+                    result = dm.load_item_danmaku(source)
+                    direct.assert_called_once_with(URL)
+                    resolver.assert_not_called()
+                    auto.assert_not_called()
+                    self.assertEqual(result["source_url"], URL)
+                    self.assertEqual(len(result["comments"]), 1)
+
     def make_playlist(self, folder):
         path = Path(folder) / 'playlist.json'
         payload = {'items': [

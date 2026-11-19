@@ -1,4 +1,5 @@
 import argparse
+import subprocess
 from fractions import Fraction
 from unittest import mock
 import sys
@@ -47,6 +48,28 @@ class StreamInputTests(unittest.TestCase):
         self.assertEqual(info, MediaInfo(Fraction(25), 1920, 1080, 60.0))
         self.assertEqual(tracks, [SubtitleTrack(0, "ass", "chi", None, True)])
         capture.assert_called_once()
+
+    def test_probe_timeout_preserves_hls_segment_http_status_without_signed_urls(self):
+        source = "https://cdn.test/video.m3u8?secret=keep"
+        stderr = b"[https] HTTP error 403 Forbidden\nFailed to open segment 'https://cdn.test/a.ts?secret=keep'\n"
+        for output in (stderr, stderr.decode()):
+            with self.subTest(output_type=type(output)), mock.patch(
+                "rife.stream.capture", side_effect=subprocess.TimeoutExpired(
+                    ["ffprobe", source], 8, stderr=output)
+            ):
+                with self.assertRaisesRegex(RuntimeError, r"HTTP 403") as error:
+                    probe_media(source, [], None, timeout=8)
+                self.assertNotIn("secret", str(error.exception))
+        with mock.patch("rife.stream.capture", side_effect=subprocess.TimeoutExpired(["ffprobe"], 8)):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                probe_media(source, [], None, timeout=8)
+
+    def test_probe_failure_preserves_http_status_before_final_generic_error(self):
+        result = mock.Mock(returncode=1, stdout="",
+                           stderr="HTTP error 402 Payment Required\nInvalid data found when processing input")
+        with mock.patch("rife.stream.capture", return_value=result):
+            with self.assertRaisesRegex(RuntimeError, "HTTP 402"):
+                probe_media("https://cdn.test/video.m3u8", [], None)
 
     def test_old_stream_does_not_own_cleanup_after_replacement(self) -> None:
         with mock.patch("rife.stream.read_pid", return_value=999999), mock.patch(

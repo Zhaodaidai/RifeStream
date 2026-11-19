@@ -3,72 +3,70 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#101214">
+  <meta name="theme-color" content="#2b0707">
   <title>DistilDRBA · 播放工作台</title>
-  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40'%3E%3Crect width='40' height='40' rx='10' fill='%2300b2ff'/%3E%3Cpath d='m15 10 14 10-14 10z' fill='%23101214'/%3E%3C/svg%3E">
-  <link rel="stylesheet" href="/styles.css?v=20261118-mpv">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40'%3E%3Crect width='40' height='40' rx='10' fill='%23e32626'/%3E%3Cpath d='m15 10 14 10-14 10z' fill='%2308090a'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/styles.css?v=black-red-mobile-1">
 </head>
 <body>
-  <a class="skip-link" href="#main">跳至播放列表</a>
+  <a class="skip-link" href="#playlistTitle">跳至播放列表</a>
   <header class="top">
     <div class="top-inner">
       <div class="brand"><span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 5 11 7-11 7z"/></svg></span><h1>DistilDRBA<span>视频工作台</span></h1></div>
-      <div class="header-meta"><button type="button" id="openOnlineBtn" aria-haspopup="dialog" aria-controls="onlineDialog">搜索</button><button type="button" id="openResolversBtn" aria-haspopup="dialog" aria-controls="resolverDialog">解析接口管理</button><span class="status" id="streamStatus" role="status">待机</span></div>
+      <div class="header-meta"><button type="button" id="openOnlineBtn" aria-haspopup="dialog" aria-controls="onlineDialog" class="header-icon" aria-label="搜索影片" title="搜索影片"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="m16 16 4 4"/></svg></button><button type="button" id="openResolversBtn" aria-haspopup="dialog" aria-controls="resolverDialog" class="header-icon" aria-label="解析接口管理" title="解析接口管理"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 7h6m4 0h6M4 17h10m4 0h2"/><circle cx="12" cy="7" r="2"/><circle cx="16" cy="17" r="2"/></svg></button><span class="status" id="streamStatus" role="status">待机</span></div>
     </div>
   </header>
   <main id="main" tabindex="-1">
-    <div class="page-heading"><div><p class="eyebrow">LOCAL PLAYBACK</p><h2>播放工作台<span class="heading-dot">.</span></h2><p class="page-description">管理媒体，在 MPV 中流畅播放。</p></div><span class="workspace-label">DistilDRBA / GPU</span></div>
     <div class="workspace">
-      <section class="control-panel card" aria-label="MPV 播放控制">
-        <div class="section-heading"><span class="eyebrow">NOW SELECTED</span><span class="mode-badge">本地 MPV</span></div>
-        <h2 class="now" id="nowPlaying">选择媒体，开始播放</h2>
-        <p id="playerHint" class="hint" role="status">添加媒体后，在 MPV 窗口播放</p>
-        <div class="transport" aria-label="MPV 播放操作">
-          <button type="button" id="previousBtn" disabled>上一集</button>
-          <button type="button" id="playBtn" class="primary" disabled><span aria-hidden="true">▶</span><span id="playLabel">播放</span></button>
-          <button type="button" id="nextBtn" disabled>下一集</button>
-          <button type="button" id="stopBtn" class="quiet" disabled>停止</button>
-        </div>
-        <div class="settings-heading"><h3>播放设置</h3><span>下次播放生效</span></div>
-        <div class="playback-settings">
-          <div class="field"><span>补帧模型</span><strong>DistilDRBA v2_lite</strong></div>
-          <label class="field"><span>片头时长</span><input type="text" id="introSeconds" value="0:00" placeholder="1:30" autocomplete="off" aria-label="片头时长" aria-describedby="introError"></label>
-          <label class="switch"><input type="checkbox" id="scale1080p" title="大尺寸视频等比例缩小到 1920×1080 范围，小片源保持原尺寸"><span>缩小到 1080P 后补帧</span></label>
-          <label class="switch"><input type="checkbox" id="skipIntro"><span>跳过片头</span></label>
-        </div>
-        <div class="settings-feedback"><p id="introError" class="error" role="alert" hidden></p><span id="settingsStatus" role="status"></span></div>
-        <p class="error" id="errorBox" role="alert" hidden></p>
-        <details class="danmaku-settings">
-          <summary>MPV 弹幕设置与来源</summary>
-          <div class="native-danmaku-controls" id="nativeDanmakuControls">
-            <label class="switch"><input type="checkbox" id="nativeDanmakuEnabled"><span>显示弹幕</span></label>
-            <label class="field">透明度<select id="nativeDanmakuOpacity"><option value="25">25%</option><option value="50">50%</option><option value="75">75%</option><option value="100">100%</option></select></label>
-            <label class="field">字号<input id="nativeDanmakuFontSize" type="number" min="12" max="36" step="1" value="24"></label>
-            <label class="field">显示区域<select id="nativeDanmakuArea"><option value="25">1/4 屏</option><option value="50">半屏</option><option value="75">3/4 屏</option><option value="100">全屏</option></select></label>
-            <label class="field">弹幕速度<input id="nativeDanmakuSpeed" type="number" min="0.5" max="2" step="0.1" value="1"></label>
-            <label class="field">弹幕延迟（秒）<input id="nativeDanmakuDelay" type="number" min="-120" max="120" step="0.1" value="0"></label>
-            <p class="hint">播放中即时生效；MPV 按 D 临时开关弹幕。正延迟让弹幕晚出现。</p>
-            <p id="nativeDanmakuStatus" class="hint" role="status"></p>
-            <button type="button" id="reloadDanmakuBtn">重新匹配 / 加载弹幕</button>
+      <div class="workspace-main" role="region" aria-label="播放控制与设置" tabindex="0">
+        <section class="control-panel card" aria-label="MPV 播放控制">
+          <div class="section-heading"><span class="eyebrow">当前媒体</span><span class="mode-badge">本地 MPV</span></div>
+          <h2 class="now" id="nowPlaying">选择媒体，开始播放</h2>
+          <p id="playerHint" class="hint" role="status">添加媒体后，在 MPV 窗口播放</p>
+          <div class="transport" aria-label="MPV 播放操作">
+            <button type="button" id="previousBtn" disabled>上一集</button>
+            <button type="button" id="playBtn" class="primary" disabled><span aria-hidden="true">▶</span><span id="playLabel">播放</span></button>
+            <button type="button" id="nextBtn" disabled>下一集</button>
+            <button type="button" id="stopBtn" class="quiet" disabled>停止</button>
           </div>
-          <form id="danmakuSourceForm">
-            <label for="danmakuSource">弹幕链接</label>
-            <input type="url" id="danmakuSource" placeholder="https://www.bilibili.com/bangumi/play/ep…" autocomplete="off">
-            <p class="hint">留空恢复自动匹配，来源按媒体单独保存。</p>
-            <button type="submit" id="saveDanmakuBtn" disabled>保存弹幕来源</button>
-            <p id="danmakuFeedback" class="danmaku-feedback" role="status"></p>
-          </form>
-        </details>
-        <p class="local-note">播放窗口在运行服务的电脑上打开。</p>
-      </section>
-      <aside class="sidebar card" aria-label="播放列表侧栏">
-        <div class="panel-head"><div class="panel-title"><h2>播放列表</h2><span id="playlistCount" class="count">0</span></div><div class="playlist-actions"><button type="button" id="clearBtn" class="ghost" aria-haspopup="dialog" aria-controls="clearDialog">清空</button><button type="button" id="openAddBtn" class="small-add" aria-haspopup="dialog" aria-controls="addDialog"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>添加</button></div></div>
-        <div class="list-caption"><span>媒体名称</span><span>按添加顺序播放</span></div>
+          <p class="error" id="errorBox" role="alert" hidden></p>
+        </section>
+        <section class="preferences card" aria-labelledby="playbackSettingsTitle">
+          <div class="settings-heading"><h2 id="playbackSettingsTitle">播放设置</h2><span>下次播放生效</span></div>
+          <div class="playback-settings">
+            <label class="field"><span>片头时长</span><input type="text" id="introSeconds" value="0:00" placeholder="1:30" autocomplete="off" aria-label="片头时长" aria-describedby="introError"></label>
+            <label class="switch"><input type="checkbox" id="scale1080p" title="大尺寸视频等比例缩小到 1920×1080 范围，小片源保持原尺寸"><span>缩小到 1080P 后补帧</span></label>
+            <label class="switch"><input type="checkbox" id="skipIntro"><span>跳过片头</span></label>
+          </div>
+          <div class="settings-feedback"><p id="introError" class="error" role="alert" hidden></p><span id="settingsStatus" role="status"></span></div>
+          <section class="danmaku-settings" aria-labelledby="danmakuSettingsTitle">
+            <div class="settings-heading"><h3 id="danmakuSettingsTitle">弹幕设置</h3><span>即时生效</span></div>
+            <div class="native-danmaku-controls" id="nativeDanmakuControls">
+              <label class="switch"><input type="checkbox" id="nativeDanmakuEnabled"><span>显示弹幕</span></label>
+              <label class="field">透明度<select id="nativeDanmakuOpacity"><option value="25">25%</option><option value="50">50%</option><option value="75">75%</option><option value="100">100%</option></select></label>
+              <label class="field">字号<input id="nativeDanmakuFontSize" type="number" min="12" max="36" step="1" value="24"></label>
+              <label class="field">显示区域<select id="nativeDanmakuArea"><option value="25">1/4 屏</option><option value="50">半屏</option><option value="75">3/4 屏</option><option value="100">全屏</option></select></label>
+              <label class="field">弹幕速度<input id="nativeDanmakuSpeed" type="number" min="0.1" max="2" step="0.1" value="1"></label>
+              <p class="hint">播放中即时生效；MPV 按 D 临时开关弹幕。</p>
+              <p id="nativeDanmakuStatus" class="hint" role="status"></p>
+              <button type="button" id="reloadDanmakuBtn">重新匹配 / 加载弹幕</button>
+            </div>
+            <form id="danmakuSourceForm">
+              <label for="danmakuSource">弹幕链接</label>
+              <input type="url" id="danmakuSource" placeholder="https://www.bilibili.com/bangumi/play/ep…" autocomplete="off">
+              <p class="hint">留空恢复自动匹配，来源按媒体单独保存。</p>
+              <button type="submit" id="saveDanmakuBtn" disabled>保存弹幕来源</button>
+              <p id="danmakuFeedback" class="danmaku-feedback" role="status"></p>
+            </form>
+          </section>
+        </section>
+      </div>
+      <aside class="sidebar card" aria-labelledby="playlistTitle">
+        <div class="panel-head"><div class="panel-title"><h2 id="playlistTitle" tabindex="-1">播放列表</h2><span id="playlistCount" class="count">0</span></div><div class="playlist-actions"><button type="button" id="clearBtn" class="ghost" aria-haspopup="dialog" aria-controls="clearDialog">清空</button><button type="button" id="openAddBtn" class="primary" aria-haspopup="dialog" aria-controls="addDialog"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>添加</button></div></div>
         <ol class="playlist" id="playlist" aria-label="媒体列表"></ol>
-        <div class="playlist-footer"><span class="tiny-dot"></span>链接保存在本机，随时继续播放</div>
+        <div class="playlist-footer"><span class="tiny-dot"></span>播放列表保存在本机</div>
       </aside>
     </div>
-    <footer class="page-footer"><span>DistilDRBA <span class="footer-separator">/</span> 实时补帧 · 流畅播放</span><span>为每一帧，保留细节。</span></footer>
   </main>
   <dialog id="addDialog" aria-labelledby="addDialogTitle" aria-describedby="addDescription">
     <form id="addForm"><div class="dialog-heading"><span class="dialog-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m10 13 4-4m-6 6-1 1a4 4 0 0 1-6-6l4-4a4 4 0 0 1 6 0m2 3 1-1a4 4 0 0 1 6 6l-4 4a4 4 0 0 1-6 0"/></svg></span><div><h2 id="addDialogTitle">添加媒体</h2><p id="addDescription">将喜欢的内容，放进你的播放列表。</p></div></div>
@@ -86,7 +84,6 @@
       <label for="resolverFallbackEndpoint">备用接口链接（可选）</label>
       <input id="resolverFallbackEndpoint" type="url" autocomplete="off" spellcheck="false" placeholder="DASH 分片不可读时使用，留空关闭回退">
       <p class="hint">默认优先 4K，没有 4K 时使用片源提供的较低清晰度。</p>
-      <label class="switch"><input id="resolverRequire4k" type="checkbox">仅限 4K（可选，缺少 4K 时取消播放）</label>
       <p id="resolverFeedback" class="hint" role="status"></p>
       <div class="dialog-actions"><button type="button" id="resolverClose">关闭</button><button type="submit" id="resolverSave" class="primary">保存</button></div>
     </form>
@@ -98,16 +95,25 @@
         <option value="bilibili">哔哩哔哩</option>
         <option value="tencent">腾讯视频</option>
         <option value="iqiyi">爱奇艺</option>
+        <option value="youku">优酷</option>
+        <option value="mgtv">芒果 TV</option>
       </select>
       <input type="text" id="onlineQuery" aria-label="片名或官方播放链接" placeholder="输入片名或官方链接" required maxlength="2048" autofocus>
-      <button type="submit" id="onlineSearchBtn">搜索</button>
+      <button type="submit" id="onlineSearchBtn" class="primary">搜索</button>
     </form>
-    <div id="onlineResultRow" class="online-field" hidden>
-      <label for="onlineResult">作品</label><select id="onlineResult"></select>
-    </div>
-    <div id="onlineEpisodeRow" class="online-field" hidden>
-      <label for="onlineEpisode">分集</label><select id="onlineEpisode"></select>
-    </div>
+    <div id="onlineResult" class="online-covers" aria-label="搜索结果" hidden></div>
+    <section id="onlineEpisodeRow" class="online-episodes" aria-labelledby="onlineWorkTitle" hidden>
+      <div class="online-section-bar">
+        <button type="button" id="onlineBack">返回结果</button>
+        <h3 id="onlineWorkTitle"></h3>
+      </div>
+      <div id="onlineRanges" class="online-ranges" aria-label="选集范围"></div>
+      <div class="online-section-bar">
+        <button type="button" id="onlineSelectGroup">全选本组</button>
+        <button type="button" id="onlineClearSelection">清空勾选</button>
+      </div>
+      <div id="onlineEpisode" class="online-episode-grid" aria-label="分集"></div>
+    </section>
     <a id="onlineOfficial" class="online-link" target="_blank" rel="noopener noreferrer" hidden>打开官方播放页 ↗</a>
     <p id="onlineStatus" class="hint" role="status"></p>
     <p id="onlineError" class="error" role="alert" hidden></p>
@@ -131,8 +137,8 @@
   </aside>
   <script src="/vendor/danmu.min.js"></script>
   <script src="/danmaku.js"></script>
-  <script src="/mpv-danmaku.js?v=20261118-1"></script>
+  <script src="/mpv-danmaku.js?v=20261118-2"></script>
   <script src="/app.js?v=20261118-mpv"></script>
-  <script src="/online.js"></script>
+  <script src="/online.js?v=online-covers-2"></script>
 </body>
 </html>

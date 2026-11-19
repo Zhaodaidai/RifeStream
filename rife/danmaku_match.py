@@ -13,7 +13,8 @@ import time
 import unicodedata
 from urllib.parse import quote, unquote, urlsplit
 
-from rife.danmaku import _bilibili_read, load_danmaku, parse_danmaku
+from rife.danmaku import _bilibili_read, load_danmaku, load_resolved_danmaku, parse_danmaku
+from rife.online import PROVIDERS, official_playback_url
 
 
 @dataclass(frozen=True)
@@ -255,11 +256,30 @@ def canonical_bilibili_episode_url(value: str) -> str | None:
 
 def load_item_danmaku(item: dict) -> dict:
     """Manual override, then explicit source, then conservative auto search."""
-    if item.get("danmaku_url"):
+    official = official_playback_url(item.get("source", ""))
+    # Older online entries stored their own Bilibili URL as a manual override.
+    if item.get("danmaku_url") and item["danmaku_url"] != official:
         url = canonical_bilibili_episode_url(item["danmaku_url"])
         return {"comments": load_danmaku(url), "source": "手动指定 · Bilibili", "source_url": url}
+    if official and urlsplit(official).hostname == "www.bilibili.com":
+        comments = load_danmaku(official)
+        result = {"comments": comments, "source": "Bilibili 官方弹幕", "source_url": official}
+        if not comments:
+            result["message"] = "Bilibili 官方接口暂未返回本集弹幕"
+        return result
     if item.get("olink"):
         return {"comments": load_danmaku(item["olink"]), "source": "自带弹幕", "source_url": item["olink"]}
+    if official:
+        host = urlsplit(official).hostname
+        provider = {"v.qq.com": "tencent",
+                    "www.iqiyi.com": "iqiyi", "v.youku.com": "youku",
+                    "www.mgtv.com": "mgtv"}[host]
+        comments = load_resolved_danmaku(official)
+        result = {"comments": comments, "source": "官方分集 · " + PROVIDERS[provider],
+                  "source_url": official}
+        if not comments:
+            result["message"] = "该分集的弹幕解析接口暂未返回弹幕"
+        return result
     query = parse_media_query(item.get("title", ""), item.get("source", ""))
     if query is None:
         return {"comments": [], "source": "Bilibili 自动匹配", "message": "无法从文件名识别片名和集数，已跳过自动匹配"}

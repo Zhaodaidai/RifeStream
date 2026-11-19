@@ -6,6 +6,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import threading
@@ -157,11 +158,11 @@ class StreamInput:
 
 
 def automatic_factor(source_rate: Fraction) -> int:
-    """Use the largest integer multiplier up to 120 FPS below 60 FPS."""
+    """Use the largest integer multiplier up to 130 FPS below 60 FPS."""
     rate = Fraction(source_rate)
     if rate <= 0:
         raise ValueError("Source FPS must be positive")
-    return 2 if rate >= 60 else int(Fraction(120) // rate)
+    return 2 if rate >= 60 else int(Fraction(130) // rate)
 
 
 def build_timeline(source: StreamInput, args: argparse.Namespace) -> Timeline:
@@ -255,7 +256,7 @@ def probe_media(
     command = [
         str(FFPROBE),
         "-v",
-        "error",
+        "warning",
         *ffmpeg_input_options(input_source, headers, proxy),
         "-show_entries",
         "stream=codec_type,width,height,avg_frame_rate,r_frame_rate,duration,"
@@ -264,8 +265,19 @@ def probe_media(
         "json",
         input_source,
     ]
-    result = capture(command, timeout=timeout) if timeout is not None else capture(command)
+    try:
+        result = capture(command, timeout=timeout) if timeout is not None else capture(command)
+    except subprocess.TimeoutExpired as exc:
+        # HLS can skip rejected fragments until the overall probe times out.
+        # Preserve the actual CDN error instead of reporting only the deadline.
+        status = probe_http_status(exc.stderr)
+        if status:
+            raise RuntimeError(f"ffprobe media request failed: HTTP {status}") from None
+        raise
     if result.returncode != 0:
+        status = probe_http_status(result.stderr)
+        if status:
+            raise RuntimeError(f"ffprobe media request failed: HTTP {status}")
         detail = result.stderr.strip()
         if detail:
             detail = detail.replace(input_source, display_source(input_source))
@@ -302,6 +314,14 @@ def probe_media(
     ) as exc:
         raise RuntimeError("ffprobe returned invalid video metadata") from exc
     raise RuntimeError("Input frame rate is unavailable")
+
+
+def probe_http_status(stderr):
+    if isinstance(stderr, bytes):
+        stderr = stderr.decode("utf-8", errors="replace")
+    match = re.search(r"\b(?:HTTP error|HTTP Error|HTTP)\s*([45]\d{2})\b",
+                      stderr or "", re.IGNORECASE)
+    return match.group(1) if match else None
 
 
 def is_text_subtitle(codec: str) -> bool:
@@ -609,6 +629,7 @@ def build_mpv_command(args: argparse.Namespace, source: StreamInput) -> list[str
     command = [resolve_mpv(getattr(args, "mpv_path", None)),
             f"--config-dir={ROOT / 'runtime' / 'mpv-native' / 'portable_config'}",
             "--border=no", "--osc=no", "--osd-bar=no",
+            "--volume-max=100",
             "--input-terminal=no", "--keep-open=no", "--ytdl=no",
             "--vo=gpu-next", "--gpu-api=vulkan", "--hwdec=nvdec",
             "--deinterlace=no",

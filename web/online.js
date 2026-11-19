@@ -6,14 +6,22 @@
   const searchButton = get("onlineSearchBtn");
   const result = get("onlineResult");
   const episode = get("onlineEpisode");
+  const episodeRow = get("onlineEpisodeRow");
+  const ranges = get("onlineRanges");
+  const selectGroup = get("onlineSelectGroup");
+  const clearSelection = get("onlineClearSelection");
   const link = get("onlineOfficial");
   const status = get("onlineStatus");
   const error = get("onlineError");
   const add = get("onlineAdd");
   const play = get("onlinePlay");
   const close = get("onlineClose");
-  let results = [];
-  let selected = null;
+  const groupSize = 50;
+  const checked = new Set();
+  let work = null;
+  let lastCard = null;
+  let direct = null;
+  let group = 0;
   let searchedProvider = "";
   let requestedEpisode = null;
   let generation = 0;
@@ -24,67 +32,183 @@
     error.hidden = !message;
   }
 
-  function choose(item) {
-    selected = item;
-    link.hidden = !item;
-    if (item) link.href = item.url;
+  function selectedItems() {
+    if (direct) return [direct];
+    return (work?.episodes || []).flatMap((item, index) =>
+      checked.has(index) ? [{ url: item.url, title: work.title + " · " + item.label }] : []);
+  }
+
+  function updateSelection() {
+    const items = selectedItems();
+    const single = items.length === 1 ? items[0] : null;
+    link.hidden = !single;
+    if (single) link.href = single.url;
     else link.removeAttribute("href");
-    add.disabled = play.disabled = !item || saving;
+    add.disabled = play.disabled = !items.length || saving;
+    add.textContent = items.length > 1 ? "加入列表（" + items.length + "）" : "加入列表";
+    play.textContent = items.length > 1 ? "加入并播放首集" : "补帧播放";
+    clearSelection.disabled = !checked.size;
+    if (work?.episodes?.length) {
+      const rows = work.episodes.slice(group * groupSize, (group + 1) * groupSize);
+      const all = rows.every((_, index) => checked.has(group * groupSize + index));
+      selectGroup.textContent = all ? "取消本组全选" : "全选本组";
+      status.textContent = checked.size
+        ? "已选 " + checked.size + " 集 · 共 " + work.episodes.length + " 集"
+        : "共 " + work.episodes.length + " 集";
+    }
   }
 
   function reset() {
     generation++;
-    results = [];
-    get("onlineResultRow").hidden = true;
-    get("onlineEpisodeRow").hidden = true;
-    choose(null);
+    work = direct = lastCard = null;
+    checked.clear();
+    result.replaceChildren();
+    result.hidden = episodeRow.hidden = true;
     status.textContent = "";
     showError();
+    updateSelection();
   }
 
-  function options(select, labels) {
-    select.replaceChildren(...labels.map((label, index) => new Option(label, String(index))));
+  function renderGroup(moveFocus = false) {
+    const rows = work.episodes;
+    const start = group * groupSize;
+    const rangeButtons = [];
+    for (let i = 0; i < rows.length; i += groupSize) {
+      const index = i / groupSize;
+      const button = document.createElement("button");
+      button.type = "button";
+      button.textContent = (i + 1) + "–" + Math.min(i + groupSize, rows.length);
+      button.setAttribute("aria-pressed", index === group);
+      button.addEventListener("click", () => {
+        group = index;
+        renderGroup(true);
+      });
+      rangeButtons.push(button);
+    }
+    ranges.replaceChildren(...rangeButtons);
+    episode.replaceChildren(...rows.slice(start, start + groupSize).map((item, offset) => {
+      const index = start + offset;
+      const label = document.createElement("label");
+      label.className = "online-episode";
+      label.title = item.label;
+      const input = document.createElement("input");
+      input.type = "checkbox";
+      input.checked = checked.has(index);
+      const name = document.createElement("span");
+      name.textContent = item.label;
+      input.addEventListener("change", () => {
+        if (input.checked) checked.add(index);
+        else checked.delete(index);
+        updateSelection();
+      });
+      label.append(input, name);
+      return label;
+    }));
+    updateSelection();
+    if (moveFocus) rangeButtons[group]?.focus();
   }
 
-  function chooseEpisode() {
-    const work = results[Number(result.value)];
-    const item = work?.episodes?.[Number(episode.value)];
-    choose(item ? { url: item.url, title: `${work.title} · ${item.label}` } : null);
-  }
-
-  async function loadEpisodes() {
-    const work = results[Number(result.value)];
-    if (!work) return;
+  async function openWork(card, trigger) {
     const ticket = ++generation;
-    get("onlineEpisodeRow").hidden = true;
-    choose(null);
+    lastCard = trigger;
+    work = card;
+    direct = null;
+    checked.clear();
+    group = 0;
+    result.hidden = false;
+    episodeRow.hidden = true;
     showError();
     status.textContent = "正在加载分集…";
+    updateSelection();
     try {
-      if (!work.episodes) {
-        const params = new URLSearchParams({ provider: searchedProvider, id: work.id });
-        work.episodes = (await api(`/api/online/episodes?${params}`)).episodes;
+      if (!card.episodes) {
+        const params = new URLSearchParams({ provider: searchedProvider, id: card.id });
+        const data = await api("/api/online/episodes?" + params);
+        if (ticket !== generation) return;
+        card.episodes = data.episodes;
       }
       if (ticket !== generation) return;
-      const rows = work.episodes;
-      status.textContent = rows.length ? `共 ${rows.length} 个分集` : "没有找到官方分集";
-      if (!rows.length) return;
-      options(episode, rows.map((item) => item.label));
-      if (requestedEpisode !== null) {
-        const index = rows.findIndex((item) => Number(item.label.match(/^第 (\d+) 集/)?.[1]) === requestedEpisode);
-        if (index < 0) {
-          episode.selectedIndex = -1;
-          status.textContent = `未找到第 ${requestedEpisode} 集，可以手动选集。`;
-        } else episode.selectedIndex = index;
+      if (!card.episodes.length) {
+        status.textContent = "没有找到官方正片";
+        return;
       }
-      get("onlineEpisodeRow").hidden = false;
-      chooseEpisode();
+      let missing = false;
+      if (requestedEpisode !== null) {
+        const index = card.episodes.findIndex((item) => Number(item.label.match(/^第 (\d+) 集/)?.[1]) === requestedEpisode);
+        missing = index < 0;
+        if (!missing) {
+          checked.add(index);
+          group = Math.floor(index / groupSize);
+        }
+      }
+      get("onlineWorkTitle").textContent = card.title;
+      result.hidden = true;
+      episodeRow.hidden = false;
+      renderGroup();
+      get("onlineBack").focus();
+      if (missing) status.textContent = "未找到第 " + requestedEpisode + " 集，可以手动选集。";
     } catch (failure) {
       if (ticket !== generation) return;
       status.textContent = "";
       showError(failure.message);
     }
   }
+
+  function coverCard(work) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "online-cover-card";
+    const poster = document.createElement("span");
+    poster.className = "online-poster";
+    poster.setAttribute("aria-hidden", "true");
+    poster.textContent = "暂无封面";
+    if (work.cover && /^https:\/\//i.test(work.cover)) {
+      const image = document.createElement("img");
+      image.alt = "";
+      image.loading = "lazy";
+      image.referrerPolicy = "no-referrer";
+      image.addEventListener("error", () => image.remove(), { once: true });
+      image.src = work.cover;
+      poster.append(image);
+    }
+    const name = document.createElement("strong");
+    name.textContent = work.title;
+    button.append(poster, name);
+    if (work.detail) {
+      const detail = document.createElement("small");
+      detail.textContent = work.detail;
+      button.append(detail);
+    }
+    button.addEventListener("click", () => openWork(work, button));
+    return button;
+  }
+
+  get("onlineBack").addEventListener("click", () => {
+    generation++;
+    work = null;
+    checked.clear();
+    episodeRow.hidden = true;
+    result.hidden = false;
+    status.textContent = "";
+    showError();
+    updateSelection();
+    lastCard?.focus();
+  });
+  selectGroup.addEventListener("click", () => {
+    const start = group * groupSize;
+    const indices = work.episodes.slice(start, start + groupSize).map((_, index) => start + index);
+    const remove = indices.every((index) => checked.has(index));
+    for (const index of indices) {
+      if (remove) checked.delete(index);
+      else checked.add(index);
+    }
+    renderGroup();
+  });
+  clearSelection.addEventListener("click", () => {
+    checked.clear();
+    renderGroup();
+    selectGroup.focus();
+  });
 
   get("openOnlineBtn").addEventListener("click", () => {
     get("addDialog").close();
@@ -98,8 +222,6 @@
   close.addEventListener("click", () => dialog.close());
   provider.addEventListener("change", reset);
   query.addEventListener("input", reset);
-  result.addEventListener("change", loadEpisodes);
-  episode.addEventListener("change", chooseEpisode);
 
   get("onlineSearchForm").addEventListener("submit", async (event) => {
     event.preventDefault();
@@ -109,12 +231,13 @@
     if (/^https?:\/\//i.test(value)) {
       let page;
       try { page = new URL(value); } catch {}
-      if (!page || page.username || page.password || page.port ||
-          !/^(?:(?:www\.|m\.)?(?:bilibili\.com|iqiyi\.com)|v\.qq\.com)$/.test(page.hostname)) {
+      const supported = /^(?:(?:www\.|m\.)?(?:bilibili\.com|iqiyi\.com|mgtv\.com)|v\.qq\.com|(?:v|play|m)\.youku\.com)$/;
+      if (!page || page.username || page.password || page.port || !supported.test(page.hostname)) {
         showError("请输入支持平台的官方播放链接。");
         return;
       }
-      choose({ url: page.href, title: "" });
+      direct = { url: page.href, title: "" };
+      updateSelection();
       return;
     }
     const suffix = value.match(/^(.+?)\s*第?\s*(\d+)\s*[集话]$/u);
@@ -124,14 +247,11 @@
     status.textContent = "正在搜索…";
     try {
       const params = new URLSearchParams({ provider: searchedProvider, q: suffix ? suffix[1].trim() : value });
-      const data = await api(`/api/online/search?${params}`);
+      const data = await api("/api/online/search?" + params);
       if (ticket !== generation) return;
-      results = data.results;
-      status.textContent = results.length ? "" : "没有找到相关作品";
-      if (!results.length) return;
-      options(result, results.map((work) => [work.title, work.detail].filter(Boolean).join(" · ")));
-      get("onlineResultRow").hidden = false;
-      await loadEpisodes();
+      status.textContent = data.results.length ? "" : "没有找到相关作品";
+      result.replaceChildren(...data.results.map(coverCard));
+      result.hidden = !data.results.length;
     } catch (failure) {
       if (ticket !== generation) return;
       status.textContent = "";
@@ -140,17 +260,19 @@
   });
 
   async function save(autoplay) {
-    if (!selected || saving) return;
+    const items = selectedItems();
+    if (!items.length || saving) return;
     saving = true;
-    choose(selected);
-    close.disabled = searchButton.disabled = provider.disabled = result.disabled = episode.disabled = true;
     query.readOnly = true;
+    close.disabled = searchButton.disabled = provider.disabled = true;
+    episodeRow.inert = result.inert = true;
     showError();
+    updateSelection();
     status.textContent = autoplay ? "正在解析并启动 MPV…" : "正在加入列表…";
     try {
       const state = await api("/api/online/items", {
         method: "POST",
-        body: JSON.stringify({ ...selected, play: autoplay }),
+        body: JSON.stringify({ items, play: autoplay }),
       });
       renderState(state);
       dialog.close();
@@ -159,13 +281,15 @@
       showError(failure.message);
     } finally {
       saving = false;
-      close.disabled = searchButton.disabled = provider.disabled = result.disabled = episode.disabled = false;
       query.readOnly = false;
-      choose(selected);
+      close.disabled = searchButton.disabled = provider.disabled = false;
+      episodeRow.inert = result.inert = false;
+      updateSelection();
     }
   }
   add.addEventListener("click", () => save(false));
   play.addEventListener("click", () => save(true));
+
 
   const resolverDialog = get("resolverDialog");
   const endpoint = get("resolverEndpoint");
@@ -184,7 +308,6 @@
       if (!resolverDialog.open) return;
       endpoint.value = state.endpoint;
       fallbackEndpoint.value = state.fallback_endpoint;
-      get("resolverRequire4k").checked = state.require_4k;
       feedback.textContent = "";
       resolverSave.disabled = endpoint.disabled = fallbackEndpoint.disabled = false;
     } catch (failure) { feedback.textContent = failure.message; }
@@ -201,8 +324,10 @@
     try {
       await api("/api/online/resolvers", {
         method: "POST",
-        body: JSON.stringify({ endpoint: endpoint.value.trim(), fallback_endpoint: fallbackEndpoint.value.trim(),
-          require_4k: get("resolverRequire4k").checked }),
+        body: JSON.stringify({
+          endpoint: endpoint.value.trim(),
+          fallback_endpoint: fallbackEndpoint.value.trim(),
+        }),
       });
       feedback.textContent = "已保存，下次播放生效";
     } catch (failure) { feedback.textContent = failure.message; }

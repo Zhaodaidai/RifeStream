@@ -39,9 +39,10 @@ class DistilDRBATests(unittest.TestCase):
             stream.parse_args()
 
     def test_automatic_factor_and_legacy_settings(self):
-        for rate, factor in [('24000/1001', 5), ('24', 5), ('25', 4),
-                             ('30', 4), ('50', 2), ('60000/1001', 2),
-                             ('60', 2), ('120', 2), ('20', 6), ('12', 10)]:
+        for rate, factor in [('24000/1001', 5), ('24', 5), ('25', 5),
+                             ('26', 5), ('26001/1000', 4), ('30', 4),
+                             ('50', 2), ('60000/1001', 2), ('60', 2),
+                             ('120', 2), ('20', 6), ('16', 8), ('12', 10)]:
             with self.subTest(rate=rate):
                 self.assertEqual(stream.automatic_factor(Fraction(rate)), factor)
                 source = stream.StreamInput('fixture.mkv', None, [], None,

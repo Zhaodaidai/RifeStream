@@ -160,6 +160,11 @@ def load_danmaku(url: str) -> list[dict]:
     episode = re.fullmatch(r"/bangumi/play/ep([0-9]+)/?", parsed.path)
     if parsed.hostname in {"www.bilibili.com", "bilibili.com", "m.bilibili.com"} and episode:
         return _load_bilibili_episode(episode.group(1))
+    return load_resolved_danmaku(url)
+
+
+def load_resolved_danmaku(url: str) -> list[dict]:
+    validate_source(url)
     # olink is a source-page URL. Encode it as one query value, including &, ? and #.
     parsed = urlsplit(url)
     already_resolved = parsed.hostname == "dmku.byteamone.cn" and parsed.path == "/dmku/class/barrage.php"

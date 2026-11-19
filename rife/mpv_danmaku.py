@@ -28,7 +28,7 @@ def normalize_settings(value, *, strict=False, base=None):
             raise ValueError("弹幕设置必须为对象")
         return result
     for key, lower, upper in (("opacity", 10, 100), ("fontSize", 12, 36),
-                              ("area", 25, 100), ("speed", .5, 2), ("delay", -120, 120)):
+                              ("area", 25, 100), ("speed", .1, 2), ("delay", -120, 120)):
         if key not in value:
             continue
         try:

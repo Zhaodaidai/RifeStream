@@ -4,7 +4,7 @@ class MpvDanmakuSettings {
     Object.assign(this, {api, renderState, showError});
     this.fields = Object.fromEntries(Object.entries({
       enabled: 'Enabled', opacity: 'Opacity', fontSize: 'FontSize',
-      area: 'Area', speed: 'Speed', delay: 'Delay',
+      area: 'Area', speed: 'Speed',
     }).map(([key, suffix]) => [key, document.getElementById(`nativeDanmaku${suffix}`)]));
     this.status = document.getElementById('nativeDanmakuStatus');
     this.reload = document.getElementById('reloadDanmakuBtn');

@@ -220,7 +220,7 @@ class Playlist:
                 return item, index
         return None, None
 
-    def add_sources(self, sources: list[str], *, online_title: str = "") -> list[PlaylistItem]:
+    def add_sources(self, sources: list[str], *, online_title: str = "", online_titles: dict[str, str] | None = None) -> list[PlaylistItem]:
         added: list[PlaylistItem] = []
         errors: list[str] = []
         with self._lock:
@@ -239,9 +239,8 @@ class Playlist:
                 item = PlaylistItem(
                     id=str(uuid.uuid4()),
                     source=source,
-                    title=online_title or display_title(source),
+                    title=(online_titles or {}).get(source) or online_title or display_title(source),
                     kind=source_kind(source),
-                    danmaku_url=official if official and "/bangumi/play/" in official else None,
                 )
                 self.state.items.append(item)
                 existing.add(source)
@@ -955,16 +954,21 @@ class WebHandler(BaseHTTPRequestHandler):
                 self.send_json(online.save_resolvers(body))
                 return
             if path == "/api/online/items":
-                url = online.official_playback_url(body.get("url"))
-                if not url:
-                    raise ValueError("需要哔哩哔哩、腾讯视频或爱奇艺的官方播放链接")
-                label = body.get("title")
-                label = label.strip()[:200] if isinstance(label, str) else ""
-                added = PLAYLIST.add_sources([url], online_title=label)
-                item = added[0] if added else next(
-                    item for item in PLAYLIST.state.items if online.official_playback_url(item.source) == url
-                )
+                entries = body.get("items", [body])
+                if not isinstance(entries, list) or not 1 <= len(entries) <= 1000:
+                    raise ValueError("请选择 1 至 1000 个分集")
+                titles = {}
+                for entry in entries:
+                    url = online.official_playback_url(entry.get("url")) if isinstance(entry, dict) else None
+                    if not url:
+                        raise ValueError("请输入支持平台的官方播放链接")
+                    label = entry.get("title")
+                    titles.setdefault(url, label.strip()[:200] if isinstance(label, str) else "")
+                PLAYLIST.add_sources(list(titles), online_titles=titles)
                 if body.get("play") is True:
+                    first_url = next(iter(titles))
+                    item = next(item for item in PLAYLIST.state.items
+                                if online.official_playback_url(item.source) == first_url)
                     start_item(item.id)
                 self.send_json(self.state_payload())
                 return
@@ -996,7 +1000,15 @@ class WebHandler(BaseHTTPRequestHandler):
                     sources = parse_sources(sources)
                 if not isinstance(sources, list) or not sources:
                     raise ValueError("Provide at least one file path or URL")
-                added = PLAYLIST.add_sources([str(item) for item in sources])
+                sources = [str(item) for item in sources]
+                titles = {}
+                for source in sources:
+                    official = online.official_playback_url(source)
+                    if official and official not in titles:
+                        label = online.official_page_title(official)
+                        if label:
+                            titles[official] = label
+                added = PLAYLIST.add_sources(sources, online_titles=titles)
                 play = bool(body.get("play"))
                 if play and added:
                     start_item(added[0].id)

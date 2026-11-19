@@ -30,10 +30,6 @@ def windows_rife_dir() -> Path:
 
 
 def default_engine_dir(_root: Path = ROOT) -> Path:
-    # TensorRT cannot reliably read/write *.engine.cache on UNC/Z: shares
-    # (mixed separators like //host/share/runtime/vs-plugins\models\...).
-    if os.name == "nt":
-        return windows_rife_dir() / "engines"
     return _root / ".engines"
 
 
