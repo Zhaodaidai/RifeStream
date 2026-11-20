@@ -179,6 +179,11 @@ async function saveSettings() {
   }
 }
 
+function formatResumeTime(position) {
+  const seconds = Math.floor(position);
+  return [Math.floor(seconds / 60), seconds % 60].map(part => String(part).padStart(2, "0")).join(":");
+}
+
 function renderState(state) {
   if (requestsInFlight) return; // A queued newer mutation will return the authoritative complete state.
   currentState = state;
@@ -199,10 +204,11 @@ function renderState(state) {
   const hint = document.getElementById("playerHint");
   hint.textContent = state.streaming
     ? (state.paused ? "MPV 已暂停 · 在播放器窗口继续播放" : "正在 MPV 播放 · 在播放器窗口暂停、快进和调节音量")
-    : (current ? "已就绪 · 点击播放，在此电脑打开 MPV" : "添加视频链接或本地文件路径，画面将在 MPV 窗口打开");
+    : (state.resume_position > 0 ? `上次看到 ${formatResumeTime(state.resume_position)}`
+      : current ? "已就绪 · 点击播放，在此电脑打开 MPV" : "添加视频链接或本地文件路径，画面将在 MPV 窗口打开");
   streamStatus.textContent = state.streaming ? (state.paused ? "已暂停" : "播放中") : "待机";
   streamStatus.classList.toggle("live", Boolean(state.streaming));
-  document.getElementById("playLabel").textContent = state.streaming ? "重新播放" : "播放";
+  document.getElementById("playLabel").textContent = state.streaming ? "重新播放" : state.resume_position > 0 ? "继续播放" : "播放";
   showError(state.last_error, true);
 
   const signature = JSON.stringify([state.items, state.current_id]);
@@ -341,7 +347,7 @@ document.getElementById("openAddBtn").addEventListener("click", () => {
   addDialog.showModal();
   sourceInput.focus();
 });
-playBtn.addEventListener("click", () => play({}));
+playBtn.addEventListener("click", () => play(currentState?.streaming ? {start: 0} : {}));
 previousBtn.addEventListener("click", () => play({offset: -1}));
 nextBtn.addEventListener("click", () => play({offset: 1}));
 document.getElementById("cancelAddBtn").addEventListener("click", () => {

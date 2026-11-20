@@ -98,7 +98,8 @@ class StreamInputTests(unittest.TestCase):
             "https://example.com/video.m3u8?token=value", [], None
         )
 
-        self.assertEqual(options, [*HTTP_RECONNECT_OPTIONS, "-http_persistent", "0"])
+        self.assertEqual(options, [*HTTP_RECONNECT_OPTIONS, "-http_persistent", "0",
+                                   "-allowed_extensions", "ALL", "-extension_picky", "0"])
 
     def test_local_input_does_not_enable_http_reconnect(self) -> None:
         self.assertEqual(ffmpeg_input_options("/tmp/video.mp4", [], None), [])

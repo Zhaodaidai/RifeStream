@@ -2,6 +2,10 @@ local mp = require 'mp'
 local utils = require 'mp.utils'
 local path = os.getenv('DISTILDRBA_NATIVE_STATUS')
 local session = os.getenv('DISTILDRBA_NATIVE_SESSION')
+local progress_path = os.getenv('DISTILDRBA_PROGRESS')
+local metadata = utils.parse_json(os.getenv('DISTILDRBA_PROGRESS_METADATA') or '{}') or {}
+local playing = false
+local last_saved
 
 mp.enable_messages('error')
 mp.register_event('log-message', function(event)
@@ -11,11 +15,42 @@ mp.register_event('log-message', function(event)
     end
 end)
 
+local function write_json(destination, value)
+    local temporary = destination .. '.tmp'
+    local file = io.open(temporary, 'wb')
+    if not file then return false end
+    local written = file:write(utils.format_json(value))
+    local closed = file:close()
+    if written and closed then
+        if os.rename(temporary, destination) then return true end
+        -- Windows rename cannot replace an existing file.
+        if package.config:sub(1, 1) == '\\' and os.remove(destination) and
+           os.rename(temporary, destination) then
+            return true
+        end
+    end
+    os.remove(temporary)
+    return false
+end
+
+local function save_progress(position, completed)
+    if not progress_path or position == nil or (position == last_saved and not completed) then return end
+    metadata.session_id = session
+    metadata.position = position
+    metadata.completed = completed == true
+    if write_json(progress_path, metadata) then
+        last_saved = position
+    end
+end
+
 local function update()
     if not path or not session then return end
     local position = mp.get_property_number('time-pos')
     if not position then return end
-    local data = utils.format_json({
+    if playing and not mp.get_property_bool('seeking', false) then
+        save_progress(position)
+    end
+    write_json(path, {
         session_id = session,
         position = position,
         duration = mp.get_property_number('duration'),
@@ -24,19 +59,22 @@ local function update()
         danmaku = mp.get_property_native('user-data/distildrba-danmaku'),
         updated_at = os.time(),
     })
-    local temporary = path .. '.tmp'
-    local file = io.open(temporary, 'wb')
-    if not file then return end
-    file:write(data)
-    file:close()
-    os.remove(path)
-    os.rename(temporary, path)
 end
 
 mp.add_periodic_timer(0.5, update)
 mp.register_event('file-loaded', update)
+mp.register_event('playback-restart', function()
+    playing = true
+    update()
+end)
+mp.register_event('end-file', function(event)
+    if playing and event.reason == 'eof' then save_progress(last_saved or 0, true) end
+    playing = false
+    last_saved = nil
+end)
 mp.observe_property('pause', 'bool', update)
 mp.register_event('shutdown', function()
+    if playing then save_progress(mp.get_property_number('time-pos')) end
     if path then
         os.remove(path)
         os.remove(path .. '.tmp')

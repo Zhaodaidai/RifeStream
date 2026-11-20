@@ -141,3 +141,28 @@ dialog{width:min(540px,calc(100% - 32px));max-height:calc(100dvh - 32px);padding
   #saveDanmakuBtn { grid-column:2; grid-row:2; }
 }
 .native-danmaku-controls > p:empty, .danmaku-feedback:empty, .settings-feedback:not(:has(:not([hidden]):not(:empty))) { display: none; }
+
+.header-meta .header-history { padding-inline: 10px; white-space: nowrap; }
+.history-items { list-style: none; padding: 0; margin: 0; }
+.history-items li {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center;
+  gap: 8px; padding: 12px 0; border-bottom: 1px solid var(--line);
+}
+#historySearch { width: 100%; margin-bottom: 12px; }
+.history-remove { padding-inline: 9px; color: var(--muted); }
+.history-remove:hover { color: var(--danger); }
+.history-items strong, .history-items span { display: block; overflow-wrap: anywhere; }
+.history-items span, #historyStatus { color: var(--muted); font-size: 13px; }
+.history-items span { margin-top: 4px; }
+.history-open {
+  display: grid; grid-template-columns: 48px minmax(0, 1fr) auto;
+  gap: 12px; align-items: center; width: 100%;
+  padding: 8px; text-align: left; color: inherit; background: transparent; border-color: transparent;
+}
+.history-open small { color: var(--accent); white-space: nowrap; }
+.history-platform-row { display: grid; grid-template-columns: 48px minmax(0, 1fr); gap: 12px; align-items: center; padding: 8px; }
+.history-cover { width: 48px; aspect-ratio: 2 / 3; overflow: hidden; border-radius: 5px; background: var(--elevated); }
+.history-cover img { display: block; width: 100%; height: 100%; object-fit: cover; }
+.history-filters { display: flex; gap: 8px; margin-bottom: 12px; }
+.history-filters button[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); }
+.history-open:hover { background: var(--elevated); }

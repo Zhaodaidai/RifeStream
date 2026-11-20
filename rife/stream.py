@@ -16,7 +16,7 @@ import time
 import sys
 from urllib.parse import urlsplit, urlunsplit
 
-from rife.sessions import SessionStore, atomic_json
+from rife.sessions import SessionStore, atomic_json, playback_progress_path, read_json
 from rife.native_mpv import prepare_playback as prepare_native_playback
 
 WORKER_SESSION_ID: str | None = None
@@ -24,6 +24,7 @@ WORKER_SESSION_ID: str | None = None
 from rife.paths import (
     FFPROBE,
     HTTP_SCHEMES,
+    PLAYLIST_FILE,
     PROCESS_FLAGS,
     ROOT,
     STREAM_PID_FILE,
@@ -225,7 +226,7 @@ def ffmpeg_input_options(
         options.extend(HTTP_RECONNECT_OPTIONS)
         # HLS demuxer only. The HTTP protocol used for .mp4 rejects this option.
         if parsed.path.lower().endswith(".m3u8"):
-            options.extend(["-http_persistent", "0"])
+            options.extend(["-http_persistent", "0", "-allowed_extensions", "ALL", "-extension_picky", "0"])
     raw_headers = []
     for header in headers:
         name, _, value = header.partition(":")
@@ -644,6 +645,9 @@ def build_mpv_command(args: argparse.Namespace, source: StreamInput) -> list[str
         # Match FFprobe's HLS transport: resolver/CDN segment connections can
         # close between requests, so do not reuse them for subsequent segments.
         command.append("--demuxer-lavf-o-append=http_persistent=0")
+        # Some resolver CDNs serve MPEG-TS segments under image extensions.
+        command += ["--demuxer-lavf-o-append=allowed_extensions=ALL",
+                    "--demuxer-lavf-o-append=extension_picky=0"]
     if args.no_audio:
         command.append("--audio=no")
     elif source.audio:
@@ -740,6 +744,23 @@ class PipelineRunner:
             if WORKER_SESSION_ID:
                 environment["DISTILDRBA_NATIVE_SESSION"] = WORKER_SESSION_ID
                 environment["DISTILDRBA_NATIVE_STATUS"] = str(STREAM_STATUS_FILE.with_name(f"mpv-{WORKER_SESSION_ID}.json"))
+            item_id = getattr(args, "danmaku_item_id", None)
+            if WORKER_SESSION_ID and item_id:
+                progress = playback_progress_path(STREAM_STATUS_FILE, item_id)
+                try:
+                    progress.parent.mkdir(parents=True, exist_ok=True)
+                    environment["DISTILDRBA_PROGRESS"] = str(progress)
+                    playlist = read_json(PLAYLIST_FILE) or {}
+                    item = next((row for row in (playlist.get("items") or [])
+                                 if isinstance(row, dict) and row.get("id") == item_id), {})
+                    from rife.online import official_playback_url
+                    environment["DISTILDRBA_PROGRESS_METADATA"] = json.dumps({
+                        "title": item.get("title") or source.title,
+                        "official_url": official_playback_url(item.get("source")),
+                        "online_work": item.get("online_work"),
+                    })
+                except OSError as exc:
+                    print(f"Playback progress warning: {exc}", file=sys.stderr, flush=True)
             self.start("player", command, env=environment)
             reason, code, failed = self.wait()
         except KeyboardInterrupt:

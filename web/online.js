@@ -1,3 +1,5 @@
+let openOnlineHistory;
+
 (() => {
   const get = (id) => document.getElementById(id);
   const dialog = get("onlineDialog");
@@ -24,6 +26,7 @@
   let group = 0;
   let searchedProvider = "";
   let requestedEpisode = null;
+  let requestedUrl = null;
   let generation = 0;
   let saving = false;
 
@@ -35,7 +38,10 @@
   function selectedItems() {
     if (direct) return [direct];
     return (work?.episodes || []).flatMap((item, index) =>
-      checked.has(index) ? [{ url: item.url, title: work.title + " · " + item.label }] : []);
+      checked.has(index) ? [{
+        url: item.url, title: work.title + " · " + item.label,
+        work: { provider: searchedProvider, id: String(work.id), title: work.title, episode: item.label, cover: work.cover || "" },
+      }] : []);
   }
 
   function updateSelection() {
@@ -61,6 +67,7 @@
   function reset() {
     generation++;
     work = direct = lastCard = null;
+    requestedEpisode = requestedUrl = null;
     checked.clear();
     result.replaceChildren();
     result.hidden = episodeRow.hidden = true;
@@ -133,8 +140,11 @@
         return;
       }
       let missing = false;
-      if (requestedEpisode !== null) {
-        const index = card.episodes.findIndex((item) => Number(item.label.match(/^第 (\d+) 集/)?.[1]) === requestedEpisode);
+      if (requestedUrl || requestedEpisode !== null) {
+        let index = requestedUrl ? card.episodes.findIndex((item) => item.url === requestedUrl) : -1;
+        if (index < 0 && requestedEpisode !== null) {
+          index = card.episodes.findIndex((item) => Number(item.label.match(/^第 (\d+) 集/)?.[1]) === requestedEpisode);
+        }
         missing = index < 0;
         if (!missing) {
           checked.add(index);
@@ -146,7 +156,7 @@
       episodeRow.hidden = false;
       renderGroup();
       get("onlineBack").focus();
-      if (missing) status.textContent = "未找到第 " + requestedEpisode + " 集，可以手动选集。";
+      if (missing) status.textContent = "未找到上次观看的分集，可以手动选集。";
     } catch (failure) {
       if (ticket !== generation) return;
       status.textContent = "";
@@ -184,6 +194,11 @@
   }
 
   get("onlineBack").addEventListener("click", () => {
+    if (requestedUrl) {
+      dialog.close();
+      get("openHistoryBtn").click();
+      return;
+    }
     generation++;
     work = null;
     checked.clear();
@@ -209,6 +224,41 @@
     renderGroup();
     selectGroup.focus();
   });
+
+  openOnlineHistory = async (entry) => {
+    reset();
+    provider.value = searchedProvider = entry.online.provider;
+    query.value = entry.series;
+    requestedUrl = entry.online.url;
+    requestedEpisode = Number(entry.episode.match(/第\s*(\d+)\s*[集话]/)?.[1]) || null;
+    dialog.showModal();
+    if (entry.online.id && searchedProvider !== "iqiyi") {
+      await openWork({ id: entry.online.id, title: entry.series, cover: entry.cover }, null);
+      return;
+    }
+    // Older progress files only have an episode URL and title.
+    const ticket = generation;
+    status.textContent = "正在查找作品…";
+    try {
+      const params = new URLSearchParams({ provider: searchedProvider, q: entry.series });
+      const data = await api("/api/online/search?" + params);
+      if (ticket !== generation) return;
+      const card = data.results.find((result) => String(result.id) === entry.online.id)
+        || data.results.find((result) => result.episodes?.some((item) => item.url === requestedUrl))
+        || data.results.find((result) => result.title === entry.series || result.url === requestedUrl);
+      if (card) {
+        await openWork(card, null);
+      } else {
+        status.textContent = data.results.length ? "请选择作品" : "没有找到相关作品";
+        result.replaceChildren(...data.results.map(coverCard));
+        result.hidden = !data.results.length;
+      }
+    } catch (failure) {
+      if (ticket !== generation) return;
+      status.textContent = "";
+      showError(failure.message);
+    }
+  };
 
   get("openOnlineBtn").addEventListener("click", () => {
     get("addDialog").close();

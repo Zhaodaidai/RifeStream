@@ -701,6 +701,8 @@ def resolve_playback(url, *, prepared=False):
         else:
             agent = DEFAULT_USER_AGENT
         headers = [f"User-Agent: {agent}"]
+        if urlsplit(candidate).hostname == "vip-api.1ljx.com":
+            headers.append("Origin: finder.qq.com")
         for timeout in (8, 12):
             try:
                 inspected = inspect_input(direct, headers, timeout=timeout)

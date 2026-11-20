@@ -1,5 +1,6 @@
 """Small cross-process ownership transaction; never hold the lock while waiting on a child."""
 from contextlib import contextmanager
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -9,6 +10,12 @@ import time
 import uuid
 
 _LOCAL_LOCK = threading.RLock()
+
+
+def playback_progress_path(status_file: Path, item_id: str) -> Path:
+    # Playlist IDs stay stable when an online resolver provides a new media URL.
+    key = sha256(item_id.encode("utf-8")).hexdigest()
+    return status_file.parent / "playback-progress" / f"{key}.json"
 
 
 def read_json(path: Path) -> dict | None:

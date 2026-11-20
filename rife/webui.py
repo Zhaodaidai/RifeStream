@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 from functools import wraps
+from hashlib import sha256
 import signal
 from dataclasses import asdict, dataclass, field, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -10,6 +11,8 @@ import math
 import os
 from pathlib import Path
 import posixpath
+import re
+import unicodedata
 import socket
 import subprocess
 import sys
@@ -19,7 +22,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 import uuid
 import time
 
-from rife.sessions import SessionStore, atomic_json, read_json as read_file_json
+from rife.sessions import SessionStore, atomic_json, playback_progress_path, read_json as read_file_json
 
 from rife.danmaku_match import canonical_bilibili_episode_url, load_item_danmaku
 from rife import mpv_danmaku, online
@@ -90,6 +93,7 @@ class PlaylistItem:
     kind: str
     olink: str | None = None
     danmaku_url: str | None = None
+    online_work: dict[str, str] | None = None
 
 
 @dataclass
@@ -125,6 +129,7 @@ class Playlist:
                 kind=str(item.get("kind") or source_kind(item["source"])),
                 olink=str(item["olink"]) if item.get("olink") else None,
                 danmaku_url=str(item["danmaku_url"]) if item.get("danmaku_url") else None,
+                online_work=normalize_online_work(item.get("online_work")),
             )
             for item in data.get("items", [])
             if isinstance(item, dict) and item.get("source")
@@ -220,11 +225,12 @@ class Playlist:
                 return item, index
         return None, None
 
-    def add_sources(self, sources: list[str], *, online_title: str = "", online_titles: dict[str, str] | None = None) -> list[PlaylistItem]:
+    def add_sources(self, sources: list[str], *, online_title: str = "", online_titles: dict[str, str] | None = None,
+                    online_works: dict[str, dict[str, str]] | None = None) -> list[PlaylistItem]:
         added: list[PlaylistItem] = []
         errors: list[str] = []
         with self._lock:
-            existing = {online.official_playback_url(item.source) or item.source for item in self.state.items}
+            existing = {online.official_playback_url(item.source) or item.source: item for item in self.state.items}
             for raw in sources:
                 try:
                     source = normalize_playlist_source(raw)
@@ -234,16 +240,20 @@ class Playlist:
                 official = online.official_playback_url(source)
                 if official:
                     source = official
+                work = (online_works or {}).get(source)
                 if source in existing:
+                    if work:
+                        existing[source].online_work = work
                     continue
                 item = PlaylistItem(
                     id=str(uuid.uuid4()),
                     source=source,
                     title=(online_titles or {}).get(source) or online_title or display_title(source),
                     kind=source_kind(source),
+                    online_work=work,
                 )
                 self.state.items.append(item)
-                existing.add(source)
+                existing[source] = item
                 added.append(item)
             if not added and errors:
                 raise ValueError(errors[0])
@@ -325,6 +335,43 @@ class Playlist:
         with self._lock:
             self.state.last_error = message
             self.save()
+
+
+HISTORY_PROVIDERS = {
+    "www.bilibili.com": "bilibili",
+    "v.qq.com": "tencent",
+    "www.iqiyi.com": "iqiyi",
+    "v.youku.com": "youku",
+    "www.mgtv.com": "mgtv",
+}
+
+
+def normalize_online_work(value: object) -> dict[str, str] | None:
+    if not isinstance(value, dict) or not all(isinstance(value.get(key), str)
+                                             for key in ("provider", "id", "title", "episode")):
+        return None
+    if value["provider"] not in HISTORY_PROVIDERS.values() or not value["id"] or not value["title"].strip():
+        return None
+    return {"provider": value["provider"], "id": value["id"][:2048],
+            "title": value["title"].strip()[:200], "episode": value["episode"].strip()[:200],
+            "cover": online.cover_url(value.get("cover")) if len(str(value.get("cover", ""))) <= 2048 else ""}
+
+
+def history_title(title: str) -> tuple[str, str]:
+    title = re.sub(r"\.(?:mkv|mp4|avi|mov|ts|webm|m4v|flv|wmv)$", "", title, flags=re.I)
+    if " · " in title:
+        series, _, episode = title.partition(" · ")
+        return series, episode.split(" · ", 1)[0]
+    normalized = unicodedata.normalize("NFKC", title)
+    match = re.match(r"^(.+?)[\s._-]*S(\d+)E(\d+)(?!\d)", normalized, re.I)
+    if match:
+        series, season, episode = match.groups()
+        return series.strip(), f"第 {int(season)} 季 · 第 {int(episode)} 集"
+    match = re.match(r"^(.+?)[\s._-]*第?\s*(\d+)\s*[集话話]", normalized)
+    if match:
+        series, episode = match.groups()
+        return series.strip(), f"第 {int(episode)} 集"
+    return title, ""
 
 
 def display_title(source: str) -> str:
@@ -446,6 +493,82 @@ def finite_seconds(value: object) -> float | None:
     except (TypeError, ValueError):
         return None
     return result if math.isfinite(result) else None
+
+
+def saved_position(item_id: str) -> float:
+    checkpoint = read_file_json(playback_progress_path(STREAM_STATUS_FILE, item_id)) or {}
+    position = finite_seconds(checkpoint.get("position"))
+    return max(0.0, position) if position is not None and not checkpoint.get("completed") else 0.0
+
+
+def history_removals_path() -> Path:
+    return STREAM_STATUS_FILE.with_name("playback-history-removals.json")
+
+
+def playback_history() -> list[dict[str, Any]]:
+    items = {playback_progress_path(STREAM_STATUS_FILE, item.id).name: item
+             for item in PLAYLIST.state.items}
+    folder = STREAM_STATUS_FILE.parent / "playback-progress"
+    removed = read_file_json(history_removals_path()) or {}
+    recent: dict[str, tuple[tuple[int, str], dict[str, Any]]] = {}
+    for path in folder.glob("*.json"):
+        before = read_file_json(path)
+        if before is None:
+            continue
+        try:
+            order = (path.stat().st_mtime_ns, path.name)
+        except OSError:
+            continue
+        position = finite_seconds(before.get("position"))
+        if position is None or position < 0:
+            continue
+        item = items.get(path.name)
+        title = item.title if item else before.get("title")
+        if not isinstance(title, str) or not title.strip():
+            continue
+        work = (item.online_work if item else None) or normalize_online_work(before.get("online_work"))
+        source = online.official_playback_url(item.source if item else before.get("official_url"))
+        if work:
+            series, episode = work["title"], work["episode"]
+        else:
+            series, episode = history_title(title)
+        series_key = " ".join(unicodedata.normalize("NFKC", series).casefold().split())
+        if not series_key:
+            continue
+        category = "platform" if source else "local"
+        key = sha256(f"{category}:{series_key}".encode("utf-8")).hexdigest()
+        removal = removed.get(key)
+        if isinstance(removal, dict):
+            cutoff = removal.get("removed_at_ns")
+            session = removal.get("session_id")
+            if (isinstance(cutoff, int) and order[0] <= cutoff) or (
+                session and before.get("session_id") == session
+            ):
+                continue
+        if key not in recent or recent[key][0] < order:
+            navigation = None
+            if source and (work or episode):
+                provider = work["provider"] if work else HISTORY_PROVIDERS[urlsplit(source).hostname]
+                navigation = {"provider": provider, "id": work["id"] if work else "", "url": source}
+            row = {"id": key, "series": series, "episode": episode, "position": position,
+                   "completed": before.get("completed") is True, "online": navigation,
+                   "category": category, "cover": work["cover"] if source and work else ""}
+            recent[key] = (order, row)
+    return [row for _, row in sorted(recent.values(), key=lambda entry: entry[0], reverse=True)]
+
+
+def remove_history_entry(history_id: str) -> list[dict[str, Any]]:
+    # Keep the episode checkpoints for resume. Hide all previous episodes in
+    # this history group and suppress writes from the current playback session.
+    path = history_removals_path()
+    removed = read_file_json(path) or {}
+    history = playback_history()
+    if not any(row["id"] == history_id for row in history):
+        return history
+    owner = session_store().read() or {}
+    removed[history_id] = {"removed_at_ns": time.time_ns(), "session_id": owner.get("session_id")}
+    atomic_json(path, removed)
+    return playback_history()
 
 
 def parse_settings(
@@ -902,6 +1025,12 @@ class WebHandler(BaseHTTPRequestHandler):
         if path == "/api/state":
             self.send_json(self.state_payload())
             return
+        if path == "/api/history":
+            with CONTROL_LOCK:
+                PLAYLIST.refresh()
+                items = playback_history()
+            self.send_json({"items": items})
+            return
         if path == "/api/online/resolvers":
             self.send_json(online.public_resolvers())
             return
@@ -958,13 +1087,17 @@ class WebHandler(BaseHTTPRequestHandler):
                 if not isinstance(entries, list) or not 1 <= len(entries) <= 1000:
                     raise ValueError("请选择 1 至 1000 个分集")
                 titles = {}
+                works = {}
                 for entry in entries:
                     url = online.official_playback_url(entry.get("url")) if isinstance(entry, dict) else None
                     if not url:
                         raise ValueError("请输入支持平台的官方播放链接")
                     label = entry.get("title")
                     titles.setdefault(url, label.strip()[:200] if isinstance(label, str) else "")
-                PLAYLIST.add_sources(list(titles), online_titles=titles)
+                    work = normalize_online_work(entry.get("work"))
+                    if work and HISTORY_PROVIDERS[urlsplit(url).hostname] == work["provider"]:
+                        works[url] = work
+                PLAYLIST.add_sources(list(titles), online_titles=titles, online_works=works)
                 if body.get("play") is True:
                     first_url = next(iter(titles))
                     item = next(item for item in PLAYLIST.state.items
@@ -1017,7 +1150,9 @@ class WebHandler(BaseHTTPRequestHandler):
             if path == "/api/play":
                 item_id = body.get("id")
                 offset = int(body.get("offset") or 0)
-                start = finite_seconds(body.get("start")) or 0.0
+                start = finite_seconds(body.get("start"))
+                if "start" in body and start is None:
+                    raise ValueError("Start position must be a finite number")
                 item = start_item(str(item_id) if item_id else None, offset, start)
                 self.send_json({"playing": asdict(item), **self.state_payload()})
                 return
@@ -1065,6 +1200,20 @@ class WebHandler(BaseHTTPRequestHandler):
     def do_DELETE(self) -> None:
         parsed = urlsplit(self.path)
         path = unquote(parsed.path)
+        history_prefix = "/api/history/"
+        if path.startswith(history_prefix):
+            history_id = path[len(history_prefix):]
+            if not re.fullmatch(r"[0-9a-f]{64}", history_id):
+                self.send_json({"error": "无效的播放记录"}, 400)
+                return
+            PLAYLIST.refresh()
+            try:
+                items = remove_history_entry(history_id)
+            except OSError:
+                self.send_json({"error": "无法保存播放记录的删除操作"}, 500)
+                return
+            self.send_json({"items": items})
+            return
         prefix = "/api/items/"
         if not path.startswith(prefix):
             self.send_json({"error": "Not found"}, 404)
@@ -1112,6 +1261,7 @@ class WebHandler(BaseHTTPRequestHandler):
         running = stream_running()
         playback = playback_snapshot(running, current is not None)
         return {**PLAYLIST.snapshot(streaming=running, playback=playback),
+                "resume_position": saved_position(current.id) if current and not running else 0.0,
                 "danmaku_settings": mpv_danmaku.read_settings(),
                 "danmaku_configured": mpv_danmaku.SETTINGS_FILE.is_file()}
 
@@ -1122,7 +1272,7 @@ class WebHandler(BaseHTTPRequestHandler):
             if path.startswith("/api/"):
                 print(message, file=sys.stderr, flush=True)
                 if (path not in {"/api/danmaku/source", "/api/danmaku/settings"}
-                        and not path.startswith("/api/online/")):
+                        and not path.startswith(("/api/online/", "/api/history/"))):
                     PLAYLIST.set_error(message)
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
@@ -1134,7 +1284,7 @@ class WebHandler(BaseHTTPRequestHandler):
 
 
 @serialized_control
-def start_item(item_id: str | None, offset: int = 0, start: float = 0.0) -> PlaylistItem:
+def start_item(item_id: str | None, offset: int = 0, start: float | None = None) -> PlaylistItem:
     item = PLAYLIST.select(item_id, offset, commit=False)
     official = online.official_playback_url(item.source)
     prepared = None
@@ -1146,7 +1296,8 @@ def start_item(item_id: str | None, offset: int = 0, start: float = 0.0) -> Play
     PLAYLIST.select(item.id)
     settings = PLAYLIST.settings()
     duration = PLAYBACK.duration if PLAYBACK.item_id == item.id else None
-    start = clamp_seek(effective_start(start, settings), duration)
+    requested = saved_position(item.id) if start is None else start
+    start = clamp_seek(effective_start(requested, settings), duration)
     spawn_stream(
         source,
         item.title,

@@ -6,14 +6,14 @@
   <meta name="theme-color" content="#2b0707">
   <title>DistilDRBA · 播放工作台</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40'%3E%3Crect width='40' height='40' rx='10' fill='%23e32626'/%3E%3Cpath d='m15 10 14 10-14 10z' fill='%2308090a'/%3E%3C/svg%3E">
-  <link rel="stylesheet" href="/styles.css?v=black-red-mobile-1">
+  <link rel="stylesheet" href="/styles.css?v=history-3">
 </head>
 <body>
   <a class="skip-link" href="#playlistTitle">跳至播放列表</a>
   <header class="top">
     <div class="top-inner">
       <div class="brand"><span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 5 11 7-11 7z"/></svg></span><h1>DistilDRBA<span>视频工作台</span></h1></div>
-      <div class="header-meta"><button type="button" id="openOnlineBtn" aria-haspopup="dialog" aria-controls="onlineDialog" class="header-icon" aria-label="搜索影片" title="搜索影片"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="m16 16 4 4"/></svg></button><button type="button" id="openResolversBtn" aria-haspopup="dialog" aria-controls="resolverDialog" class="header-icon" aria-label="解析接口管理" title="解析接口管理"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 7h6m4 0h6M4 17h10m4 0h2"/><circle cx="12" cy="7" r="2"/><circle cx="16" cy="17" r="2"/></svg></button><span class="status" id="streamStatus" role="status">待机</span></div>
+      <div class="header-meta"><button type="button" id="openHistoryBtn" class="header-history" aria-haspopup="dialog" aria-controls="historyDialog">历史记录</button><button type="button" id="openOnlineBtn" aria-haspopup="dialog" aria-controls="onlineDialog" class="header-icon" aria-label="搜索影片" title="搜索影片"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="m16 16 4 4"/></svg></button><button type="button" id="openResolversBtn" aria-haspopup="dialog" aria-controls="resolverDialog" class="header-icon" aria-label="解析接口管理" title="解析接口管理"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 7h6m4 0h6M4 17h10m4 0h2"/><circle cx="12" cy="7" r="2"/><circle cx="16" cy="17" r="2"/></svg></button><span class="status" id="streamStatus" role="status">待机</span></div>
     </div>
   </header>
   <main id="main" tabindex="-1">
@@ -88,6 +88,17 @@
       <div class="dialog-actions"><button type="button" id="resolverClose">关闭</button><button type="submit" id="resolverSave" class="primary">保存</button></div>
     </form>
   </dialog>
+  <dialog id="historyDialog" aria-labelledby="historyTitle">
+    <div class="dialog-heading"><h2 id="historyTitle">历史记录</h2></div>
+    <div class="history-filters" role="group" aria-label="记录来源">
+      <button type="button" id="historyPlatform" aria-pressed="true">平台</button>
+      <button type="button" id="historyLocal" aria-pressed="false">本地</button>
+    </div>
+    <input id="historySearch" type="search" placeholder="搜索片名或集数" aria-label="搜索播放记录">
+    <p id="historyStatus" role="status"></p>
+    <ul id="historyItems" class="history-items"></ul>
+    <form method="dialog" class="dialog-actions"><button type="submit">关闭</button></form>
+  </dialog>
   <dialog id="onlineDialog" aria-labelledby="onlineTitle">
     <div class="dialog-heading"><div><h2 id="onlineTitle">搜片选集</h2><p>选择平台并搜索片名，支持输入集号，例如「凡人修仙传 200集」。</p></div></div>
     <form id="onlineSearchForm" class="online-search">
@@ -139,6 +150,7 @@
   <script src="/danmaku.js"></script>
   <script src="/mpv-danmaku.js?v=20261118-2"></script>
   <script src="/app.js?v=20261118-mpv"></script>
-  <script src="/online.js?v=online-covers-2"></script>
+  <script src="/online.js?v=history-2"></script>
+  <script src="/history.js?v=history-3"></script>
 </body>
 </html>
