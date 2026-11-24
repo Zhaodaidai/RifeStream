@@ -9,7 +9,7 @@ import os
 import re
 from subprocess import TimeoutExpired
 import time
-from urllib.parse import quote, urlencode, urlsplit
+from urllib.parse import parse_qs, quote, urlencode, urlsplit
 from xml.etree import ElementTree
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError
@@ -158,6 +158,8 @@ def official_playback_url(url):
     rules = (
         ({"bilibili.com", "www.bilibili.com", "m.bilibili.com"}, "www.bilibili.com",
          r"/bangumi/play/ep[0-9]+/?"),
+        ({"bilibili.com", "www.bilibili.com", "m.bilibili.com"}, "www.bilibili.com",
+         r"/video/(?:BV[a-zA-Z0-9]{10}|av[0-9]+)/?"),
         ({"v.qq.com"}, "v.qq.com", r"/x/cover/[a-zA-Z0-9]+(?:/[a-zA-Z0-9]+)?\.html"),
         ({"www.iqiyi.com", "iqiyi.com", "m.iqiyi.com"}, "www.iqiyi.com", r"/v_[a-zA-Z0-9]+\.html"),
         ({"v.youku.com", "play.youku.com"}, "v.youku.com", r"/v_show/id_[a-zA-Z0-9_-]+={0,2}\.html"),
@@ -167,7 +169,12 @@ def official_playback_url(url):
         return f"https://v.youku.com{parsed.path.replace('/video/', '/v_show/', 1)}"
     for hosts, host, pattern in rules:
         if parsed.netloc.lower() in hosts and re.fullmatch(pattern, parsed.path):
-            return f"https://{host}{parsed.path.rstrip('/')}"
+            canonical = f"https://{host}{parsed.path.rstrip('/')}"
+            if host == "www.bilibili.com" and parsed.path.startswith("/video/"):
+                page = parse_qs(parsed.query).get("p", [""])[0]
+                if re.fullmatch(r"[0-9]+", page) and int(page) > 0:
+                    canonical += "?p=" + str(int(page))
+            return canonical
     return None
 
 
@@ -385,6 +392,8 @@ def official_page_title(url):
     name = title(parser.episode_title or "".join(parser.parts))
     name = re.split(r"[-_]?(?:国创|番剧|电影|电视剧|纪录片|高清独家在线观看|bilibili|哔哩哔哩)(?:[-_]|$)",
                     name, maxsplit=1, flags=re.IGNORECASE)[0].strip(" -_")
+    if urlsplit(official).path.startswith("/video/"):
+        return name[:200]
     if not name or not re.search(r"第\s*[0-9零一二三四五六七八九十百千]+\s*[集话]", name):
         raise OnlineError("B 站网页未返回当前分集的名称和集数，请稍后重试")
     return name[:200]
@@ -672,7 +681,7 @@ def episodes(provider, media_id):
     raise ValueError("无效的作品编号")
 
 
-def resolve_playback(url, *, prepared=False):
+def resolve_playback(url, *, prepared=False, request_headers=None, proxy=None, audio=None, title=None):
     config = resolver_config()
     links = resolver_links(config)
     endpoint = links["endpoint"]
@@ -681,7 +690,7 @@ def resolve_playback(url, *, prepared=False):
     official = official_playback_url(url)
     if not official:
         raise ValueError("请输入支持平台的官方播放链接")
-    from rife.stream import DASH_USER_AGENT, DEFAULT_USER_AGENT, inspect_input
+    from rife.stream import DASH_USER_AGENT, DEFAULT_USER_AGENT, inspect_input, merge_headers
     endpoints = list(dict.fromkeys(filter(None, (endpoint, links["fallback_endpoint"]))))
     is_mgtv = urlsplit(official).hostname == "www.mgtv.com"
     failures = []
@@ -703,9 +712,10 @@ def resolve_playback(url, *, prepared=False):
         headers = [f"User-Agent: {agent}"]
         if urlsplit(candidate).hostname == "vip-api.1ljx.com":
             headers.append("Origin: finder.qq.com")
+        headers = merge_headers(headers, request_headers or [])
         for timeout in (8, 12):
             try:
-                inspected = inspect_input(direct, headers, timeout=timeout)
+                inspected = inspect_input(direct, headers, proxy, audio=audio, title=title, timeout=timeout)
                 return (direct, inspected) if prepared else direct
             except TimeoutExpired:
                 reason = "媒体探测超时"
@@ -728,9 +738,13 @@ def resolver_media(url, endpoint):
     direct = payload.get("url")
     if str(payload.get("code")) != "200" or not isinstance(direct, str):
         raise OnlineError("解析接口未返回播放直链，请检查接口配置、额度或片源")
+    if direct == quote(url, safe=""):
+        raise OnlineError("解析接口原样返回了编码后的网页地址，未解析出媒体直链")
     try:
         parsed = urlsplit(direct)
         if parsed.scheme in {"http", "https"} and parsed.hostname and not parsed.username:
+            if official_playback_url(direct):
+                raise OnlineError("解析接口返回了官方网页而非媒体直链，请检查接口是否支持该视频")
             return direct
     except ValueError:
         pass

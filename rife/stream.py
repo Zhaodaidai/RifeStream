@@ -486,6 +486,15 @@ def prepare_input(args: argparse.Namespace) -> StreamInput:
     video = normalize_source(args.input, "Input")
     audio = normalize_source(args.audio_input, "Audio input") if args.audio_input else None
     title = args.title
+    if not args.ytdl_format:
+        from rife.online import official_playback_url, resolve_playback
+        official = official_playback_url(video)
+        if official:
+            _, inspected = resolve_playback(
+                official, prepared=True, request_headers=headers,
+                proxy=args.http_proxy, audio=audio, title=title,
+            )
+            return inspected
     if args.ytdl_format:
         video, resolved_audio, headers, resolved_title = resolve_ytdlp(
             video, args.ytdl_format, args.ytdl_proxy, headers
@@ -505,6 +514,11 @@ def prepare_input(args: argparse.Namespace) -> StreamInput:
 
 def inspect_input(video, headers, proxy=None, *, audio=None, title=None, timeout=None):
     from rife.dash import split_static_dash
+    host = (urlsplit(video).hostname or "").lower()
+    if (host == "bilivideo.com" or host.endswith(".bilivideo.com")) and not any(
+        header.partition(":")[0].strip().lower() == "referer" for header in headers
+    ):
+        headers = merge_headers(headers, ["Referer: https://www.bilibili.com/"])
     video, dash_audio = split_static_dash(video, headers, proxy)
     info, _ = probe_media(video, headers, proxy, timeout=timeout) if timeout else probe_media(video, headers, proxy)
     return StreamInput(video, audio or dash_audio, headers, title, info, info.frame_rate)

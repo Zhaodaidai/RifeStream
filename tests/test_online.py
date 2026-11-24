@@ -55,6 +55,108 @@ class OnlineTests(unittest.TestCase):
             "https://www.bilibili.com/bangumi/play/ep3854824",
         )
 
+    def test_regular_bilibili_video_urls_are_normalized(self):
+        for source, expected in (
+            ("https://www.bilibili.com/video/BV1QnHr6xE4b", "https://www.bilibili.com/video/BV1QnHr6xE4b"),
+            ("http://m.bilibili.com/video/BV1QnHr6xE4b/?share=1&p=2#reply", "https://www.bilibili.com/video/BV1QnHr6xE4b?p=2"),
+            ("https://bilibili.com/video/av12345?share=1", "https://www.bilibili.com/video/av12345"),
+        ):
+            with self.subTest(source=source):
+                self.assertEqual(online.official_playback_url(source), expected)
+        for source in (
+            "https://www.bilibili.com.evil.test/video/BV1QnHr6xE4b",
+            "https://www.bilibili.com@evil.test/video/BV1QnHr6xE4b",
+            "https://www.bilibili.com/video/BV1QnHr6xE4b/extra",
+            "https://www.bilibili.com/video/BVshort",
+        ):
+            with self.subTest(source=source):
+                self.assertIsNone(online.official_playback_url(source))
+
+    def test_regular_bilibili_video_is_resolved_before_probe(self):
+        source = "https://www.bilibili.com/video/BV1QnHr6xE4b?p=2"
+        direct = "https://cdn.test/video.mp4"
+        with patch.object(online, "resolver_config", return_value={"endpoint": "https://resolver.test/?url="}), \
+                patch.dict(online.os.environ, {"RIFE_COFFEE_KEY": "", "RIFE_VIP_KEY": ""}), \
+                patch.object(online, "resolver_media", return_value=direct) as resolve, \
+                patch("rife.stream.probe_media", return_value=(fixture_media_info(), [])) as probe:
+            self.assertEqual(online.resolve_playback(source), direct)
+            resolve.assert_called_once_with(source, "https://resolver.test/?url=")
+            self.assertEqual(probe.call_args.args[0], direct)
+            self.assertNotIn("Referer: https://www.bilibili.com/", probe.call_args.args[1])
+
+    def test_bilibili_referer_is_preserved_in_prepared_input(self):
+        from rife.stream import prepared_input_payload
+        source = "https://www.bilibili.com/video/BV1QnHr6xE4b"
+        direct = "https://upos.test.bilivideo.com/video.mp4"
+        with patch.object(online, "resolver_config", return_value={"endpoint": "https://resolver.test/?url="}), \
+                patch.object(online, "resolver_media", return_value=direct), \
+                patch("rife.stream.probe_media", return_value=(fixture_media_info(), [])):
+            resolved, inspected = online.resolve_playback(source, prepared=True)
+        prepared = prepared_input_payload(inspected, resolved)
+        self.assertIn("Referer: https://www.bilibili.com/", prepared["headers"])
+
+    def test_resolver_rejects_webpage_and_encoded_echo(self):
+        source = "https://www.bilibili.com/video/BV1QnHr6xE4b"
+        for direct in (source, online.quote(source, safe="")):
+            with self.subTest(direct=direct), \
+                    patch.object(online, "read_json", return_value={"code": 200, "url": direct}):
+                with self.assertRaises(online.OnlineError):
+                    online.resolver_media(source, "https://resolver.test/?url=")
+
+    def test_bilibili_403_still_uses_fallback(self):
+        source = "https://www.bilibili.com/video/BV1QnHr6xE4b"
+        config = {"endpoint": "https://primary.test/?url=", "fallback_endpoint": "https://fallback.test/?url="}
+        with patch.object(online, "resolver_config", return_value=config), \
+                patch.object(online, "resolver_media", side_effect=["https://cdn.test/a.mp4", "https://cdn.test/b.mp4"]), \
+                patch("rife.stream.probe_media", side_effect=[RuntimeError("HTTP 403"), RuntimeError("HTTP 403"), (fixture_media_info(), [])]) as probe:
+            self.assertEqual(online.resolve_playback(source), "https://cdn.test/b.mp4")
+        self.assertEqual(probe.call_count, 3)
+        for call in probe.call_args_list:
+            self.assertNotIn("Referer: https://www.bilibili.com/", call.args[1])
+
+    def test_resolver_dash_tracks_do_not_inherit_official_page_referer(self):
+        from rife.stream import prepared_input_payload
+        direct = "https://cibn-edge-5g.1ljx.com/fixture.mpd"
+        video = "https://upos.test.bilivideo.com/video.m4s?signed=keep"
+        audio = "https://upos.test.bilivideo.com/audio.m4s?signed=keep"
+        headers = ["User-Agent: libmpv", "Origin: finder.qq.com"]
+        with patch.object(online, "resolver_config", return_value={"endpoint": "https://vip-api.1ljx.com/?url="}), \
+                patch.object(online, "resolver_media", return_value=direct), \
+                patch("rife.dash.split_static_dash", return_value=(video, audio)) as split, \
+                patch("rife.stream.probe_media", return_value=(fixture_media_info(), [])) as probe:
+            resolved, inspected = online.resolve_playback("https://www.bilibili.com/bangumi/play/ep3854817", prepared=True)
+        split.assert_called_once_with(direct, headers, None)
+        probe.assert_called_once_with(video, headers, None, timeout=8)
+        prepared = prepared_input_payload(inspected, resolved)
+        self.assertEqual(prepared["headers"], headers)
+        self.assertEqual(prepared["video"], video)
+        self.assertEqual(prepared["audio"], audio)
+
+    def test_pasted_regular_bilibili_video_is_titled_and_resolved(self):
+        url = "https://www.bilibili.com/video/BV1QnHr6xE4b?p=2"
+        with tempfile.TemporaryDirectory() as directory:
+            playlist = webui.Playlist(Path(directory) / "playlist.json")
+            handler = object.__new__(webui.WebHandler)
+            handler.path = "/api/items"
+            replies = []
+            handler.send_json = lambda body, status=200: replies.append((body, status))
+            handler.state_payload = lambda: {}
+            with patch.object(webui, "PLAYLIST", playlist), \
+                    patch.object(webui, "read_json", return_value={"sources": url + "&share=1"}), \
+                    patch.object(online, "read_catalog_page", return_value="<title>普通视频标题_哔哩哔哩_bilibili</title>"):
+                handler.do_POST()
+            self.assertEqual(replies[-1][1], 200)
+            item = playlist.state.items[0]
+            self.assertEqual(item.source, url)
+            self.assertEqual(item.title, "普通视频标题")
+            with patch.object(webui, "PLAYLIST", playlist), \
+                    patch.object(online, "resolve_playback", return_value=("https://cdn.test/video.mp4", Mock())) as resolve, \
+                    patch("rife.stream.prepared_input_payload", return_value={}), \
+                    patch.object(webui, "spawn_stream") as spawn:
+                webui.start_item(item.id)
+            resolve.assert_called_once_with(url, prepared=True)
+            self.assertEqual(spawn.call_args.args[0], "https://cdn.test/video.mp4")
+
     def test_unreadable_dash_uses_complete_fallback_link(self):
         config = {"endpoint": "https://primary.test/?key=one&url=",
                   "fallback_endpoint": "https://fallback.test/?key=two&url="}
