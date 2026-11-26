@@ -16,6 +16,7 @@ from urllib.error import HTTPError
 from uuid import uuid4
 
 from rife.paths import VAR
+from rife.timing import stage, timed
 
 
 PROVIDERS = {"bilibili": "哔哩哔哩", "tencent": "腾讯视频", "iqiyi": "爱奇艺",
@@ -715,7 +716,8 @@ def resolve_playback(url, *, prepared=False, request_headers=None, proxy=None, a
         headers = merge_headers(headers, request_headers or [])
         for timeout in (8, 12):
             try:
-                inspected = inspect_input(direct, headers, proxy, audio=audio, title=title, timeout=timeout)
+                with stage(f"media_probe_{timeout}s"):
+                    inspected = inspect_input(direct, headers, proxy, audio=audio, title=title, timeout=timeout)
                 return (direct, inspected) if prepared else direct
             except TimeoutExpired:
                 reason = "媒体探测超时"
@@ -729,6 +731,7 @@ def resolve_playback(url, *, prepared=False, request_headers=None, proxy=None, a
     raise OnlineError(label + "；".join(failures)) from None
 
 
+@timed("resolver_request")
 def resolver_media(url, endpoint):
     endpoint = validate_resolver_link(endpoint)
     try:

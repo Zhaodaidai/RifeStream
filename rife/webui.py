@@ -26,6 +26,7 @@ from rife.sessions import SessionStore, atomic_json, playback_progress_path, rea
 
 from rife.danmaku_match import canonical_bilibili_episode_url, load_item_danmaku
 from rife import mpv_danmaku, online
+from rife.timing import CURRENT, playback_trace, timed, worker_environment
 from rife.paths import (
     DETACHED_FLAGS,
     HTTP_SCHEMES,
@@ -884,6 +885,9 @@ def spawn_stream(
     command = stream_command(source, title, start, duration, output=output, model=model, factor=factor, scale_1080p=scale_1080p)
     owner = session_store().reserve(item_id, start, duration)
     session_id = owner["session_id"]
+    trace = CURRENT.get()
+    if trace:
+        trace.emit("session", session_id=session_id)
     if prepared_input is not None:
         with session_store().locked() as store:
             active = store.read()
@@ -906,6 +910,7 @@ def spawn_stream(
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             creationflags=DETACHED_FLAGS,
+            env=worker_environment(),
             close_fds=True,
             text=True,
             encoding="utf-8",
@@ -932,6 +937,7 @@ def spawn_stream(
 
 
 @serialized_control
+@timed("stop_previous_stream")
 def stop_stream() -> None:
     global STREAM_PROCESS
     store = session_store()
@@ -1284,6 +1290,7 @@ class WebHandler(BaseHTTPRequestHandler):
 
 
 @serialized_control
+@playback_trace
 def start_item(item_id: str | None, offset: int = 0, start: float | None = None) -> PlaylistItem:
     item = PLAYLIST.select(item_id, offset, commit=False)
     official = online.official_playback_url(item.source)
@@ -1316,6 +1323,7 @@ def start_item(item_id: str | None, offset: int = 0, start: float | None = None)
 
 
 @serialized_control
+@playback_trace
 def seek_to(seconds: float) -> PlaylistItem:
     item = PLAYLIST.current()
     if item is None:

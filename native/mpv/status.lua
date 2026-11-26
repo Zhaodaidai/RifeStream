@@ -6,6 +6,22 @@ local progress_path = os.getenv('DISTILDRBA_PROGRESS')
 local metadata = utils.parse_json(os.getenv('DISTILDRBA_PROGRESS_METADATA') or '{}') or {}
 local playing = false
 local last_saved
+local startup_ready = os.getenv('RIFE_STARTUP_READY')
+local startup_events = {}
+local startup_origin = startup_ready and mp.get_time() or nil
+
+local function startup_mark(name)
+    if not startup_ready then return end
+    for _, event in ipairs(startup_events) do
+        if event.name == name then return end
+    end
+    startup_events[#startup_events + 1] = {
+        name = name,
+        elapsed_ms = (mp.get_time() - startup_origin) * 1000,
+    }
+end
+
+startup_mark('script_loaded')
 
 mp.enable_messages('error')
 mp.register_event('log-message', function(event)
@@ -62,8 +78,19 @@ local function update()
 end
 
 mp.add_periodic_timer(0.5, update)
-mp.register_event('file-loaded', update)
+mp.register_event('start-file', function() startup_mark('start_file') end)
+mp.register_event('video-reconfig', function() startup_mark('video_reconfig') end)
+mp.register_event('file-loaded', function()
+    startup_mark('file_loaded')
+    update()
+end)
 mp.register_event('playback-restart', function()
+    if startup_ready then
+        startup_mark('playback_restart')
+        if write_json(startup_ready, {event = 'playback-restart', milestones = startup_events}) then
+            startup_ready = nil
+        end
+    end
     playing = true
     update()
 end)

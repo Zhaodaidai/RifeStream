@@ -14,12 +14,14 @@ import types
 
 from rife.paths import ENGINE_DIR, PROCESS_FLAGS, ROOT
 from rife.sessions import atomic_json, read_json
+from rife.timing import CURRENT, stage, timed
 
 
 NATIVE_DIR = ROOT / "runtime" / "mpv-native"
 TRT_DIR = NATIVE_DIR
 
 
+@timed("file_hash")
 def digest(path: Path) -> str:
     checksum = hashlib.sha256()
     with path.open("rb") as source:
@@ -41,6 +43,7 @@ def native_dimensions(width: int, height: int) -> tuple[int, int]:
     return ((width + 63) // 64 * 64, (height + 63) // 64 * 64)
 
 
+@timed("validate_mpv")
 def validate_player(executable: str) -> Path:
     library = Path(os.environ.get("DISTILDRBA_NATIVE_DLL", str(NATIVE_DIR / "distildrba_cuda.dll")))
     if not library.is_file():
@@ -56,6 +59,7 @@ def validate_player(executable: str) -> Path:
     return library.resolve()
 
 
+@timed("gpu_identity")
 def gpu_identity(gpu: int) -> str:
     executable = shutil.which("nvidia-smi")
     if not executable:
@@ -73,6 +77,7 @@ def gpu_identity(gpu: int) -> str:
     return identity
 
 
+@timed("onnx_export")
 def export_distildrba(path: Path, width: int, height: int, gpu: int) -> None:
     subprocess.run([sys.executable, str(ROOT / "tools" / "prepare_native_engine.py"),
                     "--export-distildrba", str(path), "--width", str(width),
@@ -138,6 +143,7 @@ def trtexec_command(executable: Path, model: str, onnx: Path, engine: Path,
     return command
 
 
+@timed("onnx_prepare")
 def prepare_distildrba_onnx(cache: Path, width: int, height: int, gpu: int) -> Path:
     from rife.interpolation import ensure_distildrba_model
     weights = ensure_distildrba_model()
@@ -149,6 +155,7 @@ def prepare_distildrba_onnx(cache: Path, width: int, height: int, gpu: int) -> P
     return onnx
 
 
+@timed("engine_prepare")
 def prepare_engine(model: str, width: int, height: int, gpu: int = 0,
                    workspace: int = 0) -> Path:
     if model != "distildrba-v2-lite":
@@ -167,13 +174,18 @@ def prepare_engine(model: str, width: int, height: int, gpu: int = 0,
     engine = cache / f"{model}-{key}.engine"
     manifest = engine.with_suffix(".json")
     metadata = read_json(manifest)
-    if engine.is_file() and metadata and metadata.get("configuration") == configuration and metadata.get("sha256") == digest(engine):
+    cached = bool(engine.is_file() and metadata and metadata.get("configuration") == configuration and metadata.get("sha256") == digest(engine))
+    trace = CURRENT.get()
+    if trace:
+        trace.emit("engine_cache", hit=cached, width=width, height=height)
+    if cached:
         return engine
     temporary = engine.with_name(engine.name + f".{uuid.uuid4().hex}.tmp")
     try:
         print(f"Building TensorRT {model} {width}x{height}; first run can take several minutes...", flush=True)
-        subprocess.run(trtexec_command(executable, model, onnx, temporary, width, height, gpu, workspace),
-                       check=True, creationflags=PROCESS_FLAGS)
+        with stage("tensorrt_build"):
+            subprocess.run(trtexec_command(executable, model, onnx, temporary, width, height, gpu, workspace),
+                           check=True, creationflags=PROCESS_FLAGS)
         if not temporary.is_file() or not temporary.stat().st_size:
             raise RuntimeError("TensorRT did not produce an engine")
         os.replace(temporary, engine)

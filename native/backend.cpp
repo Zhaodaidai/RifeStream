@@ -1,6 +1,7 @@
 #include "distildrba_cuda.h"
 #include "timing.h"
 #include "frame_cache.h"
+#include "startup_trace.h"
 #include "cuda/kernels.h"
 #include <NvInfer.h>
 #include <NvInferPlugin.h>
@@ -69,6 +70,7 @@ struct Backend {
 
     void initialize(const distildrba_cuda_config &config)
     {
+        StartupTrace startup;
         if (config.abi != DISTILDRBA_CUDA_ABI || !config.cuda_context || !config.engine ||
             config.width <= 0 || config.height <= 0 ||
             config.width % 64 || config.height % 64)
@@ -84,28 +86,36 @@ struct Backend {
         checked(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
         decode_stream = static_cast<cudaStream_t>(config.decode_stream);
         checked(cudaEventCreateWithFlags(&decoded, cudaEventDisableTiming));
+        startup.mark("cuda_context_streams");
         kernels.initialize(device);
+        startup.mark("cuda_kernels_nvrtc_and_module_load");
         if (!initLibNvInferPlugins(&logger, ""))
             throw std::runtime_error("TensorRT plugin initialization failed");
+        startup.mark("tensorrt_plugins_init");
         std::ifstream input(std::filesystem::u8path(config.engine), std::ios::binary);
         if (!input)
             throw std::runtime_error("Cannot open TensorRT engine");
         std::vector<char> bytes((std::istreambuf_iterator<char>(input)), {});
+        startup.mark("engine_file_read");
         runtime.reset(nvinfer1::createInferRuntime(logger));
         if (!runtime)
             throw std::runtime_error("TensorRT runtime creation failed");
+        startup.mark("tensorrt_runtime_create");
         engine.reset(runtime->deserializeCudaEngine(bytes.data(), bytes.size()));
         if (!engine)
             throw std::runtime_error("Cannot load TensorRT engine: " + logger.error);
+        startup.mark("engine_deserialize");
         execution.reset(engine->createExecutionContext());
         if (!execution)
             throw std::runtime_error("Cannot create TensorRT execution context");
+        startup.mark("execution_context_create");
         int pixels = width * height;
         for (auto &frame : frames)
             frame.allocate(3 * pixels);
         result.allocate(3 * pixels);
         time.allocate(1);
         cut.allocate(1);
+        startup.mark("gpu_buffer_allocate");
         if (engine->getNbIOTensors() != 5)
             throw std::runtime_error("Unexpected engine tensor count; rebuild using tools/prepare_native_engine.py");
         bind("prev", frames[0].data, {1, 3, height, width}, true);
@@ -113,6 +123,8 @@ struct Backend {
         bind("next", frames[2].data, {1, 3, height, width}, true);
         bind("timestep", time.data, {1, 1, 1, 1}, true);
         bind("output", result.data, {1, 3, height, width}, false);
+        startup.mark("tensor_bind");
+        startup.publish();
     }
 
     void bind(const char *name, float *address, nvinfer1::Dims4 expected, bool input)

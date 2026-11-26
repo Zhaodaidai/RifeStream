@@ -18,6 +18,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 from rife.sessions import SessionStore, atomic_json, playback_progress_path, read_json
 from rife.native_mpv import prepare_playback as prepare_native_playback
+from rife.timing import check_first_frame, player_environment, timed, worker_trace
 
 WORKER_SESSION_ID: str | None = None
 
@@ -251,6 +252,7 @@ def safe_float(value: object) -> float | None:
     return result if math.isfinite(result) and result >= 0 else None
 
 
+@timed("ffprobe")
 def probe_media(
     input_source: str, headers: list[str], proxy: str | None, *, timeout: float | None = None
 ) -> tuple[MediaInfo, list[SubtitleTrack]]:
@@ -478,6 +480,7 @@ def parse_args() -> argparse.Namespace:
     return args
 
 
+@timed("input_prepare")
 def prepare_input(args: argparse.Namespace) -> StreamInput:
     cached = restore_prepared_input(args)
     if cached is not None:
@@ -715,6 +718,7 @@ class PipelineRunner:
 
     def wait(self):
         while True:
+            check_first_frame()
             if WORKER_SESSION_ID and not owns_stream_process():
                 return "stopped", 143, None
             if self.cancel_signal:
@@ -775,7 +779,7 @@ class PipelineRunner:
                     })
                 except OSError as exc:
                     print(f"Playback progress warning: {exc}", file=sys.stderr, flush=True)
-            self.start("player", command, env=environment)
+            self.start("player", command, env=player_environment(environment))
             reason, code, failed = self.wait()
         except KeyboardInterrupt:
             reason, code = "interrupted", 130
@@ -809,6 +813,7 @@ def run_pipeline(
     return PipelineRunner().run(source, args, timeline).returncode
 
 
+@worker_trace
 def main() -> int:
     global WORKER_SESSION_ID
     args = parse_args()

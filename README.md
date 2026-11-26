@@ -86,6 +86,55 @@ runtime\python.exe run.py protocol uninstall
 协议可携带独立音频、Origin、Referer、Cookie、User-Agent、代理、标题和起始位置。
 本地文件请通过 CLI 或网页添加。
 
+## 播放启动耗时
+
+每次网页播放／跳转及 CLI 播放自动生成 `var/startup-timing/<trace_id>.jsonl`，
+父进程的解析、探测与播放子进程通过同一个 trace 关联。记录不包含媒体链接、请求头和解析密钥。
+播放子进程首次观察到 MPV `playback-restart` 后输出 `[startup]` 排名，网页启动时写入
+`var/webui.log`；该事件作为首帧就绪的近似，不是显示器实际呈现时间。轮询最多额外引入约 50 ms 观测延迟。
+
+```bat
+runtime\python.exe -m rife.timing
+runtime\python.exe -m rife.timing var\startup-timing\<trace_id>.jsonl
+```
+
+默认查看最近更新的报告；并发播放时可指定 trace 文件。`exclusive_ms` 为扣除嵌套阶段的独占耗时，
+排名按此列排序；`inclusive_ms` 为含子阶段的总耗时，不能再与子阶段相加。
+同名阶段累计显示尝试数和失败数，可看出主备解析与 FFprobe 重试的总成本。
+`uninstrumented_ms` 为阶段外时间，较大时不应把最大已测阶段直接视为全部等待的根因。
+
+重点阶段：`resolver_request`、`dash_manifest`、`ffprobe`、`validate_mpv`、
+`stop_previous_stream`、`worker_boot`、`gpu_identity`、`file_hash`、`onnx_export`、
+`tensorrt_build`、`mpv_open_to_first_frame`。最后一项包含 MPV 打开媒体、缓冲及原生滤镜初始化。
+`outcome=first_frame` 才表示观察到首帧就绪；
+`request_failed`、`no_first_frame` 和 `incomplete` 不代表启动成功，`pending` 表示未结束阶段。
+首次遇到新尺寸可与同片第二次启动对比，确认冷引擎构建是否为瓶颈。
+报告保留在本地，不自动删除，可按需清理 `var/startup-timing/`。
+
+### MPV 内部分段
+
+更新后重启 WebUI 并重新播放，使用相同 `rife.timing` 命令即可看到 `[mpv]` 分段，无需重编译 MPV：
+
+- `script_loaded -> start_file`：计时脚本加载到开始处理媒体。
+- `start_file -> file_loaded`：媒体打开及轨道加载区间，可能包含网络、清单、解复用和初始化，不能当作纯网络耗时。
+- `file_loaded -> video_reconfig`：若事件按此顺序发生，为轨道加载到首次视频重配置通知的区间。
+- `video_reconfig -> playback_restart`：到首次播放恢复的剩余等待，可能包含解码、滤镜、缓冲及渲染准备。
+- `before_script_and_observation_overhead`：上述 MPV 事件区间之外的启动与 Python 观测余量，不是纯进程创建时间。
+
+事件按实际收到的顺序展示，`video_reconfig` 只是重配置通知，不保证是滤镜初始化完成点。
+此分段使用 MPV 单调时钟，不与 Python 时钟直接相减；首帧信号文件写入和轮询成本计入观测余量。
+这些区间属于原有 `mpv_open_to_first_frame`，不能再加到总启动耗时。
+旧报告没有这些事件，不能事后补算。
+
+更深一层的 `[mpv-native]` 需要重新编译并替换 `distildrba_cuda.dll`（使用现有
+`tools/build_native_mpv.ps1` 或原生安装构建流程；仅更新 Python/Lua 不会更新 DLL）。
+新版 DLL 会测量 CUDA 上下文／流准备、NVRTC 内核编译及模块加载、TensorRT 插件、引擎文件读取、
+运行时创建、引擎反序列化、执行上下文创建、GPU 缓冲分配及张量绑定。
+这些计时在已有原生调用之间采样，不额外同步 GPU；启动结束后才写一次独立文件。
+它们是 CPU 墙钟调用耗时，不是 GPU profiler 数据，不包含 DLL 加载前的工作或首次推理。
+原生阶段与 MPV 生命周期区间重叠，仅作归因，不再加入顶层排名。
+未更新 DLL 时报告会明确显示 `unavailable`，不会把缺失数据记成 0 ms。
+
 ## 项目结构与验证
 
 - `rife/`：原生播放、会话、网页接口、协议与弹幕处理。

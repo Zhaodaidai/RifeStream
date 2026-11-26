@@ -7,8 +7,10 @@ uses its regular MP4 byte-range seeking instead of libavformat's DASH seeking.
 from urllib.parse import urljoin, urlsplit
 from urllib.request import ProxyHandler, Request, build_opener
 from xml.etree import ElementTree as ET
+from rife.timing import timed
 
 
+@timed("dash_manifest")
 def split_static_dash(source, headers, proxy=None):
     if urlsplit(source).path.lower().endswith(".mpd") is False:
         return source, None
