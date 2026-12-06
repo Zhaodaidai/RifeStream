@@ -23,7 +23,7 @@ runtime\python.exe run.py check
 原生播放器位于 `runtime\mpv-native`，需要兼容 CUDA 的 NVIDIA 显卡和驱动。
 缺少 `distildrba_cuda.dll` 表示原生播放器尚未构建，不代表模型安装失败。
 首次遇到新的分辨率时需要生成 TensorRT 引擎，之后复用本机缓存。
-详细构建说明见 [原生 MPV 文档](docs/mpv-zero-copy.md)，本机实测见 [Windows 验证记录](docs/native-windows-validation.md)。
+后续架构见 [GPU 帧双出口设计](docs/gpu-dual-output-design.md)（已接入互斥本地/手机播放、音频与 HLS），现有本机实测见 [Windows 验证记录](docs/native-windows-validation.md)。
 
 ## 使用
 
@@ -174,8 +174,8 @@ runtime\python.exe -m rife.timing var\startup-timing\<trace_id>.jsonl
 ```bat
 runtime\python.exe -m unittest discover -s tests
 node tests/test_web_requests.js
-node tests/test_web_danmaku.js
-node tests/test_web_danmaku_engine.js
+node tests/test_mobile_ui.js
+node tests/test_target_fps_ui.js
 node tests/test_mpv_danmaku_controls.js
 ```
 
@@ -197,3 +197,14 @@ MPV 的 uosc 进度条支持鼠标悬停画面预览，使用项目内附带的 
 没有视频下载、重封装或 Python 像素管道，主播放仍走 NVDEC → CUDA/TensorRT → Vulkan；
 独立缩略图进程的软件缩图不计入主播放的 GPU 零拷贝路径。
 动态 DASH、加密清单、多 Period 和 SegmentTemplate 保留 MPV 原生解复用。
+
+
+## 本地 MPV / 手机播放（互斥出口）
+
+重启 WebUI 并刷新页面，在播放出口中选择本地 MPV 或手机播放，然后点击播放。两种出口互斥，切换在下次播放/跳转生效。本地默认目标130 FPS，手机默认70 FPS，分别保存；实际按片源选择整数补帧倍率。
+
+手机模式使用 rife 定制 APP：输入服务端 IP（默认端口 10000），自动跟随当前播放、换集和跳转。服务端通过专用控制协议与连续 HTTP MPEG-TS 提供 HEVC Main10/AAC；无需复制链接。源字幕和弹幕由 MPV 侧文件显示，设置仍在电脑 WebUI 调整。
+
+服务端对片源只执行一次视频解码/补帧。8-bit NV12 输出 H.264；10-bit SDR P010 保持原位深，使用 GPU 帧复制和 HEVC Main 10 编码，不再进行 P010→NV12 转换。FFmpeg 复制压缩视频并把音频转 AAC，输出 HLS。仍需编码传输，HLS 有缓冲延迟；HDR 色调映射未接入。
+
+手机模式使用 rife 定制 APP：输入服务端 IP（默认端口 10000），自动跟随当前播放、换集和跳转。服务端通过专用控制协议与连续 HTTP MPEG-TS 提供 HEVC Main10/AAC；无需复制链接。源字幕和弹幕由 MPV 侧文件显示，设置仍在电脑 WebUI 调整。

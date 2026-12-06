@@ -84,6 +84,8 @@ class SkipSettings:
     skip_outro: bool = False
     model: str = "distildrba-v2-lite"
     scale_1080p: bool = False
+    local_target_fps: int = 130
+    mobile_target_fps: int = 70
 
 
 @dataclass
@@ -605,15 +607,25 @@ def parse_settings(
         return bool(value)
 
     output = payload.get("output", base.output)
-    if output != "mpv" and strict:
-        raise ValueError("Only local MPV playback is supported")
-    output = "mpv"
+    if output not in ("mpv", "mobile") and strict:
+        raise ValueError("Choose local MPV or mobile playback")
+    output = output if output in ("mpv", "mobile") else "mpv"
     model = payload.get("model", base.model)
     if model != "distildrba-v2-lite":
         if strict:
             raise ValueError("Only DistilDRBA v2_lite is supported")
         model = base.model
+    def fps(key: str, fallback: int) -> int:
+        value = payload.get(key, fallback)
+        if type(value) is int and 24 <= value <= 240:
+            return value
+        if strict:
+            raise ValueError(f"{key} must be an integer from 24 to 240 FPS")
+        return fallback
+
     return SkipSettings(
+        local_target_fps=fps("local_target_fps", base.local_target_fps),
+        mobile_target_fps=fps("mobile_target_fps", base.mobile_target_fps),
         scale_1080p=flag("scale_1080p", base.scale_1080p),
         model=model,
         output=output,
@@ -743,7 +755,7 @@ def playback_snapshot(
     output = "mpv"
     native_status = None
     session_id = PLAYBACK.session_id or (status.get("session_id") if status else None)
-    if output == "mpv":
+    if output in ("mpv", "mobile"):
         position = start
         if session_id and isinstance(session_id, str) and all(character in "0123456789abcdef" for character in session_id):
             candidate = read_file_json(STREAM_STATUS_FILE.with_name(f"mpv-{session_id}.json"))
@@ -778,6 +790,8 @@ def stream_command(
     output: str = "mpv",
     model: str = "distildrba-v2-lite",
     factor: int | None = None,
+    target_fps: int | None = None,
+    mobile_target_fps: int | None = None,
     scale_1080p: bool = False,
 ) -> list[str]:
     command = cli_command("stream", source, unbuffered=True)
@@ -787,13 +801,21 @@ def stream_command(
         command.extend(["--start", format(start, ".12g")])
     if duration > 0:
         command.extend(["--duration", format(duration, ".12g")])
-    if output != "mpv":
-        raise ValueError("Only local MPV playback is supported")
-    command.extend(["--output", "mpv"])
+    if output not in ("mpv", "mobile"):
+        raise ValueError("Choose local MPV or mobile playback")
+    command.extend(["--output", output])
     if model != "distildrba-v2-lite":
         raise ValueError("Only DistilDRBA v2_lite is supported")
     if factor is not None and (type(factor) is not int or factor not in (2, 3, 4, 5)):
         raise ValueError("DistilDRBA factor must be 2, 3, 4, or 5")
+    if target_fps is not None:
+        if type(target_fps) is not int or not 24 <= target_fps <= 240:
+            raise ValueError("Target FPS must be an integer from 24 to 240")
+        command.extend(["--target-fps", str(target_fps)])
+    if mobile_target_fps is not None:
+        if type(mobile_target_fps) is not int or not 24 <= mobile_target_fps <= 240:
+            raise ValueError("Mobile target FPS must be an integer from 24 to 240")
+        command.extend(["--mobile-target-fps", str(mobile_target_fps)])
     if scale_1080p:
         command.append("--scale-1080p")
     if factor is not None:
@@ -872,17 +894,19 @@ def spawn_stream(
     output: str = "mpv",
     model: str = "distildrba-v2-lite",
     factor: int | None = None,
+    target_fps: int | None = None,
+    mobile_target_fps: int | None = None,
     scale_1080p: bool = False,
     item_id: str | None = None,
     prepared_input: dict | None = None,
 ) -> None:
     global STREAM_PROCESS
-    if output == "mpv":
+    if output in ("mpv", "mobile"):
         from rife.stream import resolve_mpv
         from rife.native_mpv import validate_player
         validate_player(resolve_mpv())
     stop_stream()  # Stop even a child still probing, before it has written stream.pid.
-    command = stream_command(source, title, start, duration, output=output, model=model, factor=factor, scale_1080p=scale_1080p)
+    command = stream_command(source, title, start, duration, output=output, model=model, factor=factor, target_fps=target_fps, mobile_target_fps=mobile_target_fps, scale_1080p=scale_1080p)
     owner = session_store().reserve(item_id, start, duration)
     session_id = owner["session_id"]
     trace = CURRENT.get()
@@ -1021,13 +1045,20 @@ class WebHandler(BaseHTTPRequestHandler):
     server_version = "RifeWebUI/1.0"
 
     def log_message(self, format: str, *args: object) -> None:
-        message = "%s - %s\n" % (self.address_string(), format % args)
+        version = self.headers.get("X-Rife-Client-Version", "").replace("\n", "").replace("\r", "")[:64]
+        message = "%s - %s%s\n" % (self.address_string(), format % args, f" [rife={version}]" if version else "")
         with WEBUI_LOG_FILE.open("a", encoding="utf-8") as log:
             log.write(message)
 
     def do_GET(self) -> None:
         parsed = urlsplit(self.path)
         path = unquote(parsed.path)
+        if path.startswith("/mobile-ts/"):
+            self.serve_mobile(path)
+            return
+        if path == "/api/rife/v1/state":
+            self.send_json(self.rife_payload())
+            return
         if path == "/api/state":
             self.send_json(self.state_payload())
             return
@@ -1085,6 +1116,21 @@ class WebHandler(BaseHTTPRequestHandler):
             self.send_json({"error": str(exc)}, 400)
             return
         try:
+            if path == "/api/rife/v1/events":
+                allowed = {"connected", "seek_requested", "seek_sent", "seek_accepted", "seek_failed", "load_requested", "load_dispatched", "file_loaded", "playback_restart", "render_failed", "subtitle_failed"}
+                if body.get("event") not in allowed:
+                    raise ValueError("Unknown rife client event")
+                event = {key: body.get(key) for key in ("event", "client_version", "client_time_ms", "session_id", "seconds", "detail")}
+                event.update(received_at=time.time(), client=self.address_string())
+                for key in ("client_version", "detail", "session_id"):
+                    if event[key] is not None: event[key] = str(event[key])[:320]
+                path_events = WEBUI_LOG_FILE.with_name("rife-client-events.jsonl")
+                if path_events.exists() and path_events.stat().st_size > 2 * 1024 * 1024:
+                    path_events.replace(path_events.with_suffix(".previous.jsonl"))
+                with path_events.open("a", encoding="utf-8") as output:
+                    output.write(json.dumps(event, ensure_ascii=False) + "\n")
+                self.send_json({"ok": True, "protocol": 1})
+                return
             if path == "/api/online/resolvers":
                 self.send_json(online.save_resolvers(body))
                 return
@@ -1162,7 +1208,9 @@ class WebHandler(BaseHTTPRequestHandler):
                 item = start_item(str(item_id) if item_id else None, offset, start)
                 self.send_json({"playing": asdict(item), **self.state_payload()})
                 return
-            if path == "/api/seek":
+            if path in ("/api/seek", "/api/rife/v1/seek"):
+                if path == "/api/rife/v1/seek" and not all(body.get(k) is not None for k in ("session_id", "playback_id")):
+                    raise ValueError("rife seek requires session_id and playback_id")
                 seconds = finite_seconds(body.get("seconds"))
                 if seconds is None:
                     raise ValueError("Seek position is required")
@@ -1175,7 +1223,7 @@ class WebHandler(BaseHTTPRequestHandler):
                     if body["playback_id"] != active:
                         raise ValueError("Playback session changed; refresh before seeking")
                 item = seek_to(seconds)
-                self.send_json({"seeking": asdict(item), **self.state_payload()})
+                self.send_json(self.rife_payload() if path == "/api/rife/v1/seek" else {"seeking": asdict(item), **self.state_payload()})
                 return
             if path == "/api/stop":
                 stop_stream()
@@ -1241,6 +1289,84 @@ class WebHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def serve_mobile(self, path: str) -> None:
+        from rife.mobile import session_directory
+        from rife.paths import VAR
+        parts = path.strip("/").split("/")
+        owner = session_store().read() or {}
+        if (len(parts) != 3 or owner.get("output") != "mobile" or owner.get("state") in ("failed", "stopped") or owner.get("session_id") != parts[1]
+                or not re.fullmatch(r"(?:stream\.ts|source-subtitles\.mks|danmaku\.ass)", parts[2])):
+            self.send_error(404)
+            return
+        try:
+            target = session_directory(parts[1]) / parts[2]
+            size = target.stat().st_size
+            source = target.open("rb")
+        except (OSError, ValueError):
+            self.send_error(404)
+            return
+        if parts[2] == "stream.ts" and owner.get("state") != "finished":
+            self.protocol_version = "HTTP/1.1"
+            self.send_response(200)
+            self.send_header("Content-Type", "video/mp2t")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Accept-Ranges", "none")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.close_connection = True
+            self.connection.settimeout(5)
+            with source:
+                try:
+                    while True:
+                        current = session_store().read() or {}
+                        if current.get("session_id") != parts[1] or current.get("state") in ("failed", "stopped"): break
+                        data = source.read(188 * 256)
+                        if data:
+                            self.wfile.write(f"{len(data):x}\r\n".encode("ascii"))
+                            self.wfile.write(data); self.wfile.write(b"\r\n"); self.wfile.flush()
+                        elif current.get("state") == "finished": break
+                        else: time.sleep(.05)
+                    self.wfile.write(b"0\r\n\r\n"); self.wfile.flush()
+                except (OSError, ConnectionError): pass
+            return
+        with source:
+            start, end = 0, size - 1
+            range_header = self.headers.get("Range")
+            if range_header:
+                match = re.fullmatch(r"bytes=(\d*)-(\d*)", range_header.strip())
+                try:
+                    if not match or not any(match.groups()): raise ValueError()
+                    if match[1]:
+                        start = int(match[1]); end = min(int(match[2]), size - 1) if match[2] else size - 1
+                    else:
+                        count = int(match[2])
+                        if count <= 0: raise ValueError()
+                        start = max(0, size - count)
+                    if start < 0 or start >= size or end < start: raise ValueError()
+                except ValueError:
+                    self.send_response(416)
+                    self.send_header("Content-Range", f"bytes */{size}")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+            self.send_response(206 if range_header else 200)
+            self.send_header("Content-Type", {".m3u8":"application/vnd.apple.mpegurl", ".ts":"video/mp2t", ".mks":"video/x-matroska", ".ass":"text/x-ssa; charset=utf-8"}[target.suffix])
+            self.send_header("Accept-Ranges", "bytes")
+            if range_header: self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+            remaining = max(0, end - start + 1)
+            self.send_header("Content-Length", str(remaining))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            source.seek(start)
+            try:
+                while remaining:
+                    chunk = source.read(min(65536, remaining))
+                    if not chunk: break
+                    self.wfile.write(chunk); remaining -= len(chunk)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                pass
+
     def serve_static(self, path: str) -> None:
         if path == "/":
             path = "/index.html"
@@ -1266,10 +1392,29 @@ class WebHandler(BaseHTTPRequestHandler):
         current = PLAYLIST.current()
         running = stream_running()
         playback = playback_snapshot(running, current is not None)
+        from rife.mobile import readiness
+        owner = session_store().read() or {}
+        mobile_id = owner.get("session_id") if owner.get("output") == "mobile" else None
+        mobile_url = f"/mobile-ts/{mobile_id}/stream.ts" if mobile_id and owner.get("state") not in ("failed", "stopped") and readiness(mobile_id) else None
+        from rife.mobile_tracks import state as mobile_track_state
+        mobile_tracks = mobile_track_state(mobile_id) if mobile_id and owner.get("state") not in ("failed", "stopped") else None
         return {**PLAYLIST.snapshot(streaming=running, playback=playback),
+                "active_output": owner.get("output", "mpv"), "mobile_url": mobile_url, "mobile_tracks": mobile_tracks,
                 "resume_position": saved_position(current.id) if current and not running else 0.0,
                 "danmaku_settings": mpv_danmaku.read_settings(),
                 "danmaku_configured": mpv_danmaku.SETTINGS_FILE.is_file()}
+
+    def rife_payload(self) -> dict[str, Any]:
+        state = self.state_payload()
+        media = state.get("mobile_url")
+        phase = "ready" if media else "preparing" if state.get("streaming") else "stopped"
+        if state.get("last_error") and not state.get("streaming"):
+            phase = "failed"
+        # APP control contract. Media uses an internal continuous HTTP MPEG-TS transport, never copied by users.
+        keys = ("session_id", "playback_id", "active_output", "start", "duration", "current", "last_error", "mobile_tracks")
+        playback = {key: state.get(key) for key in keys}
+        playback.update(mobile_url=media, phase=phase)
+        return {"protocol": 1, "playback": playback}
 
     def send_json(self, payload: dict[str, Any], status: int = 200) -> None:
         if status >= 400:
@@ -1277,7 +1422,7 @@ class WebHandler(BaseHTTPRequestHandler):
             message = str(payload.get("error") or payload)
             if path.startswith("/api/"):
                 print(message, file=sys.stderr, flush=True)
-                if (path not in {"/api/danmaku/source", "/api/danmaku/settings"}
+                if (path not in {"/api/danmaku/source", "/api/danmaku/settings", "/api/rife/v1/events"}
                         and not path.startswith(("/api/online/", "/api/history/"))):
                     PLAYLIST.set_error(message)
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -1313,6 +1458,8 @@ def start_item(item_id: str | None, offset: int = 0, start: float | None = None)
         output=settings.output,
         model=settings.model,
         scale_1080p=settings.scale_1080p,
+        target_fps=settings.local_target_fps if settings.output == "mpv" else settings.mobile_target_fps,
+        mobile_target_fps=settings.mobile_target_fps,
         item_id=item.id,
         **({"prepared_input": prepared} if prepared else {}),
     )
@@ -1349,6 +1496,8 @@ def seek_to(seconds: float) -> PlaylistItem:
         output=settings.output,
         model=settings.model,
         scale_1080p=settings.scale_1080p,
+        target_fps=settings.local_target_fps if settings.output == "mpv" else settings.mobile_target_fps,
+        mobile_target_fps=settings.mobile_target_fps,
         item_id=item.id,
         **({"prepared_input": prepared} if prepared else {}),
     )

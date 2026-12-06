@@ -21,3 +21,8 @@ __pycache__/
 /.vod/
 
 /.engines/
+
+# Local delivery artifacts and Android module build output
+/dist/
+/app-rife/app/build/
+/app/app/build/

@@ -43,8 +43,9 @@ fi
 meson compile -C "$work/mpv-build"
 cp "$work/mpv-build/mpv.exe" "$output/mpv.exe"
 cp /ucrt64/bin/ffprobe.exe "$output/ffprobe.exe"
+cp /ucrt64/bin/ffmpeg.exe "$output/ffmpeg.exe"
 while IFS= read -r library; do
     cp "$library" "$output/"
-done < <(ldd "$work/mpv-build/mpv.exe" /ucrt64/bin/ffprobe.exe | sed -n 's/.*=> \(\/ucrt64\/bin\/[^ ]*\).*/\1/p')
+done < <(ldd "$work/mpv-build/mpv.exe" /ucrt64/bin/ffprobe.exe /ucrt64/bin/ffmpeg.exe | sed -n 's/.*=> \(\/ucrt64\/bin\/[^ ]*\).*/\1/p')
 "$output/mpv.exe" --no-config --vf=help | grep -q 'distildrba-cuda'
 echo "Patched MPV installed: $output/mpv.exe"

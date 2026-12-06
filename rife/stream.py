@@ -159,16 +159,19 @@ class StreamInput:
         return is_http_source(self.video)
 
 
-def automatic_factor(source_rate: Fraction) -> int:
-    """Use the largest integer multiplier up to 130 FPS below 60 FPS."""
+def automatic_factor(source_rate: Fraction, target_fps: int = 130) -> int:
+    """Choose an integer multiplier toward the configured FPS ceiling."""
     rate = Fraction(source_rate)
     if rate <= 0:
         raise ValueError("Source FPS must be positive")
-    return 2 if rate >= 60 else int(Fraction(130) // rate)
+    if type(target_fps) is not int or not 24 <= target_fps <= 240:
+        raise ValueError("Target FPS must be an integer from 24 to 240")
+    # The native filter supports 2..12; low targets cannot bypass interpolation.
+    return max(2, min(12, int(Fraction(target_fps) // rate)))
 
 
 def build_timeline(source: StreamInput, args: argparse.Namespace) -> Timeline:
-    args.factor = getattr(args, "factor", None) or automatic_factor(source.rate)
+    args.factor = getattr(args, "factor", None) or automatic_factor(source.rate, getattr(args, "target_fps", 130))
     return Timeline.resolve(
         source.rate, args.factor, args.start, args.duration,
         source.info.duration,
@@ -268,15 +271,25 @@ def probe_media(
         "json",
         input_source,
     ]
-    try:
-        result = capture(command, timeout=timeout) if timeout is not None else capture(command)
-    except subprocess.TimeoutExpired as exc:
-        # HLS can skip rejected fragments until the overall probe times out.
-        # Preserve the actual CDN error instead of reporting only the deadline.
-        status = probe_http_status(exc.stderr)
-        if status:
-            raise RuntimeError(f"ffprobe media request failed: HTTP {status}") from None
-        raise
+    # Rapid session replacement can briefly make an upstream file service return 5xx.
+    # Retry only transient HTTP failures, never authorization/not-found or invalid metadata.
+    deadline = time.monotonic() + timeout if timeout is not None else None
+    for attempt in range(3):
+        remaining = max(0.001, deadline - time.monotonic()) if deadline is not None else None
+        try:
+            result = capture(command, timeout=remaining) if remaining is not None else capture(command)
+            status = probe_http_status(result.stderr) if result.returncode else None
+        except subprocess.TimeoutExpired as exc:
+            status = probe_http_status(exc.stderr)
+            if status:
+                raise RuntimeError(f"ffprobe media request failed: HTTP {status}") from None
+            raise
+        wait = 0.5 * (attempt + 1)
+        transient = urlsplit(input_source).scheme.lower() in HTTP_SCHEMES and status in {"429", "500", "502", "503", "504"}
+        if not transient or attempt == 2 or (deadline is not None and time.monotonic() + wait >= deadline):
+            break
+        print(f"ffprobe temporary HTTP {status}; retry {attempt + 1}/2 in {wait:g}s", file=sys.stderr, flush=True)
+        time.sleep(wait)
     if result.returncode != 0:
         status = probe_http_status(result.stderr)
         if status:
@@ -447,7 +460,7 @@ def display_source(source: str) -> str:
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="DistilDRBA v2_lite native MPV playback")
     parser.add_argument("input", help="local file or HTTP video URL")
-    parser.add_argument("--output", choices=("mpv",), default="mpv", help=argparse.SUPPRESS)
+    parser.add_argument("--output", choices=("mpv", "mobile"), default="mpv", help=argparse.SUPPRESS)
     parser.add_argument("--mpv-path")
     parser.add_argument("--session-id", help=argparse.SUPPRESS)
     parser.add_argument("--danmaku-item-id", help=argparse.SUPPRESS)
@@ -459,6 +472,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--ytdl-format")
     parser.add_argument("--title")
     parser.add_argument("--scale-1080p", action="store_true", help="GPU Lanczos downscale to fit 1920x1080 before interpolation")
+    parser.add_argument("--mobile-target-fps", type=int, choices=range(24, 241), default=70, metavar="24..240", help="Mobile branch FPS ceiling (experimental NVENC sink only)")
+    parser.add_argument("--target-fps", type=int, choices=range(24, 241), default=130, metavar="24..240", help="Target FPS ceiling for automatic integer interpolation")
     parser.add_argument("--factor", type=int, choices=(2, 3, 4, 5), default=None, help="Override automatic FPS multiplier")
     parser.add_argument("--model", choices=("distildrba-v2-lite",), default="distildrba-v2-lite", help=argparse.SUPPRESS)
     parser.add_argument("--gpu", type=int, default=0)
@@ -692,6 +707,10 @@ def build_mpv_command(args: argparse.Namespace, source: StreamInput) -> list[str
                 "--script-opts-append=thumbfast-max_height=180",
                 "--script-opts-append=thumbfast-quit_after_inactivity=15",
                 "--script-opts-append=thumbfast-direct_io=yes"]
+    if getattr(args, "output", "mpv") == "mobile":
+        command = [arg for arg in command if not arg.startswith(("--vo=", "--audio-file=", "--aid=", "--config-dir=", "--script=", "--script-opts-append=", "--sid=", "--sub-file="))]
+        command += ["--no-config", "--load-scripts=no", "--vo=null", "--audio=no", "--sid=no", "--force-window=no", "--idle=no",
+                    f"--script={ROOT / 'native' / 'mpv' / 'status.lua'}"]
     return command + ["--", source.video]
 
 
@@ -704,6 +723,10 @@ class PipelineRunner:
         self.active_stage = "native-prepare"
         self.cancel_signal = None
         self.danmaku = None
+        self.mobile_log = None
+        self.mobile_tracks = None
+        self.mobile = False
+        self.mobile_exit_seen = None
 
     def request_stop(self, signum, _frame):
         self.cancel_signal = signum
@@ -724,19 +747,38 @@ class PipelineRunner:
                 return "stopped", 143, None
             if self.cancel_signal:
                 return "stopped", 128 + self.cancel_signal, None
+            if self.mobile and self.processes["mobile"].poll() is not None:
+                if self.processes["mobile"].returncode != 0:
+                    return "failed", 1, "mobile"
+                self.mobile_exit_seen = self.mobile_exit_seen or time.monotonic()
+                if time.monotonic() - self.mobile_exit_seen > 1:
+                    return "failed", 1, "mobile"
             code = self.processes["player"].poll()
             if code is not None:
+                if self.mobile and code == 0:
+                    try:
+                        result = self.processes["mobile"].wait(timeout=10)
+                        from rife.mobile import readiness
+                        if not readiness(WORKER_SESSION_ID):
+                            return "failed", 1, "mobile"
+                        return ("finished", 0, None) if result == 0 else ("failed", 1, "mobile")
+                    except subprocess.TimeoutExpired:
+                        return "failed", 1, "mobile"
                 return ("finished", 0, None) if code == 0 else ("failed", max(1, code), "player")
             time.sleep(0.05)
 
     def cleanup(self):
-        for name, process in self.processes.items():
+        for name, process in reversed(list(self.processes.items())):
             try:
                 if process.poll() is None:
                     self.stopped.append(name)
                 stop_process(process)
             except (OSError, subprocess.TimeoutExpired) as exc:
                 self.cleanup_errors.append(f"{name}: {exc}")
+        if self.mobile_tracks is not None:
+            self.mobile_tracks.close()
+        if self.mobile_log is not None:
+            self.mobile_log.close()
         if self.danmaku is not None:
             try:
                 self.danmaku.close()
@@ -752,14 +794,15 @@ class PipelineRunner:
             environment = prepare_native_playback(source, args, command[0])
             environment["DISTILDRBA_THUMBFAST_MPV"] = command[0]
             # Start the player without waiting for matching/downloading comments.
-            from rife.mpv_danmaku import DanmakuBridge
-            try:
-                self.danmaku = DanmakuBridge(dict(source=source.video, title=source.title or args.input,
-                    olink=getattr(args, "danmaku_source", None)),
-                    item_id=getattr(args, "danmaku_item_id", None)).start()
-                environment["DISTILDRBA_DANMAKU"] = str(self.danmaku.path)
-            except OSError as exc:
-                print(f"Danmaku warning: {exc}", file=sys.stderr, flush=True)
+            if getattr(args, "output", "mpv") == "mpv":
+                from rife.mpv_danmaku import DanmakuBridge
+                try:
+                    self.danmaku = DanmakuBridge(dict(source=source.video, title=source.title or args.input,
+                        olink=getattr(args, "danmaku_source", None)),
+                        item_id=getattr(args, "danmaku_item_id", None)).start()
+                    environment["DISTILDRBA_DANMAKU"] = str(self.danmaku.path)
+                except OSError as exc:
+                    print(f"Danmaku warning: {exc}", file=sys.stderr, flush=True)
             if WORKER_SESSION_ID:
                 environment["DISTILDRBA_NATIVE_SESSION"] = WORKER_SESSION_ID
                 environment["DISTILDRBA_NATIVE_STATUS"] = str(STREAM_STATUS_FILE.with_name(f"mpv-{WORKER_SESSION_ID}.json"))
@@ -780,6 +823,23 @@ class PipelineRunner:
                     })
                 except OSError as exc:
                     print(f"Playback progress warning: {exc}", file=sys.stderr, flush=True)
+            if getattr(args, "output", "mpv") == "mobile":
+                from rife.mobile import prepare
+                self.mobile = True
+                directory, mux_command, destination = prepare(source, args, WORKER_SESSION_ID)
+                from rife.mobile_tracks import MobileTracks
+                self.mobile_tracks = MobileTracks(source, args, WORKER_SESSION_ID).start()
+                command.insert(command.index("--"), "--log-file=" + str(directory / "mpv.log"))
+                self.mobile_log = (directory / "ffmpeg.log").open("wb")
+                mux = self.start("mobile", mux_command, stdout=self.mobile_log, stderr=self.mobile_log)
+                # Do not probe-connect to the single-connection compressed video socket.
+                time.sleep(0.4)
+                if mux.poll() is not None:
+                    raise RuntimeError("Mobile MPEG-TS muxer failed; see mobile session ffmpeg.log")
+                environment.update(DISTILDRBA_FRAME_SINK="nvenc_ts", DISTILDRBA_MOBILE_OUTPUT=destination,
+                                   DISTILDRBA_MOBILE_TARGET_FPS=str(args.mobile_target_fps),
+                                   DISTILDRBA_MOBILE_START=str(args.start),
+                                   DISTILDRBA_MOBILE_END=str(args.start + args.duration if args.duration > 0 else 0))
             self.start("player", command, env=player_environment(environment))
             reason, code, failed = self.wait()
         except KeyboardInterrupt:
@@ -841,11 +901,11 @@ def main() -> int:
             if not owns_stream_process():
                 raise RuntimeError("Playback session superseded during probe")
             owner = store.read()
-            owner["output"] = "mpv"
+            owner["output"] = args.output
             atomic_json(store.path, owner)
-        if not write_stream_status(source, args.start, "mpv"):
+        if not write_stream_status(source, args.start, args.output):
             raise RuntimeError("Playback session superseded before launch")
-        print("Pipeline   : MPV NVDEC -> CUDA -> DistilDRBA v2_lite TensorRT -> CUDA/Vulkan", flush=True)
+        print("Pipeline   : " + ("MPV headless NVDEC -> TensorRT -> NVENC -> HTTP MPEG-TS/AAC" if args.output == "mobile" else "MPV NVDEC -> CUDA -> DistilDRBA v2_lite TensorRT -> CUDA/Vulkan"), flush=True)
         print(f"Input      : {display_source(source.video)}", flush=True)
         print(f"Resolution : {source.info.width}x{source.info.height}", flush=True)
         print(f"Frame rate : {float(source.rate):.6g} x {args.factor} = {float(timeline.output_rate):.3f} fps", flush=True)

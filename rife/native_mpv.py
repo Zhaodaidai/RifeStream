@@ -233,5 +233,7 @@ def prepare_playback(source, args, executable: str) -> dict[str, str]:
                        DISTILDRBA_OUTPUT_WIDTH=str(output_width), DISTILDRBA_OUTPUT_HEIGHT=str(output_height),
                        RIFE_FACTOR=str(args.factor),
                        RIFE_SCENE_MODE=str(args.scene_mode), RIFE_GPU=str(args.gpu))
+    if environment.get("DISTILDRBA_FRAME_SINK") == "nvenc_mkv":
+        environment["DISTILDRBA_MOBILE_TARGET_FPS"] = str(getattr(args, "mobile_target_fps", 70))
     environment["PATH"] = os.pathsep.join([str(library.parent), str(TRT_DIR), environment.get("PATH", "")])
     return environment

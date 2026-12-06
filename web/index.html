@@ -20,7 +20,7 @@
     <div class="workspace">
       <div class="workspace-main" role="region" aria-label="播放控制与设置" tabindex="0">
         <section class="control-panel card" aria-label="MPV 播放控制">
-          <div class="section-heading"><span class="eyebrow">当前媒体</span><span class="mode-badge">本地 MPV</span></div>
+          <div class="section-heading"><span class="eyebrow">当前媒体</span><span class="mode-badge" id="outputBadge">本地 MPV</span></div>
           <h2 class="now" id="nowPlaying">选择媒体，开始播放</h2>
           <p id="playerHint" class="hint" role="status">添加媒体后，在 MPV 窗口播放</p>
           <div class="transport" aria-label="MPV 播放操作">
@@ -29,11 +29,19 @@
             <button type="button" id="nextBtn" disabled>下一集</button>
             <button type="button" id="stopBtn" class="quiet" disabled>停止</button>
           </div>
+          <section id="mobilePlayback" hidden aria-label="rife APP 播放">
+            <p id="mobileStatus" class="hint" role="status">等待 rife APP 播放…</p>
+            <p class="hint">手机打开 rife APP，填写本机 IP 自动连接。换集和进度跳转由 APP 与服务端同步。</p>
+          </section>
           <p class="error" id="errorBox" role="alert" hidden></p>
         </section>
         <section class="preferences card" aria-labelledby="playbackSettingsTitle">
           <div class="settings-heading"><h2 id="playbackSettingsTitle">播放设置</h2><span>下次播放生效</span></div>
           <div class="playback-settings">
+            <label class="field"><span>播放出口（单选）</span><select id="playbackOutput"><option value="mpv">本地 MPV</option><option value="mobile">手机播放</option></select></label>
+            <label class="field"><span>本地 MPV 目标 FPS</span><input type="number" id="localTargetFps" min="24" max="240" step="1" value="130" aria-describedby="targetFpsHint"></label>
+            <label class="field"><span>手机端目标 FPS</span><input type="number" id="mobileTargetFps" min="24" max="240" step="1" value="70" aria-describedby="targetFpsHint"></label>
+            <p id="targetFpsHint" class="hint">按片源帧率选择整数补帧倍率，实际 FPS 可能低于目标；最低 2 倍可能超过目标。一次只启动所选出口，切换出口后点击播放生效。</p>
             <label class="field"><span>片头时长</span><input type="text" id="introSeconds" value="0:00" placeholder="1:30" autocomplete="off" aria-label="片头时长" aria-describedby="introError"></label>
             <label class="switch"><input type="checkbox" id="scale1080p" title="大尺寸视频等比例缩小到 1920×1080 范围，小片源保持原尺寸"><span>缩小到 1080P 后补帧</span></label>
             <label class="switch"><input type="checkbox" id="skipIntro"><span>跳过片头</span></label>
@@ -146,10 +154,9 @@
     <div><strong>暂时无法连接服务</strong><p id="connectionMessage" role="status"></p></div>
     <button type="button" id="retryConnectionBtn">重新连接</button>
   </aside>
-  <script src="/vendor/danmu.min.js"></script>
-  <script src="/danmaku.js"></script>
   <script src="/mpv-danmaku.js?v=20261118-2"></script>
-  <script src="/app.js?v=20261118-mpv"></script>
+  <script src="/mobile.js?v=20261206-rife-v1"></script>
+  <script src="/app.js?v=20261206-mpvex"></script>
   <script src="/online.js?v=history-2"></script>
   <script src="/history.js?v=history-3"></script>
 </body>

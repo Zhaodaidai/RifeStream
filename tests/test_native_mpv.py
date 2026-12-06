@@ -245,6 +245,7 @@ class NativeMpvTests(unittest.TestCase):
             self.assertEqual((source / 'filters/user_filters.c').read_text().count('&vf_distildrba_cuda,'), 1)
             self.assertEqual((source / 'filters/f_output_chain.c').read_text().count('strcmp(u->name, "distildrba-cuda")'), 2)
             self.assertEqual((source / 'video/filter/vf_distildrba_cuda.c').read_bytes(), (ROOT / 'native/mpv/vf_distildrba_cuda.c').read_bytes())
+            self.assertEqual((source / 'video/filter/frame_dispatch.h').read_bytes(), (ROOT / 'native/frame_dispatch.h').read_bytes())
             (source / 'MPV_VERSION').write_text('0.41.0\n')
             with self.assertRaisesRegex(ValueError, 'requires MPV 0.40.0'):
                 module.patch_tree(source)
@@ -299,7 +300,8 @@ int main() {
         headers = ('windows.h', 'ffnvcodec/dynlink_cuda.h', 'libavutil/frame.h',
                    'libavutil/hwcontext.h', 'libavutil/hwcontext_cuda.h', 'common/common.h',
                    'common/msg.h', 'filters/filter.h', 'filters/filter_internal.h',
-                   'filters/user_filters.h', 'video/img_format.h', 'video/mp_image.h', 'osdep/io.h')
+                   'filters/user_filters.h', 'video/img_format.h', 'video/mp_image.h', 'osdep/io.h',
+                   'osdep/threads.h', 'osdep/timer.h')
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             for header in headers:
@@ -308,7 +310,7 @@ int main() {
                 path.write_text('')
             executable = root / 'filter-harness'
             command = ['cc', '-std=c11', '-I', str(root), '-I', str(ROOT / 'native'),
-                       str(ROOT / 'tests/native_filter_harness.c'), '-o', str(executable), '-lm']
+                       str(ROOT / 'tests/native_filter_harness.c'), '-o', str(executable), '-lm', '-pthread']
             subprocess.run(command, check=True, capture_output=True)
             subprocess.run([str(executable)], check=True, capture_output=True)
 

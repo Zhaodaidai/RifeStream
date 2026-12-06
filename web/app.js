@@ -127,6 +127,12 @@ function parseTimeSeconds(value) {
 
 function paintSettings(settings) {
   if (!settings) return;
+  for (const [id, key, fallback] of [["localTargetFps", "local_target_fps", 130], ["mobileTargetFps", "mobile_target_fps", 70]]) {
+    const input = document.getElementById?.(id);
+    if (input && document.activeElement !== input) input.value = settings[key] ?? fallback;
+  }
+  const output = document.getElementById?.("playbackOutput");
+  if (output && document.activeElement !== output) output.value = settings.output || "mpv";
   const scale = document.getElementById?.("scale1080p");
   if (scale && document.activeElement !== scale) scale.checked = Boolean(settings.scale_1080p);
   if (document.activeElement !== introSeconds && introSeconds.getAttribute("aria-invalid") !== "true") {
@@ -143,6 +149,9 @@ function settingsPayload() {
   if (!Number.isFinite(intro)) return null;
   return {
     intro,
+    output: document.getElementById?.("playbackOutput")?.value || "mpv",
+    local_target_fps: Number(document.getElementById?.("localTargetFps")?.value ?? 130),
+    mobile_target_fps: Number(document.getElementById?.("mobileTargetFps")?.value ?? 70),
     skip_intro: skipIntro.checked,
     scale_1080p: Boolean(document.getElementById?.("scale1080p")?.checked),
     skip_outro: false,
@@ -151,6 +160,10 @@ function settingsPayload() {
 
 async function saveSettings() {
   if (savingSettings) return;
+  for (const id of ["localTargetFps", "mobileTargetFps"]) {
+    const input = document.getElementById?.(id);
+    if (input && input.reportValidity?.() === false) return;
+  }
   const payload = settingsPayload();
   if (!payload) {
     introSeconds.setAttribute("aria-invalid", "true");
@@ -164,6 +177,10 @@ async function saveSettings() {
   savingSettings = true;
   settingsStatus.textContent = "正在保存设置…";
   skipIntro.disabled = introSeconds.disabled = true;
+  for (const id of ["localTargetFps", "mobileTargetFps", "scale1080p", "playbackOutput"]) {
+    const input = document.getElementById?.(id);
+    if (input) input.disabled = true;
+  }
   try {
     renderState(await api("/api/settings", {
       method: "POST",
@@ -176,6 +193,10 @@ async function saveSettings() {
   } finally {
     savingSettings = false;
     skipIntro.disabled = introSeconds.disabled = false;
+    for (const id of ["localTargetFps", "mobileTargetFps", "scale1080p", "playbackOutput"]) {
+      const input = document.getElementById?.(id);
+      if (input) input.disabled = false;
+    }
   }
 }
 
@@ -210,6 +231,7 @@ function renderState(state) {
   streamStatus.classList.toggle("live", Boolean(state.streaming));
   document.getElementById("playLabel").textContent = state.streaming ? "重新播放" : state.resume_position > 0 ? "继续播放" : "播放";
   showError(state.last_error, true);
+  globalThis.mobilePlayback?.paint(state);
 
   const signature = JSON.stringify([state.items, state.current_id]);
   if (signature === playlistSignature) return;
@@ -419,3 +441,7 @@ document.getElementById("scale1080p").addEventListener("change", saveSettings);
 const nativeDanmaku = new MpvDanmakuSettings({api, renderState, showError});
 refresh();
 setInterval(refresh, 1500);
+
+for (const id of ["localTargetFps", "mobileTargetFps", "playbackOutput"]) {
+  document.getElementById(id)?.addEventListener("change", saveSettings);
+}

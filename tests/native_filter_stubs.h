@@ -6,6 +6,35 @@
 #include <string.h>
 #include <stdint.h>
 #include <wchar.h>
+#include <pthread.h>
+#include <time.h>
+#include <stdatomic.h>
+#include <errno.h>
+#define mp_mutex pthread_mutex_t
+#define mp_cond pthread_cond_t
+#define mp_thread pthread_t
+#define mp_mutex_init(mutex) pthread_mutex_init(mutex, NULL)
+#define mp_mutex_destroy pthread_mutex_destroy
+#define mp_mutex_lock pthread_mutex_lock
+#define mp_mutex_trylock pthread_mutex_trylock
+#define mp_mutex_unlock pthread_mutex_unlock
+#define mp_cond_init(cond) pthread_cond_init(cond, NULL)
+#define mp_cond_destroy pthread_cond_destroy
+#define mp_cond_wait pthread_cond_wait
+#define mp_cond_signal pthread_cond_signal
+static bool stub_thread_failure;
+static int stub_thread_create(pthread_t *thread, void *(*function)(void *), void *argument) {
+    return stub_thread_failure ? EAGAIN : pthread_create(thread, NULL, function, argument);
+}
+#define mp_thread_create stub_thread_create
+#define mp_thread_join(thread) pthread_join(thread, NULL)
+#define MP_THREAD_VOID void *
+#define MP_THREAD_RETURN() return NULL
+static int64_t mp_time_ns(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (int64_t)now.tv_sec * 1000000000 + now.tv_nsec;
+}
 #define CP_UTF8 65001
 #define MB_ERR_INVALID_CHARS 8
 #define LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR 0
@@ -55,6 +84,7 @@ struct mp_image {
     unsigned char *planes[2];
     int stride[2];
     double pts, pkt_duration, nominal_fps;
+    atomic_int *surface_refs;
 };
 struct mp_frame { int type; void *data; };
 struct mp_pin {
@@ -78,10 +108,20 @@ static HMODULE LoadLibraryExW(const wchar_t *path, void *reserved, unsigned flag
 static unsigned long GetLastError(void) { return 0; }
 static void *GetProcAddress(HMODULE library, const char *name) { return NULL; }
 static void FreeLibrary(HMODULE library) {}
-static void mp_image_unrefp(struct mp_image **image) { free(*image); *image = NULL; }
+static void mp_image_unrefp(struct mp_image **image) {
+    if (*image && (*image)->surface_refs && atomic_fetch_sub((*image)->surface_refs, 1) == 1)
+        free((*image)->surface_refs);
+    free(*image);
+    *image = NULL;
+}
+static bool stub_reference_failure;
 static struct mp_image *mp_image_new_ref(struct mp_image *image) {
+    if (stub_reference_failure)
+        return NULL;
     struct mp_image *copy = malloc(sizeof(*copy));
     *copy = *image;
+    if (copy->surface_refs)
+        atomic_fetch_add(copy->surface_refs, 1);
     return copy;
 }
 static void mp_image_copy_attributes(struct mp_image *output, struct mp_image *input) {

@@ -69,7 +69,7 @@ const flush=async()=>{for(let i=0;i<12;i++)await Promise.resolve();};
   assert.equal(scaleControl.checked, true);
   assert.equal(settingsContext.payload().scale_1080p, true);
   assert.equal('model' in settingsContext.payload(), false);
-  assert.equal('output' in settingsContext.payload(), false);
+  assert.equal(settingsContext.payload().output, 'mpv');
   assert.equal('distildrba_factor' in settingsContext.payload(), false);
   // Exercise the real save path without the removed model selector.
   const controls = ['skipIntro', 'introSeconds'];

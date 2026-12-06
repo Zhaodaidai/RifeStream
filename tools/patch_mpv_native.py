@@ -43,11 +43,33 @@ def patch_tree(source: Path) -> None:
         pending.append((target, text.replace(anchor, strict)))
     elif text.count(strict) != 2 or anchor in text:
         raise ValueError("Incomplete native filter fail-closed policy")
+    target = source / "video" / "decode" / "vd_lavc.c"
+    if target.is_file():
+        text = target.read_text()
+        anchor = "    if (hwdec->copying) {"
+        marker = "// Mobile-only headless CUDA device; preserve hardware frames."
+        addition = """    // Mobile-only headless CUDA device; preserve hardware frames.
+    const char *mobile = getenv("DISTILDRBA_FRAME_SINK");
+    if (mobile && strcmp(mobile, "nvenc_ts") == 0 &&
+        hwdec->lavc_device == AV_HWDEVICE_TYPE_CUDA && !hwdec->copying) {
+        AVBufferRef *device = NULL;
+        av_hwdevice_ctx_create(&device, AV_HWDEVICE_TYPE_CUDA, getenv("RIFE_GPU"), NULL, 0);
+        return device;
+    }
+
+"""
+        if marker not in text:
+            if text.count(anchor) != 1:
+                raise ValueError("Cannot safely patch headless CUDA device")
+            pending.append((target, text.replace(anchor, addition + anchor)))
     for target, text in pending:
         target.write_text(text)
     shutil.copyfile(ROOT / "native" / "mpv" / "vf_distildrba_cuda.c", source / "video" / "filter" / "vf_distildrba_cuda.c")
     shutil.copyfile(ROOT / "native" / "distildrba_cuda.h", source / "video" / "filter" / "distildrba_cuda.h")
     shutil.copyfile(ROOT / "native" / "timing.h", source / "video" / "filter" / "timing.h")
+    shutil.copyfile(ROOT / "native" / "frame_dispatch.h", source / "video" / "filter" / "frame_dispatch.h")
+    shutil.copyfile(ROOT / "native" / "output_audit.h", source / "video" / "filter" / "output_audit.h")
+    shutil.copyfile(ROOT / "native" / "mobile_encode.h", source / "video" / "filter" / "mobile_encode.h")
 
 
 if __name__ == "__main__":

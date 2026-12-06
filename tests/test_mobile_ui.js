@@ -1,0 +1,15 @@
+const assert=require('node:assert/strict'),fs=require('fs'),vm=require('vm');
+const controls={};
+for(const id of ['mobilePlayback','mobileStatus','outputBadge','playerHint']) controls[id]={textContent:''};
+const context={document:{getElementById:id=>{assert(controls[id],`removed control accessed: ${id}`);return controls[id]}}};
+vm.createContext(context);vm.runInContext(fs.readFileSync('web/mobile.js','utf8'),context);
+const paint=context.mobilePlayback.paint;
+paint({active_output:'mpv',settings:{output:'mpv'}});assert.equal(controls.mobilePlayback.hidden,true);
+paint({active_output:'mobile',streaming:true,settings:{output:'mobile'},mobile_url:'/internal/index.m3u8'});
+assert.equal(controls.mobilePlayback.hidden,false);assert.match(controls.mobileStatus.textContent,/APP 自动/);
+paint({active_output:'mobile',streaming:true,settings:{output:'mobile'},mobile_url:null});assert.match(controls.mobileStatus.textContent,/准备/);
+paint({active_output:'mobile',streaming:false,settings:{output:'mobile'}});assert.match(controls.mobileStatus.textContent,/连接服务端/);
+const html=fs.readFileSync('web/index.html','utf8');
+for(const removed of ['mobileStreamUrl','mobileCopyBtn','mobileStreamLink','mobilePageLink','mobileSeekBtn','<video','/vendor/hls.min.js'])assert(!html.includes(removed),removed);
+assert(!fs.readFileSync('web/mobile.js','utf8').includes('clipboard'));
+console.log('PASS: APP-only playback status; removed HLS link/copy/page link/duplicate seek; exclusive mode');

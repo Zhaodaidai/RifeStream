@@ -3,6 +3,8 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
+#include <inttypes.h>
 #include <ffnvcodec/dynlink_cuda.h>
 #include <libavutil/frame.h>
 #include <libavutil/hwcontext.h>
@@ -17,6 +19,9 @@
 #include "osdep/io.h"
 #include "distildrba_cuda.h"
 #include "timing.h"
+#include "frame_dispatch.h"
+#include "output_audit.h"
+#include "mobile_encode.h"
 
 struct priv {
     HMODULE library;
@@ -34,11 +39,18 @@ struct priv {
     bool eof;
     double interval;
     uint64_t sequence;
+    uint64_t output_sequence;
+    struct distildrba_dispatch *dispatch;
+    struct distildrba_output_audit audit;
+    struct distildrba_mobile *mobile;
+    bool mobile_only;
 };
 
 static void reset(struct mp_filter *filter)
 {
     struct priv *state = filter->priv;
+    ++state->audit.epoch;
+    distildrba_dispatch_reset(state->dispatch);
     for (int index = 0; index < state->count; ++index)
         mp_image_unrefp(&state->queue[index]);
     mp_image_unrefp(&state->previous);
@@ -51,7 +63,24 @@ static void reset(struct mp_filter *filter)
 static void destroy(struct mp_filter *filter)
 {
     struct priv *state = filter->priv;
+    if (state->dispatch) {
+        distildrba_dispatch_stop(state->dispatch);
+        struct distildrba_dispatch_stats stats = distildrba_dispatch_snapshot(state->dispatch);
+        MP_INFO(filter, "frame-sink=%s published=%" PRIu64 " consumed=%" PRIu64
+                " dropped=%" PRIu64 " busy_drops=%" PRIu64
+                " peak_frames=%d peak_bytes=%zu\n", state->mobile ? "nvenc_mkv" : "null", stats.published,
+                stats.consumed, stats.dropped, stats.busy_drops,
+                stats.peak_frames, stats.peak_bytes);
+    }
+    distildrba_dispatch_destroy(&state->dispatch);
     reset(filter);
+    if (state->mobile) {
+        distildrba_mobile_close(state->mobile);
+        MP_INFO(filter, "mobile-video encoded=%" PRIu64 " packets=%" PRIu64 " limited=%" PRIu64 " failed=%d\n",
+                state->mobile->encoded, state->mobile->packets, state->mobile->limited, state->mobile->failed);
+    }
+    distildrba_mobile_destroy(&state->mobile);
+    distildrba_audit_close(filter, &state->audit);
     if (state->backend)
         state->release(state->backend);
     av_buffer_unref(&state->pool);
@@ -76,6 +105,18 @@ static int env_integer(const char *name, int fallback)
 {
     const char *value = getenv(name);
     return value ? atoi(value) : fallback;
+}
+
+static int dispatch_limit(const char *name, int fallback, int maximum)
+{
+    const char *value = getenv(name);
+    if (!value)
+        return fallback;
+    char *end;
+    errno = 0;
+    long number = strtol(value, &end, 10);
+    return !errno && end != value && !*end && number > 0 && number <= maximum
+        ? (int)number : 0;
 }
 
 static bool initialize(struct mp_filter *filter, struct mp_image *image)
@@ -147,6 +188,40 @@ static bool initialize(struct mp_filter *filter, struct mp_image *image)
     state->source_height = image->h;
     if (av_hwframe_ctx_init(state->pool) < 0)
         return false;
+    const char *dispatch_mode = getenv("DISTILDRBA_FRAME_SINK");
+    if (dispatch_mode && strcmp(dispatch_mode, "null") == 0) {
+        state->dispatch = distildrba_dispatch_create(
+            getenv("DISTILDRBA_NATIVE_SESSION"),
+            dispatch_limit("DISTILDRBA_DISPATCH_MAX_FRAMES", 4, DISTILDRBA_DISPATCH_CAPACITY),
+            (size_t)dispatch_limit("DISTILDRBA_DISPATCH_MAX_MIB", 64, 16384) * 1024 * 1024,
+            (int64_t)dispatch_limit("DISTILDRBA_DISPATCH_MAX_HOLD_MS", 100, 10000) * 1000000,
+            true);
+        if (!state->dispatch)
+            MP_ERR(filter, "Cannot initialize diagnostic frame sink; local output continues.\n");
+    } else if (dispatch_mode && (strcmp(dispatch_mode, "nvenc_mkv") == 0 || strcmp(dispatch_mode, "nvenc_ts") == 0)) {
+        state->mobile_only = strcmp(dispatch_mode, "nvenc_ts") == 0;
+        state->mobile = distildrba_mobile_create(getenv("DISTILDRBA_MOBILE_OUTPUT"),
+            dispatch_limit("DISTILDRBA_MOBILE_TARGET_FPS", 70, 240), filter);
+        if (state->mobile) {
+            state->dispatch = distildrba_dispatch_create(getenv("DISTILDRBA_NATIVE_SESSION"),
+                dispatch_limit("DISTILDRBA_DISPATCH_MAX_FRAMES", 4, DISTILDRBA_DISPATCH_CAPACITY),
+                (size_t)dispatch_limit("DISTILDRBA_DISPATCH_MAX_MIB", 64, 16384) * 1024 * 1024,
+                (int64_t)dispatch_limit("DISTILDRBA_DISPATCH_MAX_HOLD_MS", 100, 10000) * 1000000, false);
+            if (state->dispatch) {
+                state->dispatch->consume = distildrba_mobile_consume;
+                state->dispatch->consumer = state->mobile;
+                if (mp_thread_create(&state->dispatch->thread, distildrba_dispatch_null_worker, state->dispatch) == 0)
+                    state->dispatch->running = true;
+                else distildrba_dispatch_destroy(&state->dispatch);
+            }
+        }
+        if (!state->dispatch) {
+            distildrba_mobile_destroy(&state->mobile);
+            MP_ERR(filter, "Cannot initialize experimental NVENC branch; local output continues.\n");
+        }
+    } else if (dispatch_mode && dispatch_mode[0]) {
+        MP_ERR(filter, "Unsupported frame sink '%s'; local output continues.\n", dispatch_mode);
+    }
     MP_INFO(filter, "GPU-resident DistilDRBA v2_lite x%d, CUDA -> TensorRT -> CUDA, no CPU pixel transfer\n", state->factor);
     MP_INFO(filter, "Native dimensions %dx%d -> %dx%d (Lanczos-2 when reduced)\n", image->w, image->h, target_width, target_height);
     return true;
@@ -255,6 +330,32 @@ static void process(struct mp_filter *filter)
     output->pts = current->pts + state->interval * state->phase / state->factor;
     output->pkt_duration = state->interval / state->factor;
     output->nominal_fps = state->factor / state->interval;
+    distildrba_audit_frame(filter, &state->audit, output, state->output_sequence, state->phase);
+    if (state->dispatch) {
+        size_t bytes = distildrba_dispatch_frame_bytes(output);
+        distildrba_dispatch_publish(state->dispatch, output,
+            state->output_sequence, bytes,
+            !((!state->phase || state->count == 1) &&
+              output->w == current->w && output->h == current->h));
+    }
+#ifndef NATIVE_FILTER_STUBS_H
+    if (state->mobile_only) {
+        /* The headless VO needs only timing, never a download of video pixels. */
+        struct mp_image *clock = mp_image_alloc(IMGFMT_NV12, 2, 2);
+        if (!clock) {
+            mp_image_unrefp(&output);
+            mp_filter_internal_mark_failed(filter);
+            return;
+        }
+        mp_image_clear(clock, 0, 0, 2, 2);
+        clock->pts = output->pts;
+        clock->pkt_duration = output->pkt_duration;
+        clock->nominal_fps = output->nominal_fps;
+        mp_image_unrefp(&output);
+        output = clock;
+    }
+#endif
+    ++state->output_sequence;
     mp_pin_in_write(filter->ppins[1], MAKE_FRAME(MP_FRAME_VIDEO, output));
     if (++state->phase == state->factor) {
         state->phase = 0;
