@@ -80,6 +80,30 @@ class NativeMpvTests(unittest.TestCase):
                  patch.object(native_mpv.subprocess, 'run', return_value=Mock(returncode=0, stdout=b'  distildrba-cuda GPU filter\n', stderr=b'')):
                 self.assertEqual(native_mpv.validate_player('mpv'), library.resolve())
 
+    def test_capability_cache_invalidates_on_binary_change(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            library, player = root / 'backend.dll', root / 'mpv.exe'
+            library.write_bytes(b'dll')
+            player.write_bytes(b'player')
+            with patch.dict(native_mpv.os.environ, {'DISTILDRBA_NATIVE_DLL': str(library)}), \
+                 patch.object(native_mpv, 'VAR', root), \
+                 patch.object(native_mpv.subprocess, 'run', return_value=Mock(
+                     returncode=0, stdout=b'distildrba-cuda', stderr=b'')) as probe:
+                native_mpv.validate_player(str(player))
+                native_mpv.validate_player(str(player))
+                self.assertEqual(probe.call_count, 1)
+                library.write_bytes(b'new backend')
+                native_mpv.validate_player(str(player))
+                self.assertEqual(probe.call_count, 2)
+                player.write_bytes(b'new player binary')
+                native_mpv.validate_player(str(player))
+                self.assertEqual(probe.call_count, 3)
+                with patch.dict(native_mpv.os.environ, {'RIFE_MPV_CAPABILITY_CACHE': '0'}):
+                    native_mpv.validate_player(str(player))
+                    native_mpv.validate_player(str(player))
+                self.assertEqual(probe.call_count, 5)
+
     def test_probe_timeout_has_actionable_error(self):
         with tempfile.TemporaryDirectory() as directory:
             library = Path(directory) / 'distildrba_cuda.dll'

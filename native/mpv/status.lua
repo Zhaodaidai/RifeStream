@@ -72,6 +72,13 @@ local function update()
         duration = mp.get_property_number('duration'),
         paused = mp.get_property_bool('pause', false),
         hwdec = mp.get_property('hwdec-current'),
+        performance = os.getenv('RIFE_PERFORMANCE_SAMPLE') == '1' and {
+            decoder_drops = mp.get_property_number('decoder-frame-drop-count'),
+            output_drops = mp.get_property_number('frame-drop-count'),
+            avsync = mp.get_property_number('avsync'),
+            output_fps = mp.get_property_number('estimated-vf-fps'),
+            mistimed = mp.get_property_number('mistimed-frame-count'),
+        } or nil,
         danmaku = mp.get_property_native('user-data/distildrba-danmaku'),
         updated_at = os.time(),
     })

@@ -97,7 +97,7 @@ class LocalPlaybackTests(unittest.TestCase):
         self.assertEqual(command[-1], source.video)
 
     def test_native_player_is_resolved_before_old_stock_mpv(self):
-        with patch.dict(stream.os.environ, {}, clear=True), patch.object(stream.shutil, 'which', side_effect=lambda path: path) as which:
+        with patch.dict(stream.os.environ, {'RIFE_NATIVE_RUNTIME_DISABLE': '1'}, clear=True), patch.object(stream.shutil, 'which', side_effect=lambda path: path) as which:
             self.assertIn('mpv-native', stream.resolve_mpv())
         self.assertEqual(which.call_count, 1)
 

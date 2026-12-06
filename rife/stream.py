@@ -631,9 +631,10 @@ class PipelineResult:
 
 
 def resolve_mpv(executable: str | None = None) -> str:
+    from rife.native_runtime import playback_runtime
     configured = executable or os.environ.get("RIFE_MPV")
     candidates = [configured] if configured else [
-        str(ROOT / "runtime" / "mpv-native" / "mpv.exe"),
+        str(playback_runtime() / "mpv.exe"),
         "mpv",
     ]
     for candidate in candidates:

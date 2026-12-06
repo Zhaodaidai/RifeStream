@@ -26,14 +26,16 @@ class StartupTimingTests(unittest.TestCase):
         trace = timing.StartupTrace()
         token = timing.CURRENT.set(trace)
         self.addCleanup(timing.CURRENT.reset, token)
-        with timing.stage("input_prepare"):
-            with self.assertRaises(ValueError):
+        ticks = [trace.started_ns + ms * 1_000_000 for ms in (0, 1, 2, 3, 13, 14, 15)]
+        with patch.object(timing.time, "monotonic_ns", side_effect=ticks):
+            with timing.stage("input_prepare"):
+                with self.assertRaises(ValueError):
+                    with timing.stage("ffprobe"):
+                        raise ValueError("secret URL must not be recorded")
                 with timing.stage("ffprobe"):
-                    raise ValueError("secret URL must not be recorded")
-            with timing.stage("ffprobe"):
-                time.sleep(.002)
-        with patch("sys.stderr", new=io.StringIO()):
-            trace.finish("first_frame")
+                    pass
+            with patch("sys.stderr", new=io.StringIO()):
+                trace.finish("first_frame")
         report = timing.summarize(trace.path)
         rows = [json.loads(line) for line in trace.path.read_text().splitlines()]
         self.assertEqual(sum(row.get("outcome") == "error" for row in rows), 1)

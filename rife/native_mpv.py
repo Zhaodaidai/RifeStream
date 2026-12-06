@@ -12,7 +12,7 @@ import importlib
 import importlib.util
 import types
 
-from rife.paths import ENGINE_DIR, PROCESS_FLAGS, ROOT
+from rife.paths import ENGINE_DIR, PROCESS_FLAGS, ROOT, VAR
 from rife.sessions import atomic_json, read_json
 from rife.timing import CURRENT, stage, timed
 
@@ -45,9 +45,21 @@ def native_dimensions(width: int, height: int) -> tuple[int, int]:
 
 @timed("validate_mpv")
 def validate_player(executable: str) -> Path:
-    library = Path(os.environ.get("DISTILDRBA_NATIVE_DLL", str(NATIVE_DIR / "distildrba_cuda.dll")))
+    from rife.native_runtime import playback_runtime
+    library = Path(os.environ.get("DISTILDRBA_NATIVE_DLL", str(playback_runtime() / "distildrba_cuda.dll")))
     if not library.is_file():
         raise RuntimeError("Native CUDA backend missing (distildrba_cuda.dll)：Windows 原生播放器尚未构建，不是模型安装失败。请运行 tools\\install_native_mpv.bat；只检查依赖：tools\\install_native_mpv.bat --check。")
+    # Share successful probes across the controller and playback workers.
+    signature = None
+    cache = VAR / "mpv-capability.json"
+    try:
+        player = Path(shutil.which(executable) or executable).resolve(strict=True)
+        signature = [[str(path.resolve()), path.stat().st_size, path.stat().st_mtime_ns,
+                      path.stat().st_ctime_ns] for path in (player, library)]
+        if os.environ.get("RIFE_MPV_CAPABILITY_CACHE") != "0" and (read_json(cache) or {}).get("signature") == signature:
+            return library.resolve()
+    except OSError:
+        pass
     try:
         result = subprocess.run([executable, "--no-config", "--vf=help"], capture_output=True,
                                 timeout=20, creationflags=PROCESS_FLAGS)
@@ -56,6 +68,11 @@ def validate_player(executable: str) -> Path:
     output = (result.stdout + result.stderr).decode("utf-8", errors="replace")
     if result.returncode or not re.search(r"\bdistildrba-cuda\b", output):
         raise RuntimeError("This MPV lacks the distildrba-cuda filter; build tools/build_native_mpv.ps1 or select the patched MPV with --mpv-path / RIFE_MPV. No pipe fallback.")
+    if signature is not None:
+        try:
+            atomic_json(cache, {"signature": signature})
+        except OSError:
+            pass
     return library.resolve()
 
 

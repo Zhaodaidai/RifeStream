@@ -88,6 +88,34 @@ runtime\python.exe run.py protocol uninstall
 
 ## 播放启动耗时
 
+项目放在网络共享目录时，可显式准备本机播放运行文件缓存：
+
+```bat
+runtime\python.exe tools\stage_native_runtime.py
+```
+
+运行文件复制到 `%LOCALAPPDATA%\rife\local-player`，校验后记录在 `var/native-runtime.json`。
+后续启动自动选择本机副本，原始文件版本改变或副本缺失则回退原目录；重新执行命令更新缓存。
+模型、引擎、播放器配置仍沿用原位置。此缓存约占 1.5 GB 本机空间，不复制约 2 GB 的引擎构建资源库。
+设置 `RIFE_NATIVE_RUNTIME_DISABLE=1` 可临时停用。
+
+交替比较原始目录与已准备的本机运行文件，保持能力检查缓存开启：
+
+```bat
+runtime\python.exe tools\benchmark_startup.py --runtime-comparison --runs 5 --sample-seconds 3 --output var\startup-benchmark-runtime-comparison.json
+```
+
+固定当前播放列表条目从 0 秒开始，交替测量能力检查缓存关闭／开启各 5 次：
+
+```bat
+runtime\python.exe tools\benchmark_startup.py --runs 5 --sample-seconds 10
+```
+
+此命令实际打开 MPV，每轮结束停止播放，并更新正常续播记录。运行时不要同时操作播放器或切集。
+结果写入 `var/startup-benchmark.json`，含首帧 trace、短时掉帧计数、音画同步差和输出帧率。
+播放中暂停的样本不能用于稳态性能结论；这些短样本也不能代表整集表现。
+`RIFE_MPV_CAPABILITY_CACHE=0` 可强制重复能力检查以进行对照；默认按播放器和 DLL 文件版本复用检查结果。
+
 每次网页播放／跳转及 CLI 播放自动生成 `var/startup-timing/<trace_id>.jsonl`，
 父进程的解析、探测与播放子进程通过同一个 trace 关联。记录不包含媒体链接、请求头和解析密钥。
 播放子进程首次观察到 MPV `playback-restart` 后输出 `[startup]` 排名，网页启动时写入
