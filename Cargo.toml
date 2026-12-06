@@ -1,0 +1,40 @@
+[package]
+name = "rife-desktop"
+version = "2.0.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Native Rust playback controller with CPUI and Android protocol v1"
+
+[[bin]]
+name = "rife"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+async-stream = "0.3"
+axum = "0.8"
+base64 = "0.22"
+bytes = "1"
+cpui = { git = "https://github.com/DEEIX-AI/cpui", rev = "35de8b21209f03393e78f4aa59f38ff9b658ab49" }
+flate2 = "1"
+quick-xml = "0.38"
+png = "0.17"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "blocking", "gzip", "deflate"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+shell-words = "1"
+tokio = { version = "1", features = ["full"] }
+url = "2"
+uuid = { version = "1", features = ["v4", "serde"] }
+
+[profile.release]
+opt-level = 2
+lto = "thin"
+strip = true
+
+[profile.dev]
+debug = 0
+
+[profile.dev.package."*"]
+opt-level = 2

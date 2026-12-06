@@ -315,3 +315,17 @@ Android1.0.4：放弃每次跳转recreate，维持原Activity/Surface/core，显
 BASELINE/MODIFIED/ROLLBACK 使用同样命令 python -m unittest tests.test_mobile tests.test_rife_protocol，分别 9 项通过。ROLLBACK.sh --cleanup-before 在独立副本恢复全部 23 个原文件，逐一 SHA256 与基线一致，当前工作区仍保留清理结果。Python 全量 252 项（7 跳过）、5 个 JS 脚本、Android 单元测试全部通过。初次 Python 全量失败为 PATH 未含 runtime/mpv-native，补齐后通过；临时回滚树缺 var 日志目录及错误 Bash 路径已修正，保留错误记录。
 
 验证、构建日志、逐步输出和交付哈希位于 var/gpu-dual-output-design/cleanup。此次未重启在线服务，服务器使用新代码需下次启动；没有触碰原生 MPV/CUDA/TensorRT 二进制。
+
+### Rust / CPUI 桌面与控制层迁移（2026-12-06）
+
+桌面入口改为 dist/rife-desktop/rife.exe；CPUI 固定官方提交 35de8b21209f03393e78f4aa59f38ff9b658ab49。Rust 接管设置、列表、播放/跳转、专属 HTTP 协议、TS/字幕/弹幕侧文件和在线媒体目录；删除原 Python 应用代码、Python 测试、网页 UI。原生 MPV/CUDA/TensorRT 与 Android Kotlin/libmpv 保留原实现，本次不是将这些底层模块改写为 Rust。
+
+按用户最新要求，安装协议.bat、启动webui.bat 已删除，启动rife.bat 不存在；CPUI 设置页新增“安装播放协议”，异步注册当前用户的 mpv:// 和 ush://，先备份已有注册项，并查询核对实际命令。注册函数已在独立临时 HKCU 键中真实执行、验证和清理，未将用户生产协议关联测试性覆盖。冷启动协议会选中 URI 对应条目；压缩 ush URI 保留音轨、请求头、开始时间和代理。
+
+默认本地 130 FPS、手机 70 FPS，输出互斥；23.976 源分别倍率 5/2，目标值不等同于固定输出帧率。手机继续专属控制加连续 MPEG-TS，无 HLS。修正监控与跳转竞争、后台进度写入条件、启动失败子进程回收；自然结束等待复用器写完并保留完成文件，以 Content-Length 返回，活跃流仍忽略 Range 并跟随增长。
+
+Rust 11 项测试、clippy -D warnings 和 Release 构建通过；真实 GPU 夹具验证手机跳转到 5 秒后新流 ready，输出 HEVC Main10 yuv420p10le + AAC。本地 MPV 播放时间推进；手机 27 秒开始到自然 EOF 后保留完整 TS，HTTP FFmpeg 解码 exit0、无错误输出。CPUI 离屏实际渲染显示协议按钮、输出单选和 130/70 设置；窗口/API 曾启动，但系统窗口截图超时，未记为 UI 点击验收。新 Rust 服务尚未通过 Android 实机回归。
+
+相同 node probe.mjs TARGET 命令分别观察 BASELINE：web/Python、旧批处理、无内置按钮；MODIFIED：CPUI/Rust、三个批处理均不存在、有内置按钮；ROLLBACK：在独立副本实际执行 ROLLBACK.sh --rust-before 后恢复基线输出与逐文件 SHA256。旧版 Python 仅在归档基线/回滚验证中执行，新程序不调用 Python。工作区保留修改版。完整命令、字面输出、状态、哈希、补丁重建证据在 var/gpu-dual-output-design/rust-migration 与原四角色记录。
+
+限制：模型需要已有 ONNX/引擎；没有通用 weights→ONNX 的 Rust 导出器，缺失时明确报错。在线目录/自动弹幕需继续实网覆盖；增长 TS 仍为磁盘缓存。上游 Meson 原生构建仍可能依赖 Python 构建工具，不属于程序运行时。当前未提交 Git，未替换用户正在运行的实例。

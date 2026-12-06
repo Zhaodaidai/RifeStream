@@ -1,0 +1,101 @@
+mod catalog;
+mod controller;
+mod danmaku;
+mod desktop;
+mod history;
+mod model;
+mod online;
+mod pipeline;
+mod protocol;
+mod server;
+
+use anyhow::Result;
+use std::{path::PathBuf, sync::Arc};
+
+fn root_path() -> PathBuf {
+    if let Ok(root) = std::env::var("RIFE_ROOT") {
+        return root.into();
+    }
+    if let Ok(mut exe) = std::env::current_exe() {
+        exe.pop();
+        for p in exe.ancestors() {
+            if p.join("native/mpv/status.lua").is_file() {
+                return p.into();
+            }
+        }
+    }
+    std::env::current_dir().expect("working directory")
+}
+
+fn main() -> Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        println!(
+            "rife 2.0.0 — Rust / CPUI\nrife [--headless] [--port PORT] [--bind IP]\nrife --check\nrife protocol URI\nrife protocol install\nRIFE_ROOT selects the project/data directory."
+        );
+        return Ok(());
+    }
+    let root = root_path();
+    if args.iter().any(|a| a == "--contract") {
+        let settings = model::Settings::default();
+        println!(
+            "{}",
+            serde_json::json!({"ui":"cpui","controller":"rust","local_target_fps":settings.local_target_fps,"mobile_target_fps":settings.mobile_target_fps,"local_factor_23976":model::factor(24000./1001.,settings.local_target_fps)?,"mobile_factor_23976":model::factor(24000./1001.,settings.mobile_target_fps)?,"protocol":1,"transport":"mpegts","python_runtime":false})
+        );
+        return Ok(());
+    }
+    if args.first().is_some_and(|a| a == "protocol") {
+        return protocol::run(&root, &args[1..]);
+    }
+    if args.iter().any(|a| a == "--check") {
+        return pipeline::check(&root);
+    }
+    let port = args
+        .windows(2)
+        .find(|a| a[0] == "--port")
+        .map(|a| a[1].parse())
+        .transpose()?
+        .unwrap_or(10000u16);
+    let bind = args
+        .windows(2)
+        .find(|a| a[0] == "--bind")
+        .map(|a| a[1].as_str())
+        .unwrap_or("0.0.0.0");
+    let controller = Arc::new(controller::Controller::open(root)?);
+    if let Some(id) = args
+        .windows(2)
+        .find(|a| a[0] == "--open-item")
+        .map(|a| a[1].clone())
+    {
+        let c = controller.clone();
+        std::thread::spawn(move || {
+            if let Err(e) = c.play(Some(id), 0, None) {
+                eprintln!("Protocol play failed: {e:#}");
+            }
+        });
+    }
+    if let Some(path) = args
+        .windows(2)
+        .find(|a| a[0] == "--render-preview")
+        .map(|a| a[1].clone())
+    {
+        return desktop::render_preview(controller, port, std::path::Path::new(&path));
+    }
+    controller.monitor();
+    let runtime = tokio::runtime::Runtime::new()?;
+    let listener = runtime.block_on(tokio::net::TcpListener::bind((bind, port)))?;
+    let app = server::router(controller.clone());
+    runtime.spawn(async move {
+        if let Err(error) = axum::serve(listener, app).await {
+            eprintln!("API server: {error}");
+        }
+    });
+    println!("rife Rust API listening on {bind}:{port}; browser UI disabled");
+    if args.iter().any(|a| a == "--headless") {
+        runtime.block_on(tokio::signal::ctrl_c())?;
+    } else {
+        desktop::run(controller.clone(), port)?;
+    }
+    controller.stop()?;
+    Ok(())
+}

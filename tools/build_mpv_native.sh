@@ -17,7 +17,7 @@ packages=(git mingw-w64-ucrt-x86_64-toolchain mingw-w64-ucrt-x86_64-meson
 if [[ ${DISTILDRBA_NATIVE_INSTALL_DEPS:-0} == 1 ]]; then
     pacman -S --needed --noconfirm "${packages[@]}"
 fi
-for command in git meson ninja cc python; do
+for command in git meson ninja cc powershell.exe; do
     command -v "$command" >/dev/null || { echo "Missing $command; rerun PowerShell with -InstallDependencies" >&2; exit 1; }
 done
 pkg-config --exists ffnvcodec libavcodec libavfilter libplacebo libass || {
@@ -32,7 +32,7 @@ fi
     echo 'Build directory contains an unexpected MPV revision; use a new -BuildRoot.' >&2
     exit 1
 }
-python "$project/tools/patch_mpv_native.py" "$work/mpv"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$(cygpath -w "$project/tools/patch_mpv_native.ps1")" -Source "$(cygpath -w "$work/mpv")"
 options=(-Dbuildtype=release -Dlibmpv=false -Dvapoursynth=disabled
     -Dcuda-hwaccel=enabled -Dcuda-interop=enabled -Dvulkan=enabled -Dlua=luajit)
 if [[ -f "$work/mpv-build/build.ninja" ]]; then
