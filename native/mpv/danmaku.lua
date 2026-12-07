@@ -1,13 +1,19 @@
+-- PC native layer is selected by the Rust launcher; ASS remains a failure fallback.
+if os.getenv('RIFE_PC_DANMAKU') == '1' and not _G.RIFE_DANMAKU_FALLBACK then
+    dofile(os.getenv('RIFE_PC_DANMAKU_DIR') .. '/danmaku_native.lua')
+    return
+end
 -- Native ASS animation: libass evaluates movement on every video output frame.
 -- Architecture reference: github.com/Cryspia/mpv-dandanplay-danmaku.
 -- Lua only loads tracks, synchronizes settings and reports status.
 local mp = require 'mp'
 local utils = require 'mp.utils'
-local path = os.getenv('DISTILDRBA_DANMAKU')
+local path = _G.RIFE_DANMAKU_PATH or os.getenv('DISTILDRBA_DANMAKU')
 if not path or path == '' then return end
 local control, settings, entries = {}, {}, {}
 local revision, data_revision, track_id = nil, nil, nil
-local loaded, override = false, nil
+local pending_path, add_submitted = nil, false
+local loaded, override = _G.RIFE_DANMAKU_FALLBACK and mp.get_property_native('path') ~= nil or false, nil
 local previous_secondary = nil
 local previous_options = {}
 local request_path = path:gsub('%.json$', '.request.json')
@@ -23,6 +29,19 @@ end
 local function enabled()
     if override ~= nil then return override end
     return settings.enabled == true
+end
+local function normalized_path(value)
+    if type(value) ~= 'string' then return nil end
+    return value:gsub('\\', '/'):lower()
+end
+local function find_track(filename)
+    local wanted = normalized_path(filename)
+    if not wanted then return nil end
+    for _, track in ipairs(mp.get_property_native('track-list') or {}) do
+        if track.type == 'sub' and normalized_path(track['external-filename']) == wanted then
+            return track.id
+        end
+    end
 end
 local function owns_secondary()
     return track_id and mp.get_property_number('secondary-sid') == track_id
@@ -55,6 +74,7 @@ local function unload()
     restore_secondary()
     if track_id then mp.commandv('sub-remove', track_id) end
     track_id, data_revision = nil, nil
+    pending_path, add_submitted = nil, false
 end
 local function status()
     local position = mp.get_property_number('time-pos')
@@ -81,26 +101,27 @@ end
 local function load_track()
     if not loaded or not control.ass_path then return end
     if data_revision ~= control.data_revision then
-        local data = read_json(control.data_path)
-        entries = data and data.entries or {}
-        -- Replacing/reloading an external subtitle can change its track ID.
-        -- Remove only our track and discover the newly assigned ID by filename.
+        entries = (read_json(control.data_path) or {}).entries or {}
         if track_id then unload() end
-        if not track_id then
+        pending_path, add_submitted = control.ass_path, false
+    end
+    if not track_id and pending_path then
+        track_id = find_track(pending_path)
+        if not track_id and not add_submitted then
             local primary = mp.get_property_native('sid')
-            mp.commandv('sub-add', control.ass_path, 'auto', 'DistilDRBA 弹幕', 'danmaku')
+            mp.commandv('sub-add', pending_path, 'auto', 'DistilDRBA 弹幕', 'danmaku')
             mp.set_property_native('sid', primary or false)
-            for _, track in ipairs(mp.get_property_native('track-list') or {}) do
-                if track.type == 'sub' and track['external-filename'] == control.ass_path then
-                    track_id = track.id
-                    break
-                end
-            end
+            add_submitted = true
+            track_id = find_track(pending_path)
         end
-        if track_id then data_revision = control.data_revision end
+        if track_id then
+            data_revision = control.data_revision
+            pending_path, add_submitted = nil, false
+        end
     end
     apply_visibility()
 end
+
 local function poll()
     local next_control = read_json(path)
     if not next_control then unload(); return end
@@ -132,10 +153,19 @@ end)
 local function toggle()
     override = not enabled()
     local file = io.open(request_path, 'wb')
-    if file then file:write(utils.format_json({enabled=override})); file:close() end
+    if file then file:write(utils.format_json({session_id=control.session_id,settings={enabled=override}})); file:close() end
     apply_visibility(); status()
     mp.osd_message(override and '弹幕：开' or '弹幕：关')
 end
+mp.register_script_message('rife-set-context', function(next_path)
+    unload()
+    path = next_path
+    request_path = path:gsub('%.json$', '.request.json')
+    control, settings, entries = {}, {}, {}
+    revision, data_revision, loaded = nil, nil, false
+    override = nil
+    poll()
+end)
 mp.add_key_binding('d', 'toggle-danmaku', toggle)
 mp.register_script_message('distildrba-danmaku-toggle', toggle)
 poll()

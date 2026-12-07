@@ -329,3 +329,206 @@ Rust 11 项测试、clippy -D warnings 和 Release 构建通过；真实 GPU 夹
 相同 node probe.mjs TARGET 命令分别观察 BASELINE：web/Python、旧批处理、无内置按钮；MODIFIED：CPUI/Rust、三个批处理均不存在、有内置按钮；ROLLBACK：在独立副本实际执行 ROLLBACK.sh --rust-before 后恢复基线输出与逐文件 SHA256。旧版 Python 仅在归档基线/回滚验证中执行，新程序不调用 Python。工作区保留修改版。完整命令、字面输出、状态、哈希、补丁重建证据在 var/gpu-dual-output-design/rust-migration 与原四角色记录。
 
 限制：模型需要已有 ONNX/引擎；没有通用 weights→ONNX 的 Rust 导出器，缺失时明确报错。在线目录/自动弹幕需继续实网覆盖；增长 TS 仍为磁盘缓存。上游 Meson 原生构建仍可能依赖 Python 构建工具，不属于程序运行时。当前未提交 Git，未替换用户正在运行的实例。
+
+### 原生窗口、平台封面和 Bilibili 搜索修复（2026-12-06）
+
+src/main.rs 设置 Windows GUI subsystem，最终 EXE 的 PE Subsystem=2；旧版本为 Console=3。双击入口由 Windows 按 GUI 程序启动，不分配原有 API listening 控制台。仍保留重定向的诊断输出。未因测试而结束用户正在运行的实例。
+
+Bilibili 原 Rust 请求使用的 User-Agent 缺少 (KHTML, like Gecko)，且未迁移旧版的 WBI 搜索。相同“凡人修仙传”真实 Rust 请求修复前返回 HTTP412、测试 exit101；添加 WBI 签名、访客标识、Referer 与完整 User-Agent 后实网返回作品 ss28747，分集接口返回323条，实际封面解码960x1280。早期 WBI 测试曾收到 code0/v_voucher，现明确报告验证要求，不将其伪装为空搜索结果。未提供全平台可用性保证。
+
+搜索页和播放记录页新增 CPUI Bitmap 封面；后台下载、PNG/JPEG/WebP 解码、磁盘缓存，不在 UI 帧中执行网络。作品 cover/provider/id/title 随分集添加写入 online_work，并进入进度记录；兼容旧记录中的 online_work/cover；缺封面的已知平台页面可在后台尝试元数据查询。失败显示占位。新增封面与元数据、记录分类及移除列表后的封面保留测试。
+
+按用户后续要求删除 src/desktop.rs 的 Seek action、seek 字段、秒数输入框和“跳转”按钮；保留播放时间显示、服务端 /api/rife/v1/seek、Controller::seek 和两端 MPV 原生进度条。播放记录 UI 现在分别显示“平台视频”和“本地视频”及条数、空分区提示，不再混排。分类沿用官方平台页面来源判断，普通本地文件和直链归本地。
+
+CPUI 实际离屏搜索/播放记录/播放列表 PNG 已生成并查看，确认封面、两类分区以及无桌面跳转输入控件；14项普通测试通过，1项实网检查默认忽略并已单独执行通过；clippy -D warnings 和 Release 构建通过。PE 检查不等同于系统窗口点击验收；本次隔离服务 Start-Process 命令被工具策略拒绝，未尝试重复该操作，以 Rust 实网测试和 CPUI 离屏渲染验证功能。
+
+BASELINE/MODIFIED/ROLLBACK 相同 node probe.mjs TARGET、相同源和 EXE 输入：基线 Console3、无封面绘制/记录分区、有桌面跳转；修改版 GUI2、有封面/分区、无桌面跳转，服务端 seek 均保留；独立副本执行 ROLLBACK.sh --native-ui-before 后恢复原始行为和所有相关字节哈希。工作区保持修改版。证据 var/gpu-dual-output-design/native-ui-fixes，沿用原四角色补丁、验证、回滚记录。未提交 Git。
+
+
+### Linear 原生桌面 UI 与设置页分离
+
+继续使用锁定的 CPUI 0.1.4（35de8b2），通过 design.rs 统一主题、字号、间距与原生组件。去除系统装饰框，顶栏提供拖动、最小化、最大化/还原、关闭。侧栏为播放设置、在线搜索、历史记录；左下角 MPV/APP 即时切换出口。右侧为播放队列，点击名称派发播放，垃圾桶派发删除，长标题限制宽度并提供完整提示。
+
+顶栏齿轮打开独立“设置”页（tab2），放置帧率与画面、解析接口、系统集成；播放设置页只保留媒体操作、来源、片头片尾和弹幕。设置页不重复提供出口切换。默认本地130FPS、手机70FPS保持原模型。保留原业务、搜索封面、历史分区、两端MPV原生跳转。
+
+完成16项测试、clippy及Release构建；实际CPUI离屏渲染检查中文、100%/150%缩放和800宽布局。自动交互验证设置页分离、名称播放与删除事件、键盘开关、菜单/对话框、出口保存和窗口命令。静态Context空闲帧不重绘、不安排计时唤醒；后台仅状态变化或封面完成唤醒。进程性能结果以linear-ui/stable-perf.json的valid字段为准；窗口关闭/用户输入污染采样不作为空闲结果，启动trace是热缓存测量。未修改Android和视频管线。证据沿用原四角色，ROLLBACK.sh --linear-ui-before 可在独立副本恢复本轮开始的字节，累计补丁另行完整重放验证。
+
+
+### 设置自动保存与移除手动弹幕源
+
+Desktop::ui 比较编辑前后设置，变更后自动提交片头片尾/画面、弹幕和解析接口；后台合并连续同类编辑，停止约250ms后写盘，空闲无轮询写入。移除保存播放偏好、保存弹幕设置、保存画面设置、保存解析接口、保存当前影片弹幕源及手动弹幕源输入；原自动匹配业务保持。关闭窗口提交Flush屏障，最多等待2秒处理已有操作。
+
+CPUI真实输入测试：片头片尾开关、弹幕开关、1080p、解析接口文本，后台落盘并重新读出值；17项通过、1项实网忽略，clippy和Release通过。原导航/队列/窗口/键盘回归继续通过。相同probe在BASELINE观察到5个按钮及手动源输入，MODIFIED为0按钮、无手动源、有自动提交和合并；独立副本ROLLBACK恢复基线并逐文件匹配哈希。沿用四角色，新增auto-save证据，回滚参数--auto-save-before；累计补丁重放检查字节一致。未提交Git。
+
+
+弹幕自动保存错误：用户明确要求删除旧配置，不做迁移/兼容。移除 user-data/danmaku-settings.json 内旧字段 reload_token，保留有效弹幕参数（enabled=true、opacity=100、fontSize=30、area=25、speed=0.5、delay=0）。用干净配置验证自动保存及重读，并确认未知输入/非法值依旧拒绝。18项测试通过（1项网络测试忽略）、clippy -D warnings和Release通过。原dist/rife.exe当前由PID 21096的本地headless服务占用，因此修复Release交付为 dist/rife-desktop/rife.exe，未停止运行中的服务。
+
+弹幕自动保存故障：旧配置残留 reload_token。按用户要求直接删除旧键，不加入兼容逻辑；保留有效弹幕偏好。Release修复交付为 dist/rife-desktop/rife.exe，因为正在运行的headless进程锁定 rife.exe。
+
+
+在线搜索分集选择：不在分集页绘制封面。按集数建立 50 集区间栏（1-50、51-100 等）；点选区间后仅显示该 50 集的复选项，可按当前区间全选，跨区间保留选择，最后批量加入队列。CPUI交互测试以120集夹具点击51-100、核验50项、全选并断言批量事件携带50集。
+
+
+Rust 版 B 站弹幕修复：用户反馈迁移后 B 站弹幕不显示。播放目录确认本地 SxxExx 视频自动匹配失败，评论列表为空；错误不是 B 站验证。实测 comment.bilibili.com 返回 `Content-Encoding: deflate`，响应体为 raw DEFLATE；reqwest 严格 zlib 解码报 `deflate decompression error`（Rust/Python库行为差异）。现禁用该请求的透明解码并兼容 zlib/raw deflate 两种流。当前《全金属狂潮》S01E09 实网取到 3028 条，生成 2871 条 ASS 轨道项，state=ready。另修正 mpv Windows 路径大小写/斜线比较，加载未分配轨 ID 时仅发出一次 sub-add，解决日志里同一 ASS 被添加多次。实际 mpv 本地夹具播放8秒：sub-add=1、Track added=1、无 Lua 错误。
+
+### 本地 MPV 队列保持单进程切集（2026-12-06）
+
+本地输出现在启用 MPV `keep-open=yes` 和常驻 `rife_queue.lua`。程序选择队列条目、MPV uosc Playlist 选择条目、上一集/下一集，以及 MPV 自然播完都会把目标条目交给同一 Controller，再通过带 revision 的原子命令文件要求现存播放器 `loadfile replace`。在 MPV `on_load` 阶段更新会话状态、进度路径、音视频源参数和 TensorRT engine/factor，重建有标记的 `distildrba-cuda` 滤镜链；复用原进程和窗口，不再 stop/kill 后新建 MPV。切换本地与手机输出仍按既有互斥逻辑关闭旧出口。
+
+播放队列以轻量 JSON 镜像供 uosc Playlist 菜单展示；点击名称、MPV 工具栏的 items/playlist、上一集/下一集和快捷键均回传条目 ID，由服务端更新同一播放状态。会话 ID 隔离进度/字幕/弹幕目录，旧进程的延迟请求会被丢弃。Seek 也复用本地 MPV 进程，只替换当前媒体并按目标时间加载。
+
+同一 MPV 0.40.0 二文件夹具：BASELINE 两次独立启动分别为 PID 10456/20752、各一次 `file-loaded`；MODIFIED 单次 PID 3312 连续两次 `file-loaded`、exit 0；ROLLBACK 两次独立启动为 PID 20196/18184，MPV `on_load` 钩子两次，Lua/滤镜命令错误 0。夹具使用 null VO、暂停和无 GPU 测试标记，只验证常驻窗口控制面与队列切换，不代替用户真实 GPU/画面实测。Rust 21 项通过、2 项网络测试忽略，Clippy `-D warnings` 通过。
+
+本地 MPV 关闭策略：本地播放器进程退出只结束当前本地会话，不自动推进队列，也不重新打开 MPV；手机端流结束后的既有自动推进逻辑保留。验证测试 `closing_local_mpv_does_not_open_the_next_episode` 断言本地成功退出和故障退出均不推进，而手机播放成功结束仍可推进。
+
+手机弹幕帧率：手机 RIFE 输出默认 70 FPS，本地默认 130 FPS。两端弹幕均使用 MPV/libass 的原生 ASS 轨道，但手机视频帧率较低且可能与屏幕刷新率不整除，视觉运动会出现不均匀帧间隔。定制 APP 在 RIFE 会话启用 `video-sync=display-resample` 与 `interpolation=yes`，让 MPV 按显示时钟补间输出帧；普通本地文件仍沿用原 MPV 配置。现有测试机未连接，手机实际呈现帧率、耗电和热表现仍待设备实测，不能据桌面构建结果宣称已经达到本地 MPV 的丝滑程度。
+
+手机专属队列控制：增加 `/api/rife/v1/queue/{previous|next}`，携带当前 session_id/playback_id 并要求当前出口为 mobile；旧会话或越界方向被拒绝。状态协议返回是否存在前/下一集，APP 中央播放控件据此显示并禁用对应按钮，切换继续使用已验证的服务端流跟随机制。Repeat、Shuffle、仅音频播放不再出现在可配置控件或播放器控件中。
+
+### APP 暂停与服务端进度同步（2026-12-06）
+
+原手机出口显示的是服务端 headless MPV 的编码时间，APP 暂停不会暂停编码，因此桌面进度继续前进。现在 APP 每 500ms 在当前已加载流上采集 libmpv 的 time-pos/pause，经源视频时间偏移换算后向 `/api/rife/v1/progress` 上报。会话 ID、播放代数和当前 mobile 出口均需匹配，旧流样本被拒绝；HTTP 上报独立于渲染、状态轮询和跳转，不阻塞播放器。服务端手机出口的 position/paused 与历史进度以实际手机播放为准，不使用编码进度；编码器进度写入独立 encoder-progress.json。本地 MPV 原有进度链路保持不变。
+
+相同 HTTP 夹具：BASELINE 暂停上报接口 404，服务端进度随编码器从 140→160→180→200 秒前进；MODIFIED 接口 200，手机上报播放110秒→暂停115秒→保持暂停115秒→恢复116秒，服务端严格复现该序列，旧会话上报400。独立副本执行回滚后再次运行同一夹具验证基线行为。Rust 23项通过、2项实网忽略，Clippy通过；Android 1.0.6 Debug构建与10项单测通过，单测另验证暂停上报携带会话/代数、时间轴换算以及不阻塞seek。ADB无连接设备，未宣称手机端实测完成。
+
+### 三端进度逻辑收敛（2026-12-06，APP 1.0.7）
+
+进度写入职责按出口收敛：本地历史仅由 status.lua 保存，手机历史仅由 Controller::mobile_progress 保存；删除 Controller 500ms 监控中重复读写历史及额外 snapshot。手机样本使用类型化缓存：完全相同直接返回，仅暂停标志改变只更新内存，位置或会话改变才保存完整历史元数据，不再读取旧 JSON 拼接。本地状态缓存按路径、修改时间与文件长度失效；手机快照完全跳过编码器状态文件，保持唯一的手机播放时钟。
+
+本地 MPV 状态只在有效内容改变时落盘，updated_at 不再触发重复写入；暂停与无活动文件时停止进度采样计时器，恢复播放时重启，弹幕属性改变仍触发状态更新。EOF/关闭/切集时的进度保存和会话重绑继续保留。生产 Lua 加载到 bundled MPV 的同一夹具中：20 次重复暂停检查的额外状态写入从 20 次降至 0 次；真实 MPV 暂停后状态时间戳不再变化，恢复与原生精确 seek 仍正确推进。
+
+APP 删除 ViewModel 42ms JNI 轮询与 Activity 500ms JNI 轮询，统一订阅 libmpv time-pos/pause/path 属性。RifeTimeline 集中时间偏移、字幕延时、有效范围换算，进度条、Android MediaSession 与上报共用一次源时间计算，拖动预览与真实播放采样分开。移动样本最多每 500ms 上报；暂停/恢复、回退及新会话绕过节流，相同暂停样本不发送。独立上报协程合并最新样本，网络失败每秒重试，期间跳转和状态轮询不受阻塞。
+
+对照：10 次相同暂停样本，服务端历史版本数从 10 降为 1；单纯暂停/恢复切换且位置不变不再写历史。APP 门控测试 120 次相同暂停输入仅放行 1 次，100 个移动事件（1秒窗口）放行 2 次，暂停/恢复及会话切换立即放行；真实 HTTP 单测先返回503，再重试成功，10个相同暂停样本不增加HTTP请求数。Rust 25项通过、2项实网忽略；Android12项通过；Clippy及Release/Debug构建通过。手机未连接，未测实际设备CPU/功耗，不将计数夹具结果等同于真机性能。
+
+
+## Android independent danmaku engine (APP 1.0.8)
+
+Reference repositories cloned outside the project:
+- E:/rife-reference/AkDanmaku, commit 48c0af485b093593e944581ef57da730ff2d7258 (MIT).
+- E:/rife-reference/DanmakuFlameMaster, commit e2846461a09e33720a049f628f09c653f55531f0 (comparison only).
+
+The Android app now compiles a pinned AkDanmaku source module. Its Canvas View sits between the MPV video surface and Compose controls. Source subtitles remain MPV primary subtitles; secondary ASS danmaku loading is removed from the Android Rife path. Local MPV is unchanged.
+
+The active-session media endpoint exposes danmaku-data.json as application/json with settings. tracks.json publishes a revisioned danmaku_data_url and delay; current-session checks also protect this data. Settings refresh now publishes the new control revision in the same call (previously one poll late). The app downloads/parses data off the UI thread, cancels old requests, checks stream identity before binding, and retries failures on subsequent state updates. A retained HTTP client avoids creating a new connection pool per revision.
+
+One shared source clock feeds playback progress and the native overlay. The engine advances on display VSync independently of video frame rate; corrections occur on initial binding, pause/resume and drift over 120 ms rather than seeking each video frame. Buffering freezes the shared clock. Positive delay holds the overlay until its source time begins. Native bitmap caching, text layout, collision avoidance and object pools come from AkDanmaku.
+
+Rife changes to upstream: pause removes VSync callbacks on their owning Looper; semaphore wakeup permits pause/release/resume without waiting forever for a draw; a paused seek requests one frozen layout; release detaches the View and cleans up on the worker; server rolling duration is honored rather than replaced on viewport changes; per-frame tracing is off unless explicitly enabled. No libGDX Android backend or new native .so is included. MIT notice is retained in source and APK assets.
+
+While the overlay is active in a resumed Activity, the app requests the highest supported display mode at the current physical resolution. It restores the previous preference on pause, buffering, data removal or leaving the Activity. Android may override this preference; it does not establish an observed phone refresh rate.
+
+Verification: Rust tests, strict clippy, Android JVM tests and APK assembly; real loopback HTTP fixture for JSON MIME/Chinese data and stale-session refusal. The same fixture is run against preserved baseline, modified, and rolled-back copies. These checks do not measure visual smoothness, refresh rate, dropped frames, CPU, GPU or battery on a phone. No adb device is attached, so pause/resume rendering, source subtitle coexistence, seeks and episode switches still require installation and real-device verification.
+
+Delivery: dist/rife-desktop/rife.exe and dist/rife/rife-1.0.8-{arm64-v8a,universal}.apk. Restart the updated server and install the updated APK together. Rollback mode: ROLLBACK.sh TARGET_COPY_DIRECTORY --native-danmaku-before.
+
+
+## 2026-12-06：PC 独立弹幕层与 APP 统一管理
+
+PC 默认以 Rust 原生 DirectComposition / Direct2D / DirectWrite 透明从属窗口叠加弹幕；MPV 保持现有视频、音频、源字幕、uosc 和补帧路径。鼠标穿透、不抢焦点、不设全局置顶。独立弹幕子进程跟随 MPV 生命周期，切集不被字幕工作进程清理逻辑终止。
+
+两端共用一个服务端设置文件及版本化 JSON（schema=1、reference、timing、entries、source_comments）；APP 1.0.9 读取服务端时长。PC d 开关携带会话标识回写服务端，桌面 UI 同步；不匹配会话的控制请求被拒绝。设置重新排布使用原始弹幕，避免反复调整后逐步丢失。PC 原生 GPU 失败时自动启用 ASS 回退，继续保留视频源字幕。
+
+实测与构建证据见 `var/gpu-dual-output-design/pc-danmaku/`。新增回滚模式 `ROLLBACK.sh TARGET_COPY --pc-danmaku-before`，只作用于指定副本。窗口采用外部 MPV 的从属覆盖层；并非 libmpv 同窗嵌入。HDR/独占全屏和多显示器跨屏未确认。
+
+
+## 2026-12-07 PC 覆盖层跨进程点击穿透修复
+
+`overlay_window` 增加 WS_EX_LAYERED，并设置全局 alpha=255，配合 WS_EX_TRANSPARENT，使 USER32 命中测试跳过弹幕窗口。原 HTTRANSPARENT 只对同线程的下层窗口继续测试，不能满足独立 MPV 进程。实机相同中心点命中：修改前为弹幕 HWND，修改后为 MPV HWND。暂停、跳转、全屏、最小化及切集回归通过。窗口图像自动捕获超时，未宣称鼠标控件逐项视觉验收。
+
+
+## 2026-12-07 独立弹幕层重复计算优化
+
+ActiveWindow 缓存当前弹幕集合及下一出现/消失边界，在有效时间区间内复用，不再每显示帧扫描过去 80 秒的弹幕。跳转到有效区间外、倒退、换集和设置版本变化重新计算。滚动标记与集合一起缓存。Shared context/dimensions 使用 Arc，避免逐帧深拷贝 JSON；IPC 一次序列化并整包写入，替代同步管道上的分段写入；透明度每帧计算一次。保持跨进程鼠标穿透。
+
+单测 10000 个稳定时间点与逐次全量筛选结果一致，新路径仅筛选一次；边界、延迟和倒退结果一致。实机 307 次循环仅一次集合筛选，弹幕约 239 FPS，暂停 2 秒 CPU 时间增量 0。不是整机 CPU 降低比例；渲染和 Windows 合成开销仍存在。32 项测试通过、2 项跳过，Release 与 Clippy 通过。
+
+
+## 2026-12-07 原生后端 Rust 迁移第一阶段
+
+新增 native/rust-core 独立无第三方依赖 staticlib，静态链接进原 distildrba_cuda.dll，保持 MPV ABI=2，不新增运行时进程或 DLL。缓存四帧描述、索引轮转、序列断点判定、推理窗口绑定/分数调度、启动计时与 JSON 输出、引擎文件读取和缓冲所有权已迁到 Rust。原 frame_cache.h / startup_trace.h 只保留 C ABI/RAII 适配；backend.cpp 不再用 C++ vector/istreambuf_iterator 读取模型，不再维护绑定窗口状态。
+
+Rust fs::read 直接提供借用字节给 TensorRT deserialize，避免 C++ 迭代式读取引起的反复扩容。帧政策只传四帧描述和四个索引，不传像素；相同序列不重新打包，连续序列复用三帧，仅准备新帧；相同窗口不重复绑定。CUDA 核函数完全保留。原 CUDA 事件依赖和每帧完成同步继续保留，未在缺少 MPV/NVENC 跨流生命周期证明时移除。
+
+Release CMake/Ninja/MSVC + Rust 静态库真实构建；Rust 四项单测和 Clippy 通过。1472x1088 4倍补帧实机审计：NV12 和 P010 各25帧的像素 SHA256、PTS、duration、sequence、phase、格式完全一致。审计显式启用 CPU 回读仅用于验证，不作为生产零拷贝耗时证据。一次同工具链源码对照的引擎读取阶段：原 C++47.66ms、Rust3.68ms；非整体启动速度/统计基准。原运行时 DLL 未含启动 trace，本次同时对旧源码重建以比较对应阶段。
+
+本阶段尚未迁移 MPV C 层 frame_dispatch.h 的线程队列、output_audit.h 的可选回读诊断，以及 CUDA 资源和 TensorRT 对象所有权。C++ 目前已减少 CPU 策略，尚未完全收敛成 TensorRT-only 薄层。后续需单独验证队列 epoch/引用寿命和跨流就绪事件。
+
+
+## 2026-12-07 项目目录整理
+
+桌面 Rust 源码 src/ 移至 apps/desktop/src/，原包 Cargo.toml 移至 apps/desktop/Cargo.toml，根清单改为工作区入口；profile 和 Cargo.lock 保留根目录。Android app-rife/ 整体移至 apps/android/（含忽略的本机配置/缓存，不删除）；根目录迁移笔记移至 docs/archive/migration-notes/。runtime、dist、user-data、.engines、target、var 原位保留。独立 native/rust-core 保持原构建边界。运行时找根逻辑不变；唯一依赖 CARGO_MANIFEST_DIR 的实网测试输出改回项目根。新增 tools/build_android.ps1 为新位置的构建入口。历史证据保留旧路径，当前映射见 README。
+
+
+## 2026-12-07 便携交付目录与 Git 清理
+
+桌面服务端运行根目录改为 rife.exe 所在目录，播放脚本从 resources/mpv 加载。runtime/mpv-native、.engines、user-data 和必要凭据随 dist/rife-desktop 存放；开发工具链迁到本机 LOCALAPPDATA/rife/toolchains。构建脚本集中加载开发环境，构建缓存位于 LOCALAPPDATA/rife/build/desktop。交付脚本显式等待 GUI 程序的 --check 退出，验证原生依赖后生成 SHA256 清单。
+
+项目外启动的交付副本通过依赖检查，API HTTP 200 并保留 16 条队列；81 份用户数据和模型哈希保持一致。Rust 测试 32 通过、2 忽略，Android 构建成功。P010 实机插帧产生 25 个输出帧，除计时字段外所有审计字段与整理前一致。
+
+旧网站/发布素材、测试程序、历史会话和验证支持资料迁到项目外归档。删除约 6.40 GiB 可重建缓存（文件逻辑大小）。Git 旧 backup/main-before-runtime-cleanup-20261017 分支和不可达对象按用户要求清理，主分支提交 ID 与工作区、暂存区保持不变；.git 从 8.10 GiB 减到约 4.22 MiB，fsck 通过。临时 Git 备份同样已回收旧对象，未保留 8 GB 副本。
+
+四角色回滚支持 --portable-before，在指定的独立副本上恢复源码和原始可执行文件；已清理的生成缓存及旧 Git 对象不重新创建。历史操作回滚资料从外部归档继续访问。
+
+
+## 2026-12-07 仙逆 123 集：补齐便携目录的 ONNX 模型
+
+复现同一播放队列条目：HTTP 400，Cached ONNX digest not found。便携目录缺少 1920x832 与 1920x1088 两个 ONNX，摘要与旧本机模型缓存准确对应。将模型按标准尺寸文件名安装到 dist/rife-desktop/.engines/native，保留原始模型字节；为当前显卡重新构建 1920x832 TensorRT 引擎并同步到正式目录。
+
+打包脚本新增 ONNX SHA256 与引擎元数据完整性校验，缺失时在打包阶段报告尺寸和摘要；SHA256SUMS 包含实际 ONNX 资产。桌面 Release EXE 和播放器二进制均未修改，不需要重新编译应用。
+
+同一集首次重建后遇到解析源 TLS EOF；引擎预热后同一条目重新播放 HTTP 200，服务端观测本地 MPV 进度 5.922 秒，streaming=true，last_error=null。先前网络失败原始日志保留，未将其计作播放成功。
+
+独立副本执行 --onnx-before 后，恢复全部基线文件摘要并复现同一集 HTTP 400；重新应用模型与引擎后 HTTP 200、进度 5.914 秒。MPV 日志确认 DistilDRBA v2_lite x5、CUDA→TensorRT→CUDA、1920x816 cuda[nv12] 输出及 WASAPI 音频。
+
+
+## 2026-12-07 凡人修仙传 124：预告误入正片队列及 TV DASH 请求头
+
+当前队列 5fb399d0-2c0e-48b1-940b-ecb3f89d1f46 原 URL ep788468。官方 season API 将正片与预告混排，同名 124 的 ep788468 标记预告、duration=28000；正片 ep785563 标记会员、duration=1294080。旧程序一次成功播放 28 秒预告，另一次回滚重测遭遇 DASH I/O error，网络结果并不稳定。
+
+bilibili::episode_rows 从主分集中过滤 badge 含预告的条目，不依赖时长判断，不剔除会员或免费正片。online::resolve 对 B 站 MPD 读取其中 platform=android_tv_yst 标记，保留对应 BiliDroid 客户端 User-Agent 供 ffprobe 和 MPV 分片请求复用；非 TV 与其他平台维持原请求头。
+
+当前队列保留原 ID、标题、设置，只把该条目 URL 改成 ep785563。Release 构建通过，34 测试通过、2 忽略；新增同名预告/正片与请求头分支回归。真实分集 API 验证正片仍在、预告不再出现在分集列表。
+
+同一队列 ID、start=0：BASELINE HTTP 200 但 duration=28（错误的预告）；MODIFIED HTTP 200、duration=1295、进度 3.088 秒且 streaming=true；ROLLBACK 在独立副本恢复原始源码/Release/队列哈希，HTTP 400 DASH I/O error；重新应用修复后 HTTP 200、duration=1295、进度 3.016 秒且无 last_error。日志确认 x5 GPU 插帧、3840x2160 缩放至 1920x1080、cuda[nv12] 输出及 WASAPI 音频。
+
+四角色继续复用；ROLLBACK.sh --fanren-before 仅恢复指定独立副本，正式目录保留修复结果，不恢复当前用户进度。
+
+
+## 2026-12-07 凡人修仙传 153–155：稳定读取 TV DASH
+
+当前三个队列条目 ep1231561、ep1231562、ep1231563 均为完整正片，官方链接没有修改。原服务端 154 报 ffprobe DASH manifest I/O error。相同签名 URL 的自动探测失败而 -f dash 成功；原 Release 单次基线 154 又成功，确认问题间歇发生而非每次必现。
+
+最终改动：online::tv_dash_inputs 对 TV DASH 的单视频/单音频 SegmentBase 点播清单，在 Rust 内解析并保留完整签名 URL，把视频和音频分别交给现有媒体管线；请求头继续复用 BiliDroid。分段模板、相对 URL 或多个 Representation 不强行转换，保留原 DASH 入口。未落地本地 MPD，也不代理/下载整段视频。pipeline::input_format 对仍使用 .mpd 的输入显式指定 DASH，覆盖 ffprobe、MPV 首次播放、Lua 切集、手机音频与字幕 FFmpeg 输入；手机压缩视频输入不误加 DASH。切到其他格式时重置文件级 demuxer 格式。
+
+中间尝试仅强制 DASH：153/154 成功，155 仍出现 I/O error；本地 MPD 快照又导致 FFmpeg 无法继承 HTTP 分片请求头、返回 403，因此未保留快照方案。最终直接完整音视频源绕开重复清单读取，原媒体无转码损失。
+
+Release 构建通过；36 测试通过、2 忽略。回归覆盖 URL query 不误判 DASH、手机音频输入与压缩输入区别、签名 XML 转义、音轨保留、相对 URL 与 SegmentTemplate 回退。
+
+连续播放验证：153 duration=1227.2，154 duration=1206.0，155 duration=1259.32；三集均 HTTP 200、streaming=true、position>3 秒、last_error=null。IPC 确认三集同一 MPV PID 9948，均有选中的外部 AAC 音轨。独立副本回滚恢复全部原始源码/Release/资源摘要后，153/154 HTTP 400 DASH I/O error，155 本次成功（网络结果非确定）。重新应用正式修复后，三集又连续 HTTP 200、同一 MPV 进程、音轨均选中，进度 3.024/3.048/3.016 秒。
+
+正式交付目录已更新，包内 SHA256 清单重新生成；当前队列与用户偏好未改。ROLLBACK.sh --dash-before 仅对指定副本恢复旧 DASH 处理和可执行文件。
+
+
+## 2026-12-07 播放链接文件名与弹幕匹配
+
+链接添加时只读取 URL 路径的末尾文件名，并进行 UTF-8 百分号解码；查询参数和片段不进入标题，文件名中的 +、&、= 保留。手动标题优先。启动时仅修复与旧自动标题相同的队列项；重复添加同一链接也修复该标题。弹幕自动匹配解析已编码的文件名，识别 SxxExx 或数字分集。
+
+验证：完整 Rust 测试、Release 构建、隔离 API 相同输入的修改前/修改后/回滚对比；编码的全金属狂潮 E09 实时 Bilibili 匹配得到 3030 条弹幕、2873 条排程，状态 ready。当前 E01 队列项只更新标题，保持来源与 ID。证据位于 var/gpu-dual-output-design/url-title。
+
+
+## 手机端音频输出
+
+设置页可选择“APP 音频”或“服务端音频”，默认 APP 音频。APP 音频时，转码的 AAC 随视频流交给手机播放；服务端音频时，手机流静音，独立服务端 MPV 提前暂停预热，等 APP 已连续上报前进的播放进度后，对齐 APP 当前源时间再发声。APP 进度是同步主时钟，暂停/恢复会同步；当前漂移收敛策略见下文。APP 跳转重建手机流后，旧音频进程随之停止，新音频重新预热。旧配置缺少该字段时默认 APP 音频。此前参考 Syncplay 的 ready 状态、暂停/seek 同步和 1 秒 seek 阈值；本次降低音频专用阈值（https://github.com/Syncplay/syncplay，commit 49e2a1bf36e5be1fc397c5bea14bed350609a9ed，syncplay/client.py::_determinePlayerStateChange）。
+
+### 服务端音频时延收敛
+
+手机视频仍以 APP 的播放进度为主时钟。服务端现在在手机视频管线启动时就创建独立 MPV，提前打开同一个音轨并保持暂停，音频输出设备可在无声状态预热；在 APP 连续报告正在播放前不会发声。收到首个有效推进样本后，服务端将源时间补偿本次 IPC 等待耗时，精确 seek 后解除暂停。MPV 音频缓冲设为 40 ms。
+
+同步仍由手机进度样本触发；漂移小于等于 40 ms 时恢复正常速度，其他小漂移用最多 ±3% 的速度微调，大于 250 ms 才精确 seek。APP 暂停时服务端暂停并复位速度；恢复时重新对齐。此设计只减少冷启动、缓冲和可校正漂移，不保证跨设备时钟或网络延迟为零。
+
+参考 Moonlight Android 的低延迟音频路径：小缓冲区、音频队列积压约 40 ms 后丢弃过时 PCM（https://github.com/moonlight-stream/moonlight-android/blob/b48494cb96bff23d8886c4775cc4f39a1075495d/app/src/main/java/com/limelight/binding/audio/AndroidAudioRenderer.java）。这里只借鉴有限缓冲与避免播放陈旧音频的原则；Moonlight 的流媒体音频时钟/解码架构不同，不能直接把它的 Android AudioTrack 实现移植到本项目的服务端 MPV 与手机独立时钟。
+
+## 手机流预设码率 50 Mbps
+
+手机视频 NVENC 编码器目标平均码率由 8,000,000 bps 调整至 50,000,000 bps（50 Mbps）。该值在 native/mobile_encode.h 的移动视频 NVENC 初始化中设置；H.264 和 HEVC Main 10 分支共用该目标值，分辨率与插帧帧率仍由当前播放设置决定。修改后重新构建 MPV 0.40.0 原生播放器，再运行桌面依赖检查与发布打包；CUDA/TensorRT DLL 保留原版。50 Mbps 是编码器目标平均码率，不是保证的瞬时线路码率；网络不足时可能缓冲或丢帧，实际画质仍受内容和 NVENC 码控影响。

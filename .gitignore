@@ -24,6 +24,20 @@ __pycache__/
 
 # Local delivery artifacts and Android module build output
 /dist/
-/app-rife/app/build/
+/apps/android/app/build/
 /app/app/build/
 /target/
+
+/apps/android/akdanmaku/build/
+
+/native/rust-core/target/
+
+# Local Android tool configuration and caches
+/apps/android/local.properties
+/apps/android/.gradle/
+/apps/android/.kotlin/
+
+# Third-party reference clones and model weights (not tracked)
+/references/
+/native/models/*.safetensors
+/native/models/*.graph.pb

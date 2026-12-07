@@ -4,7 +4,7 @@ local track_list = {{type='sub',id=1,['external-filename']='primary.srt'}}
 props.sid=1; props['secondary-sid']=false
 props['secondary-sub-ass-override']='strip'; props['secondary-sub-delay']=1
 props['secondary-sub-pos']=20; props['secondary-sub-visibility']=true
-local manifest = {revision=1,data_revision=1,data_path='data',ass_path='danmaku.ass',state='ready',count=3,
+local manifest = {revision=1,data_revision=1,data_path='data',ass_path='E:\\Rife\\danmaku.ass',state='ready',count=3,
  settings={enabled=true,fontSize=24,opacity=100,speed=1,delay=0}}
 local data={entries={{time=1,['end']=9},{time=1,['end']=5},{time=15,['end']=23}}}
 local poll, reloads, adds = nil, 0, 0
@@ -21,7 +21,7 @@ local mp={
  register_script_message=function() end,osd_message=function() end,
  commandv=function(cmd,id)
   commands[#commands+1]=cmd
-  if cmd=='sub-add' then adds=adds+1;track_list[2]={type='sub',id=adds+1,['external-filename']=id};props.sid=adds+1 end
+  if cmd=='sub-add' then adds=adds+1;track_list[2]={type='sub',id=adds+1,['external-filename']='e:/rife/danmaku.ass'};props.sid=adds+1 end
   if cmd=='sub-reload' then reloads=reloads+1 end
   if cmd=='sub-remove' then track_list[2]=nil end
   return true
@@ -40,7 +40,7 @@ assert(props['secondary-sid']==2)
 assert(props['secondary-sub-ass-override']=='no','do not strip ASS motion tags')
 assert(props['user-data/distildrba-danmaku'].active==2)
 assert(props['user-data/distildrba-danmaku'].fps==96)
-poll(); assert(reloads==0,'polling does not reload ASS')
+poll(); poll(); poll(); assert(adds==1,'normalized slash/case track path must not add duplicates'); assert(reloads==0,'polling does not reload ASS')
 clock=18;poll();assert(props['user-data/distildrba-danmaku'].active==1)
 clock=2;poll();assert(props['user-data/distildrba-danmaku'].active==2,'rewind/seek uses MPV clock')
 keys.d();assert(props['secondary-sid']==false)
@@ -55,4 +55,4 @@ assert(adds==2);assert(props['secondary-sid']==3,'track IDs change after replaci
 assert(props['user-data/distildrba-danmaku'].active==0)
 assert(props.sid==1)
 events['end-file']();assert(props['secondary-sid']==false)
-print('PASS: native ASS cadence, primary-subtitle preservation, toggle/restore, delay, seek and track reload')
+print('PASS: native ASS cadence, normalized track path/no duplicates, primary-subtitle preservation, toggle/restore, delay, seek and track reload')

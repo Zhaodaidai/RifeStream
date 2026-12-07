@@ -7,7 +7,7 @@ if [[ ${MSYSTEM:-} != UCRT64 ]]; then
 fi
 project=$(cygpath -u "${DISTILDRBA_NATIVE_PROJECT:?Missing project path}")
 work=$(cygpath -u "${DISTILDRBA_NATIVE_BUILD:?Missing local build path}")
-output="$project/runtime/mpv-native"
+output="$project/dist/rife-desktop/runtime/mpv-native"
 packages=(git mingw-w64-ucrt-x86_64-toolchain mingw-w64-ucrt-x86_64-meson
     mingw-w64-ucrt-x86_64-ninja mingw-w64-ucrt-x86_64-python
     mingw-w64-ucrt-x86_64-ffmpeg mingw-w64-ucrt-x86_64-libplacebo

@@ -8,12 +8,9 @@
 #include <cuda.h>
 #include <array>
 #include <cstdio>
-#include <filesystem>
-#include <fstream>
 #include <memory>
 #include <stdexcept>
 #include <string>
-#include <vector>
 
 namespace {
 void checked(cudaError_t result)
@@ -66,7 +63,6 @@ struct Backend {
     int width = 0, height = 0;
     bool scene = false;
     FrameCache cache;
-    int bound_window = -1;
 
     void initialize(const distildrba_cuda_config &config)
     {
@@ -92,16 +88,13 @@ struct Backend {
         if (!initLibNvInferPlugins(&logger, ""))
             throw std::runtime_error("TensorRT plugin initialization failed");
         startup.mark("tensorrt_plugins_init");
-        std::ifstream input(std::filesystem::u8path(config.engine), std::ios::binary);
-        if (!input)
-            throw std::runtime_error("Cannot open TensorRT engine");
-        std::vector<char> bytes((std::istreambuf_iterator<char>(input)), {});
+        EngineBytes bytes(config.engine);
         startup.mark("engine_file_read");
         runtime.reset(nvinfer1::createInferRuntime(logger));
         if (!runtime)
             throw std::runtime_error("TensorRT runtime creation failed");
         startup.mark("tensorrt_runtime_create");
-        engine.reset(runtime->deserializeCudaEngine(bytes.data(), bytes.size()));
+        engine.reset(runtime->deserializeCudaEngine(bytes.data, bytes.size));
         if (!engine)
             throw std::runtime_error("Cannot load TensorRT engine: " + logger.error);
         startup.mark("engine_deserialize");
@@ -171,46 +164,43 @@ struct Backend {
             output.bit_depth != request.frames[1].bit_depth ||
             !output.y || !output.uv || output.y_pitch < output.width * bytes || output.uv_pitch < output.width * bytes)
             throw std::runtime_error("Invalid NV12/P010 output frame");
-        prepare_frames(request);
-        const float *original = frames[cache.order[1]].data;
+        const auto plan = cache.plan(request);
+        prepare_frames(request, plan);
+        const float *original = frames[plan.order[1]].data;
         if (request.fraction == 0) {
             finish(original, original, output, false);
             return;
         }
-        bind_window(distildrba_window_offset(request.fraction));
-        kernels.fill(time.data, 1, distildrba_window_time(request.fraction), stream);
+        if (plan.rebind) bind_window(plan);
+        kernels.fill(time.data, 1, plan.timestep, stream);
         if (!execution->enqueueV3(stream))
             throw std::runtime_error("TensorRT inference failed: " + logger.error);
         finish(result.data, original, output, scene);
     }
 
-    void prepare_frames(const distildrba_cuda_request &request)
+    void prepare_frames(const distildrba_cuda_request &request, const RifeFramePlan &plan)
     {
-        if (cache.valid && cache.sequence == request.sequence)
+        if (!plan.prepare)
             return;
         checked(cudaEventRecord(decoded, decode_stream));
         checked(cudaStreamWaitEvent(stream, decoded, 0));
-        const int first = cache.advance(request);
-        for (int i = first; i < 4; ++i)
-            kernels.pack(request.frames[i], frames[cache.order[i]].data, width, height,
+        for (int i = plan.first; i < 4; ++i)
+            kernels.pack(request.frames[i], frames[plan.order[i]].data, width, height,
                          request.output.width, request.output.height, stream);
-        bound_window = -1;
         if (!scene)
             return;
         checked(cudaMemsetAsync(cut.data, 0, sizeof(float), stream));
-        kernels.difference(frames[cache.order[1]].data, frames[cache.order[2]].data,
+        kernels.difference(frames[plan.order[1]].data, frames[plan.order[2]].data,
                            cut.data, 3 * width * height, stream);
     }
 
-    void bind_window(int offset)
+    void bind_window(const RifeFramePlan &plan)
     {
-        if (bound_window == offset)
-            return;
-        if (!execution->setTensorAddress("prev", frames[cache.order[offset]].data) ||
-            !execution->setTensorAddress("center", frames[cache.order[offset + 1]].data) ||
-            !execution->setTensorAddress("next", frames[cache.order[offset + 2]].data))
+        const int offset = plan.window;
+        if (!execution->setTensorAddress("prev", frames[plan.order[offset]].data) ||
+            !execution->setTensorAddress("center", frames[plan.order[offset + 1]].data) ||
+            !execution->setTensorAddress("next", frames[plan.order[offset + 2]].data))
             throw std::runtime_error("Cannot bind DistilDRBA window");
-        bound_window = offset;
     }
 
     void finish(const float *data, const float *original,

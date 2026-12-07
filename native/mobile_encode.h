@@ -97,7 +97,7 @@ static bool distildrba_mobile_open(struct distildrba_mobile *m,
     m->codec->pix_fmt = AV_PIX_FMT_CUDA;
     m->codec->time_base = (AVRational){1, 1000000};
     m->codec->framerate = av_d2q(fmin(m->fps, image->nominal_fps > 0 ? image->nominal_fps : m->fps), 100000);
-    m->codec->bit_rate = 8000000;
+    m->codec->bit_rate = 50000000;
     m->codec->gop_size = m->fps * 2; m->codec->max_b_frames = 0;
     AVFrame *metadata = mp_image_to_av_frame(image);
     if (!metadata) return false;

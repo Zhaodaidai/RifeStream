@@ -6,6 +6,8 @@ local progress_path = os.getenv('DISTILDRBA_PROGRESS')
 local metadata = utils.parse_json(os.getenv('DISTILDRBA_PROGRESS_METADATA') or '{}') or {}
 local playing = false
 local last_saved
+local last_status
+local sample_performance = os.getenv('RIFE_PERFORMANCE_SAMPLE') == '1'
 local startup_ready = os.getenv('RIFE_STARTUP_READY')
 local startup_events = {}
 local startup_origin = startup_ready and mp.get_time() or nil
@@ -66,13 +68,13 @@ local function update()
     if playing and not mp.get_property_bool('seeking', false) then
         save_progress(position)
     end
-    write_json(path, {
+    local value = {
         session_id = session,
         position = position,
         duration = mp.get_property_number('duration'),
         paused = mp.get_property_bool('pause', false),
         hwdec = mp.get_property('hwdec-current'),
-        performance = os.getenv('RIFE_PERFORMANCE_SAMPLE') == '1' and {
+        performance = sample_performance and {
             decoder_drops = mp.get_property_number('decoder-frame-drop-count'),
             output_drops = mp.get_property_number('frame-drop-count'),
             avsync = mp.get_property_number('avsync'),
@@ -80,11 +82,26 @@ local function update()
             mistimed = mp.get_property_number('mistimed-frame-count'),
         } or nil,
         danmaku = mp.get_property_native('user-data/distildrba-danmaku'),
-        updated_at = os.time(),
-    })
+    }
+    -- Exclude the wall clock from identity: a paused, unchanged player writes nothing.
+    local signature = utils.format_json(value)
+    if signature ~= last_status then
+        value.updated_at = os.time()
+        if write_json(path, value) then last_status = signature end
+    end
 end
 
-mp.add_periodic_timer(0.5, update)
+local timer = mp.add_periodic_timer(0.5, update)
+local function sync_timer()
+    if playing and not mp.get_property_bool('pause', false) then timer:resume() else timer:kill() end
+end
+mp.register_script_message('rife-set-context', function(text)
+    local context = utils.parse_json(text)
+    if not context then return end
+    path, session, progress_path, metadata = context.status, context.session, context.progress, context.metadata or {}
+    last_saved = nil
+    last_status = nil
+end)
 mp.register_event('start-file', function() startup_mark('start_file') end)
 mp.register_event('video-reconfig', function() startup_mark('video_reconfig') end)
 mp.register_event('file-loaded', function()
@@ -100,13 +117,16 @@ mp.register_event('playback-restart', function()
     end
     playing = true
     update()
+    sync_timer()
 end)
 mp.register_event('end-file', function(event)
     if playing and event.reason == 'eof' then save_progress(last_saved or 0, true) end
     playing = false
+    timer:kill()
     last_saved = nil
 end)
-mp.observe_property('pause', 'bool', update)
+mp.observe_property('pause', 'bool', function() update(); sync_timer() end)
+mp.observe_property('user-data/distildrba-danmaku', 'native', update)
 mp.register_event('shutdown', function()
     if playing then save_progress(mp.get_property_number('time-pos')) end
     if path then

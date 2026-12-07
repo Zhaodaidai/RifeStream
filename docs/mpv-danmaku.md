@@ -1,3 +1,13 @@
+# PC / APP 独立弹幕层（2026-12-06）
+
+本地默认使用 Rust 子进程 `rife.exe --pc-danmaku`：通过 MPV IPC 观察真实播放时钟，在 MPV 拥有的透明、鼠标穿透窗口内使用 DirectComposition / Direct2D / DirectWrite 合成弹幕。DWM VSync 驱动滚动弹幕，不受视频源 FPS 或补帧倍数限制。普通源字幕和 uosc 继续由 MPV 渲染。当前没有把 libmpv 嵌入主程序，也没有更换视频渲染器。
+
+服务端 `user-data/danmaku-settings.json` 是两端唯一持久设置；同一个版本化 JSON 提供 settings、reference、timing、entries、source_comments。PC 读取会话控制文件，APP 通过专属协议下载相同数据。两端共用开关、透明度、字号、区域、速度、延迟；碰撞布局由服务端排布，APP 可按屏幕重新布局。PC 按 d 写带 session_id 的请求，由服务端保存并同步桌面 UI。过期会话不能覆盖设置。保留未排布的原始弹幕，调大区域后可以恢复先前因拥挤而省略的弹幕。
+
+PC 暂停/缓存/跳转时冻结或重定位源时钟；切集复用 MPV 和弹幕进程，只更换 context。暂停且画面不变时阻塞等待 Windows/IPC 事件，不设刷新定时器。字体纹理缓存限制 512 项 / 16 MiB；暖缓存帧只画 GPU 位图。创建 GPU 失败或 8 秒未启动时回退到下述 ASS 路径，正常字幕选择保持不变。独占全屏、HDR、跨不同刷新率显示器移动尚待实际设备验收。
+
+以下为保留的 ASS 故障回退与历史说明：
+
 # MPV 原生弹幕
 
 现有来源选择与解析保持不变：手动 Bilibili 分集来源 → 条目自带 olink → 保守自动匹配。
@@ -8,7 +18,7 @@
 参考 [Cryspia/mpv-dandanplay-danmaku](https://github.com/Cryspia/mpv-dandanplay-danmaku) 的原生 ASS 第二字幕轨方案。
 [uosc_danmaku](https://github.com/Tony15246/uosc_danmaku/blob/main/modules/render.lua) 使用按播放器时间更新的 OSD 叠加层；本项目最初的 30 Hz Lua 绘制已替换。
 
-Python 将既有规范化弹幕安排到防碰撞轨道，并生成带 `\move` / `\pos`、颜色和透明度的 ASS。
+Rust 将既有规范化弹幕安排到防碰撞轨道，并生成带 `\move` / `\pos`、颜色和透明度的 ASS。
 MPV/libass 随每个输出视频帧计算动画位置，直接交给原生视频输出合成。
 Lua 的 0.5 秒轮询只加载新来源、同步设置并报告状态，不绘制运动帧，因此不限制弹幕帧率。
 30 FPS 视频补帧 3 倍时弹幕随 90 FPS 视频更新；23.976 FPS 视频 4 倍时随约 95.904 FPS 视频更新。
@@ -26,7 +36,7 @@ Lua 的 0.5 秒轮询只加载新来源、同步设置并报告状态，不绘�
 - 「重新匹配 / 加载弹幕」可重试来源；过期请求不能覆盖已更换的条目。
 - 原浏览器 `rife.danmaku` 偏好仅在服务端尚未配置时迁移一次，不覆盖已保存设置。
 
-设置保存在 `var/danmaku-settings.json`。网络/解析错误仅反馈弹幕状态，不污染视频播放错误。
+设置保存在 `user-data/danmaku-settings.json`。网络/解析错误仅反馈弹幕状态，不污染视频播放错误。
 图片表情转为 alt 文本或方框占位；远程 HTML、ASS 控制标签不会被执行。
 
 ## 本机验证（2026-11-18）

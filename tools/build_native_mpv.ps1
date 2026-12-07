@@ -7,7 +7,8 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $Root = Split-Path -Parent $PSScriptRoot
-$Output = Join-Path $Root 'runtime\mpv-native'
+. "$PSScriptRoot\toolchain_env.ps1"
+$Output = Join-Path $Root 'dist\rife-desktop\runtime\mpv-native'
 if (-not $Cuda -or -not (Test-Path "$Cuda\include\cuda_runtime_api.h")) {
     throw 'Pass CUDA 12 development headers/import libraries with -Cuda or CUDA_PATH. NVRTC compiles kernels at runtime; nvcc is not required.'
 }
@@ -22,7 +23,10 @@ if ($BuildRoot.StartsWith('\\')) {
 }
 New-Item -ItemType Directory -Force -Path $BuildRoot, $Output | Out-Null
 New-Item -ItemType Directory -Force -Path "$BuildRoot\native-source" | Out-Null
-Copy-Item "$Root\native\*" "$BuildRoot\native-source" -Recurse -Force
+Copy-Item "$Root\native\*" "$BuildRoot\native-source" -Recurse -Force -Exclude 'rust-core'
+$CoreSource = "$BuildRoot\native-source\rust-core"
+New-Item -ItemType Directory -Force -Path $CoreSource | Out-Null
+Copy-Item "$Root\native\rust-core\Cargo.toml", "$Root\native\rust-core\Cargo.lock", "$Root\native\rust-core\src" $CoreSource -Recurse -Force
 & cmake --fresh -S "$BuildRoot\native-source" -B "$BuildRoot\cuda-build" -G 'Visual Studio 17 2022' -A x64 `
     "-DTENSORRT_ROOT=$TensorRT" "-DCUDA_ROOT=$Cuda"
 if ($LASTEXITCODE -ne 0) { throw 'CUDA/TensorRT CMake configure failed. Install VS 2022 Desktop development with C++.' }

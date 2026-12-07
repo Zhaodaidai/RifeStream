@@ -1,33 +1,43 @@
 #pragma once
 #include "distildrba_cuda.h"
-#include <array>
-#include <algorithm>
+#include <stdexcept>
 
-// Own no GPU memory: rotate only indices into the four fixed allocations.
-struct FrameCache {
-    std::array<int, 4> order{0, 1, 2, 3};
-    std::array<distildrba_cuda_frame, 4> previous{};
-    uint64_t sequence = UINT64_MAX;
-    bool valid = false;
-
-    static bool same(const distildrba_cuda_frame &a, const distildrba_cuda_frame &b)
-    {
-        return a.y == b.y && a.uv == b.uv && a.y_pitch == b.y_pitch &&
-            a.uv_pitch == b.uv_pitch && a.width == b.width && a.height == b.height &&
-            a.full_range == b.full_range && a.matrix == b.matrix && a.bit_depth == b.bit_depth;
+// Policy/state live in Rust. Only descriptors and four allocation indices cross the ABI.
+struct RifeFramePlan { int order[4]; int first, prepare, rebind, window; float timestep; };
+static_assert(sizeof(RifeFramePlan) == 36);
+static_assert(sizeof(distildrba_cuda_frame) == 48);
+extern "C" {
+void *rife_core_create();
+int rife_core_plan(void *, uint64_t, const distildrba_cuda_frame *, float, RifeFramePlan *);
+void rife_core_destroy(void *);
+}
+class FrameCache {
+    void *handle = rife_core_create();
+public:
+    FrameCache() = default;
+    FrameCache(const FrameCache &) = delete;
+    ~FrameCache() { rife_core_destroy(handle); }
+    RifeFramePlan plan(const distildrba_cuda_request &request) {
+        RifeFramePlan result{};
+        if (rife_core_plan(handle, request.sequence, request.frames, request.fraction, &result))
+            throw std::runtime_error("Invalid Rust frame plan");
+        return result;
     }
+};
 
-    // MPV skips a sequence number on reset, including seeks with recycled surfaces.
-    int advance(const distildrba_cuda_request &request)
-    {
-        bool reuse = valid && sequence != UINT64_MAX && request.sequence == sequence + 1;
-        for (int i = 0; i < 3 && reuse; ++i)
-            reuse = same(previous[i + 1], request.frames[i]);
-        if (reuse)
-            std::rotate(order.begin(), order.begin() + 1, order.end());
-        std::copy_n(request.frames, 4, previous.begin());
-        sequence = request.sequence;
-        valid = true;
-        return reuse ? 3 : 0;
+extern "C" {
+void *rife_engine_read(const char *, const unsigned char **, size_t *);
+void rife_engine_destroy(void *);
+}
+class EngineBytes {
+    void *handle;
+public:
+    const unsigned char *data = nullptr;
+    size_t size = 0;
+    explicit EngineBytes(const char *path) : handle(nullptr) {
+        handle = rife_engine_read(path, &data, &size);
+        if (!handle) throw std::runtime_error("Cannot read TensorRT engine");
     }
+    EngineBytes(const EngineBytes &) = delete;
+    ~EngineBytes() { rife_engine_destroy(handle); }
 };
