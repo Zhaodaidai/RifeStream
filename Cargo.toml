@@ -1,7 +1,6 @@
 [workspace]
 members = ["apps/desktop"]
 default-members = ["apps/desktop"]
-exclude = ["native/rust-core"]
 resolver = "3"
 
 [profile.release]

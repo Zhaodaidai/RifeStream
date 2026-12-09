@@ -155,6 +155,9 @@ pub fn save_config(root: &Path, v: Value) -> Result<Value> {
     Ok(v)
 }
 pub fn resolve(root: &Path, source: &str) -> Result<Resolved> {
+    if crate::sources::provider(source).is_some() {
+        return crate::sources::resolve(root, source);
+    }
     if !official(source) {
         return Ok(Resolved {
             video: source.into(),

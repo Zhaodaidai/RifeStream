@@ -1,25 +1,25 @@
-#ifndef DISTILDRBA_MOBILE_ENCODE_H
-#define DISTILDRBA_MOBILE_ENCODE_H
+#ifndef RIFE_MOBILE_ENCODE_H
+#define RIFE_MOBILE_ENCODE_H
 /* Experimental video-only GPU branch. No second decoder and no CPU pixel pipe. */
 #ifdef NATIVE_FILTER_STUBS_H
-struct distildrba_mobile { uint64_t encoded, packets, limited; bool failed; };
-static struct distildrba_mobile *distildrba_mobile_create(const char *path, int fps, struct mp_filter *filter) { return NULL; }
-static bool distildrba_mobile_consume(void *ctx, const struct distildrba_frame_packet *p) { return false; }
-static void distildrba_mobile_destroy(struct distildrba_mobile **ctx) {}
-static void distildrba_mobile_close(struct distildrba_mobile *ctx) {}
+struct rife_mobile { uint64_t encoded, packets, limited; bool failed; };
+static struct rife_mobile *rife_mobile_create(const char *path, int fps, struct mp_filter *filter) { return NULL; }
+static bool rife_mobile_consume(void *ctx, const struct rife_frame_packet *p) { return false; }
+static void rife_mobile_destroy(struct rife_mobile **ctx) {}
+static void rife_mobile_close(struct rife_mobile *ctx) {}
 #else
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
 #include <libavutil/opt.h>
 #include <libavutil/mem.h>
 
-struct distildrba_mobile {
+struct rife_mobile {
     char *base;
     struct mp_filter *filter;
     int fps;
     uint64_t epoch, encoded, packets, limited;
     bool active, failed, header, transport;
-    double origin, next_pts, start_pts, end_pts;
+    double origin, start_pts, end_pts;
     int64_t last_pts;
     HMODULE driver;
     tcuCtxPushCurrent_v2 *push;
@@ -33,13 +33,13 @@ struct distildrba_mobile {
     FILE *file;
 };
 
-static int distildrba_mobile_write(void *opaque, const uint8_t *data, int size)
+static int rife_mobile_write(void *opaque, const uint8_t *data, int size)
 {
-    struct distildrba_mobile *m = opaque;
+    struct rife_mobile *m = opaque;
     return fwrite(data, 1, size, m->file) == (size_t)size ? size : AVERROR(EIO);
 }
 
-static bool distildrba_mobile_packets(struct distildrba_mobile *m)
+static bool rife_mobile_packets(struct rife_mobile *m)
 {
     AVPacket *packet = av_packet_alloc();
     if (!packet) return false;
@@ -58,12 +58,12 @@ static bool distildrba_mobile_packets(struct distildrba_mobile *m)
     return result == AVERROR(EAGAIN) || result == AVERROR_EOF;
 }
 
-static void distildrba_mobile_close(struct distildrba_mobile *m)
+static void rife_mobile_close(struct rife_mobile *m)
 {
     if (m->header && m->codec) {
         int sent = avcodec_send_frame(m->codec, NULL);
         if (sent < 0 && sent != AVERROR_EOF) m->failed = true;
-        if (!distildrba_mobile_packets(m)) m->failed = true;
+        if (!rife_mobile_packets(m)) m->failed = true;
         if (av_write_trailer(m->mux) < 0) m->failed = true;
     }
     m->header = false;
@@ -76,8 +76,8 @@ static void distildrba_mobile_close(struct distildrba_mobile *m)
     m->file = NULL; m->active = false;
 }
 
-static bool distildrba_mobile_open(struct distildrba_mobile *m,
-                                   const struct distildrba_frame_packet *p)
+static bool rife_mobile_open(struct rife_mobile *m,
+                                   const struct rife_frame_packet *p)
 {
     struct mp_image *image = p->frame_ref;
     AVHWFramesContext *input = (void *)image->hwctx->data;
@@ -139,39 +139,38 @@ static bool distildrba_mobile_open(struct distildrba_mobile *m,
     if (!m->file) return false;
     unsigned char *buffer = av_malloc(32768);
     if (!buffer) return false;
-    m->io = avio_alloc_context(buffer, 32768, 1, m, NULL, distildrba_mobile_write, NULL);
+    m->io = avio_alloc_context(buffer, 32768, 1, m, NULL, rife_mobile_write, NULL);
     if (!m->io) { av_free(buffer); return false; }
     m->io->seekable = 0; m->mux->pb = m->io; m->mux->flags |= AVFMT_FLAG_CUSTOM_IO;
     }
     if (avformat_write_header(m->mux, NULL) < 0) return false;
     m->header = true; m->active = true; m->epoch = p->epoch;
-    m->origin = p->pts; m->next_pts = p->pts; m->last_pts = -1;
+    m->origin = p->pts; m->last_pts = -1;
     return true;
 }
 
-static bool distildrba_mobile_fail(struct distildrba_mobile *m)
+static bool rife_mobile_fail(struct rife_mobile *m)
 {
     m->failed = true;
     MP_ERR(m->filter, "mobile-video failed (encoder, output path or GPU copy); local output continues.\n");
-    distildrba_mobile_close(m);
+    rife_mobile_close(m);
     return false;
 }
 
-static bool distildrba_mobile_consume(void *opaque, const struct distildrba_frame_packet *p)
+static bool rife_mobile_consume(void *opaque, const struct rife_frame_packet *p)
 {
-    struct distildrba_mobile *m = opaque;
+    struct rife_mobile *m = opaque;
     if (m->failed) return false;
-    if (!isfinite(p->pts)) return distildrba_mobile_fail(m);
+    if (!isfinite(p->pts)) return rife_mobile_fail(m);
     if (m->transport && (p->pts + 0.000001 < m->start_pts || (m->end_pts > m->start_pts && p->pts >= m->end_pts - 0.000001))) { ++m->limited; return true; }
     if (m->active && m->epoch != p->epoch) {
-        if (m->transport) return distildrba_mobile_fail(m);
-        distildrba_mobile_close(m);
+        if (m->transport) return rife_mobile_fail(m);
+        rife_mobile_close(m);
     }
     if (m->failed) return false;
-    if (!m->active && !distildrba_mobile_open(m, p)) { return distildrba_mobile_fail(m); }
-    if (p->pts + 0.000001 < m->next_pts) { ++m->limited; return true; }
+    if (!m->active && !rife_mobile_open(m, p)) { return rife_mobile_fail(m); }
     AVFrame *frame = av_frame_alloc();
-    if (!frame) { return distildrba_mobile_fail(m); }
+    if (!frame) { return rife_mobile_fail(m); }
     bool ok = av_hwframe_get_buffer(m->pool, frame, 0) >= 0;
     CUcontext context;
     if (ok) {
@@ -195,25 +194,24 @@ static bool distildrba_mobile_consume(void *opaque, const struct distildrba_fram
     int64_t pts = llround((p->pts - m->origin) * 1000000);
     if (pts <= m->last_pts) ok = false;
     frame->pts = pts;
-    frame->duration = llround(fmax(p->duration, 1.0 / m->fps) * 1000000);
+    frame->duration = llround(p->duration * 1000000);
     frame->color_range = m->codec->color_range; frame->colorspace = m->codec->colorspace;
     frame->color_primaries = m->codec->color_primaries; frame->color_trc = m->codec->color_trc;
-    if (ok) ok = avcodec_send_frame(m->codec, frame) >= 0 && distildrba_mobile_packets(m);
+    if (ok) ok = avcodec_send_frame(m->codec, frame) >= 0 && rife_mobile_packets(m);
     av_frame_free(&frame);
-    if (!ok) { return distildrba_mobile_fail(m); }
+    if (!ok) { return rife_mobile_fail(m); }
     m->last_pts = pts; ++m->encoded;
-    do { m->next_pts += 1.0 / m->fps; } while (m->next_pts <= p->pts + 0.000001);
     return true;
 }
 
-static struct distildrba_mobile *distildrba_mobile_create(const char *path, int fps, struct mp_filter *filter)
+static struct rife_mobile *rife_mobile_create(const char *path, int fps, struct mp_filter *filter)
 {
-    if (!path || !path[0] || fps < 24 || fps > 240) return NULL;
-    struct distildrba_mobile *m = calloc(1, sizeof(*m));
+    if (!path || !path[0] || fps < 1 || fps > 1000) return NULL;
+    struct rife_mobile *m = calloc(1, sizeof(*m));
     if (!m) return NULL;
     m->base = strdup(path); m->transport = strncmp(path, "tcp://127.0.0.1:", 16) == 0; m->fps = fps; m->filter = filter;
-    const char *start = getenv("DISTILDRBA_MOBILE_START");
-    const char *end = getenv("DISTILDRBA_MOBILE_END");
+    const char *start = getenv("RIFE_MOBILE_START");
+    const char *end = getenv("RIFE_MOBILE_END");
     m->start_pts = start ? strtod(start, NULL) : 0;
     m->end_pts = end ? strtod(end, NULL) : 0;
     if (!isfinite(m->start_pts) || !isfinite(m->end_pts)) { free(m->base); free(m); return NULL; }
@@ -231,11 +229,11 @@ static struct distildrba_mobile *distildrba_mobile_create(const char *path, int 
     return m;
 }
 
-static void distildrba_mobile_destroy(struct distildrba_mobile **owner)
+static void rife_mobile_destroy(struct rife_mobile **owner)
 {
-    struct distildrba_mobile *m = *owner;
+    struct rife_mobile *m = *owner;
     if (!m) return;
-    distildrba_mobile_close(m);
+    rife_mobile_close(m);
     if (m->driver) FreeLibrary(m->driver);
     free(m->base); free(m); *owner = NULL;
 }

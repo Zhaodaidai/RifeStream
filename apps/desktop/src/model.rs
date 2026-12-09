@@ -13,8 +13,8 @@ pub struct Settings {
     pub skip_outro: bool,
     pub model: String,
     pub scale_1080p: bool,
-    pub local_target_fps: u32,
-    pub mobile_target_fps: u32,
+    pub max_source_fps: u32,
+    pub interpolation: String,
     pub mobile_audio_output: String,
 }
 impl Default for Settings {
@@ -25,10 +25,10 @@ impl Default for Settings {
             outro: 0.,
             skip_intro: false,
             skip_outro: false,
-            model: "distildrba-v2-lite".into(),
+            model: "rife-v4.25".into(),
             scale_1080p: false,
-            local_target_fps: 130,
-            mobile_target_fps: 70,
+            max_source_fps: 30,
+            interpolation: "2.5x".into(),
             mobile_audio_output: "app".into(),
         }
     }
@@ -41,13 +41,14 @@ impl Settings {
         if !["app", "server"].contains(&self.mobile_audio_output.as_str()) {
             bail!("Choose APP or server audio output");
         }
-        if self.model != "distildrba-v2-lite" {
+        if !["rife-v4.25", "rife-v4.22-lite"].contains(&self.model.as_str()) {
             bail!("Unsupported interpolation model");
         }
-        for fps in [self.local_target_fps, self.mobile_target_fps] {
-            if !(24..=240).contains(&fps) {
-                bail!("Target FPS must be 24..240");
-            }
+        if !(1..=240).contains(&self.max_source_fps) {
+            bail!("Source FPS threshold must be 1..240");
+        }
+        if !["2x", "2.5x", "3x", "3.5x", "4x"].contains(&self.interpolation.as_str()) {
+            bail!("Choose 2x, 2.5x, 3x, 3.5x or 4x interpolation");
         }
         if !self.intro.is_finite() || !self.outro.is_finite() || self.intro < 0. || self.outro < 0.
         {
@@ -172,6 +173,10 @@ impl Playlist {
             return Ok(Self::default());
         }
         let mut p: Self = serde_json::from_slice(&fs::read(path)?)?;
+        // Upgrade the retired backend setting while preserving all playback preferences.
+        if p.settings.model == "distildrba-v2-lite" {
+            p.settings.model = "rife-v4.25".into();
+        }
         p.settings.validate()?;
         if !p.items.iter().any(|i| Some(&i.id) == p.current_id.as_ref()) {
             p.current_id = p.items.first().map(|i| i.id.clone());
@@ -216,11 +221,22 @@ pub fn progress_path(root: &Path, id: &str) -> std::path::PathBuf {
     root.join("user-data/playback-progress")
         .join(format!("{:x}.json", Sha256::digest(id.as_bytes())))
 }
-pub fn factor(rate: f64, target: u32) -> Result<u32> {
-    if !rate.is_finite() || rate <= 0. || !(24..=240).contains(&target) {
-        bail!("Invalid frame rate");
+pub fn ratio(rate: f64, settings: &Settings) -> Result<(u32, u32)> {
+    settings.validate()?;
+    if !rate.is_finite() || rate <= 0. {
+        bail!("Invalid source FPS");
     }
-    Ok(((f64::from(target) / rate + 1e-9).floor() as u32).clamp(2, 12))
+    if rate > f64::from(settings.max_source_fps) + 1e-6 {
+        return Ok((1, 1));
+    }
+    Ok(match settings.interpolation.as_str() {
+        "2x" => (2, 1),
+        "2.5x" => (5, 2),
+        "3x" => (3, 1),
+        "3.5x" => (7, 2),
+        "4x" => (4, 1),
+        _ => unreachable!(),
+    })
 }
 pub fn session_id_valid(id: &str) -> bool {
     id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())
@@ -250,7 +266,9 @@ mod tests {
     #[test]
     fn defaults_and_exclusive_outputs() {
         let s = Settings::default();
-        assert_eq!((s.local_target_fps, s.mobile_target_fps), (130, 70));
+        assert_eq!(s.max_source_fps, 30);
+        assert_eq!(s.interpolation, "2.5x");
+        assert_eq!(s.model, "rife-v4.25");
         assert!(s.patch(serde_json::json!({"output":"both"})).is_err());
         assert_eq!(s.mobile_audio_output, "app");
         let old_settings: Settings =
@@ -266,10 +284,45 @@ mod tests {
         );
     }
     #[test]
+    fn migrates_legacy_playlist_and_serializes_shared_policy() {
+        let path = std::env::temp_dir().join(format!("rife-migrate-{}.json", uuid::Uuid::new_v4()));
+        fs::write(&path, r#"{"settings":{"model":"distildrba-v2-lite","local_target_fps":130,"mobile_target_fps":70,"mobile_audio_output":"server"}}"#).unwrap();
+        let loaded = Playlist::load(&path).unwrap();
+        assert_eq!(loaded.settings.model, "rife-v4.25");
+        assert_eq!(loaded.settings.interpolation, "2.5x");
+        assert_eq!(loaded.settings.max_source_fps, 30);
+        assert_eq!(loaded.settings.mobile_audio_output, "server");
+        let output = serde_json::to_value(&loaded.settings).unwrap();
+        assert!(output.get("local_target_fps").is_none());
+        assert!(output.get("mobile_target_fps").is_none());
+        fs::remove_file(path).unwrap();
+    }
+    #[test]
     fn rates_match_native_contract() {
-        assert_eq!(factor(24000. / 1001., 130).unwrap(), 5);
-        assert_eq!(factor(24000. / 1001., 70).unwrap(), 2);
-        assert!(factor(0., 130).is_err());
+        let mut s = Settings::default();
+        assert_eq!(ratio(24000. / 1001., &s).unwrap(), (5, 2));
+        assert_eq!(ratio(30., &s).unwrap(), (5, 2));
+        assert_eq!(ratio(30.01, &s).unwrap(), (1, 1));
+        assert_eq!(ratio(60., &s).unwrap(), (1, 1));
+        s.interpolation = "4x".into();
+        assert_eq!(ratio(24., &s).unwrap(), (4, 1));
+        s.interpolation = "2x".into();
+        assert_eq!(ratio(24., &s).unwrap(), (2, 1));
+        assert!(ratio(0., &s).is_err());
+        for (mode, expected) in [("3x", (3, 1)), ("3.5x", (7, 2))] {
+            let patched = s.patch(serde_json::json!({"interpolation":mode})).unwrap();
+            assert_eq!(ratio(24., &patched).unwrap(), expected);
+            assert_eq!(ratio(30., &patched).unwrap(), expected);
+            assert_eq!(ratio(60., &patched).unwrap(), (1, 1));
+            let restored: Settings =
+                serde_json::from_value(serde_json::to_value(&patched).unwrap()).unwrap();
+            assert_eq!(restored, patched);
+        }
+        assert!(s.patch(serde_json::json!({"interpolation":"5x"})).is_err());
+        assert!(s.patch(serde_json::json!({"max_source_fps":0})).is_err());
+        for name in ["rife-v4.25", "rife-v4.22-lite"] {
+            assert!(s.patch(serde_json::json!({"model":name})).is_ok());
+        }
     }
     #[test]
     fn session_path_validation() {

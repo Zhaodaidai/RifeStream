@@ -14,9 +14,9 @@ See [LGPL-2.1](COPYING.LGPLv2.1) for the upstream license.
 `mpv/thumbfast/thumbfast.lua`: https://github.com/po5/thumbfast
 Pinned commit: `0f711de3138c9bd6718209d819ac54022c23ded2`.
 Mozilla Public License 2.0; license included in `mpv/thumbfast/LICENSE`.
-Local changes: select the pipeline MPV through `DISTILDRBA_THUMBFAST_MPV`,
+Local changes: select the pipeline MPV through `RIFE_THUMBFAST_MPV`,
 and forward HTTP headers, user agent, referrer, proxy and cookie options to the helper.
-The helper runs without project scripts or the DistilDRBA filter.
+The helper runs without project scripts or the RIFE filter.
 For HLS, the helper disables persistent segment connections and allows a 4 MiB
 demuxer buffer for UHD keyframes; other sources keep upstream buffer defaults.
 HLS previews seek without extra demuxer preroll to avoid decoding earlier
@@ -40,3 +40,11 @@ Only isIntact=1 entries are included, with preview titles filtered out.
 
 Youku catalogs are read from the official search and playback pages'
 __INITIAL_DATA__ JSON. Episode rows must carry episodeInfo.isZp=true.
+
+# Native CUDA RIFE
+
+Uses the same animejanai-inference C ABI and CUDA-native model path as Frelio. Header pinned to v0.33.0 / 5d2aa649052439d988306e0d94e768cfe5fbc116. Runtime and FP16 ONNX models imported from the user-provided Frelio distribution. Its aji_trt.dll imports nvinfer_11.dll and cudart64_13.dll even in native mode; these load dependencies are retained. Cached-only policy 2 forbids engine builds/fallback; startup requires the selected model’s Native kernels log entry.
+
+# MPV danmaku renderer references (2026-12-08)
+
+Inspected uosc_danmaku modules/render.lua at 74ade6cbed91bd58aee219010ded9d96598262cf (source-time positioning, active-window binary search, pause stops updates), and mpv-dandanplay-danmaku at 061eab3f8ea8df5b5bcf3198b45b6cda24a253cd (separate secondary ASS overlay). The local DirectWrite/Direct2D phase cache is an independent implementation; no upstream source was copied. The standalone DWM pacing and source clock remain separate from CUDA RIFE inference.

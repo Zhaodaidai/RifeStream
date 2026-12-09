@@ -4,7 +4,17 @@
 
 服务端 `user-data/danmaku-settings.json` 是两端唯一持久设置；同一个版本化 JSON 提供 settings、reference、timing、entries、source_comments。PC 读取会话控制文件，APP 通过专属协议下载相同数据。两端共用开关、透明度、字号、区域、速度、延迟；碰撞布局由服务端排布，APP 可按屏幕重新布局。PC 按 d 写带 session_id 的请求，由服务端保存并同步桌面 UI。过期会话不能覆盖设置。保留未排布的原始弹幕，调大区域后可以恢复先前因拥挤而省略的弹幕。
 
-PC 暂停/缓存/跳转时冻结或重定位源时钟；切集复用 MPV 和弹幕进程，只更换 context。暂停且画面不变时阻塞等待 Windows/IPC 事件，不设刷新定时器。字体纹理缓存限制 512 项 / 16 MiB；暖缓存帧只画 GPU 位图。创建 GPU 失败或 8 秒未启动时回退到下述 ASS 路径，正常字幕选择保持不变。独占全屏、HDR、跨不同刷新率显示器移动尚待实际设备验收。
+PC 暂停/缓存/跳转时冻结或重定位源时钟；切集复用 MPV 和弹幕进程，只更换 context。暂停且画面不变时阻塞等待 Windows/IPC 事件，不设刷新定时器。透明度为零时隐藏覆盖层并停止绘制。
+
+2026-12-08 清晰度修复：先按实际窗口物理像素绘制 DirectWrite 字形，缓存四分之一像素的横向相位，用整数像素 1:1 贴图取代对旧抗锯齿位图的二次线性过滤。高分辨率/高密度时自动使用半像素相位，保持连续滚动，不退化成整像素跳动。字图显存限制 64 MiB / 1024 张，布局限制 2048 项；可见弹幕不参与缓存淘汰，超预算使用预先记录的 GPU 字形命令，避免反复创建纹理。缓存只在字体实际像素尺寸或数据版本改变时重建；移动窗口或单独改变黑边不清空字图。诊断状态增加 cache_bytes、rasterizations、cache_hits、vector_fallbacks、subpixel_phases。
+
+参考 [uosc_danmaku render.lua](https://github.com/Tony15246/uosc_danmaku/blob/74ade6cbed91bd58aee219010ded9d96598262cf/modules/render.lua) 的播放器源时间定位、二分活动窗口与暂停停止更新；对照 [mpv-dandanplay-danmaku](https://github.com/Cryspia/mpv-dandanplay-danmaku/tree/061eab3f8ea8df5b5bcf3198b45b6cda24a253cd) 的独立 ASS 叠加思路。本项目继续使用独立 DWM 覆盖层，使运动刷新不依赖视频帧率；未复制上述项目代码。GPU 创建失败仍回退至 ASS，ASS 路径的运动刷新取决于视频输出帧率，不宣称该故障回退也独立于补帧。
+
+本机 RTX 3080 Ti：正常字号下四种子像素截图与直接 DirectWrite 绘制参考逐像素相同。40 条 / 4K 的四轮交替对照，热缓存 draw+Present 提交中位数约 0.98→0.49 ms/帧；这是提交墙钟耗时，不是 GPU 执行时间。字图约 41 MiB，连续 600 帧没有重栅格化；1080p 200 条约 55 MiB、约 0.33 ms/帧。更极端的 4K 200 条会走命令回放并明显增加绘制负载，64 MiB 仅约束字图纹理，不承诺任何密度下都跑满屏幕刷新率。
+
+真实 MPV 24 FPS 输入补至约 48 / 96 FPS 时，独立弹幕均约 239–240 Hz；暂停一秒无重绘，短采样 CPU 增量为 0 ms；透明度零停止绘制，seek/恢复正常。该结果来自短时固定夹具，不代表所有显示器、字体、密度或 HDR 的验收。实际滚动仍与视频争用 GPU，结构隔离不等于零资源竞争。
+
+证据沿用四角色事务 E:/rife-revisions/native-rife-20261208-093038，新增 danmaku-pixel-quality.json、danmaku-paired-performance.json、danmaku-delivered-results.json 与对照 PNG。
 
 以下为保留的 ASS 故障回退与历史说明：
 

@@ -33,10 +33,78 @@ pub struct Controller {
     mobile_progress: Mutex<Option<MobileProgress>>,
     native_status: Mutex<Option<NativeStatus>>,
     danmaku_generation: Arc<AtomicU64>,
+    preload: Mutex<NextPreload>,
 }
 impl Drop for Controller {
     fn drop(&mut self) {
         self.danmaku_generation.fetch_add(1, Ordering::Relaxed);
+        if let Some(job) = self.preload.get_mut().unwrap().job.take() {
+            if let Some(ticket) = job.ticket {
+                ticket.cancel();
+            }
+        }
+    }
+}
+#[derive(Default)]
+struct NextPreload {
+    revision: u64,
+    job: Option<PreloadJob>,
+    active: Option<crate::sources::Preloaded>,
+    hits: u64,
+}
+struct PreloadJob {
+    revision: u64,
+    owner: String,
+    item: Item,
+    ticket: Option<crate::sources::PreloadTicket>,
+    ready: Option<PreparedNext>,
+    loading: bool,
+    retry_at: std::time::Instant,
+    error: Option<String>,
+}
+struct PreparedNext {
+    media: Media,
+    plan: crate::sources::Preloaded,
+}
+fn preload_due(position: f64, duration: f64, paused: bool, buffering: bool) -> bool {
+    position.is_finite()
+        && duration.is_finite()
+        && duration > 0.
+        && position >= 2.
+        && position < duration
+        && !paused
+        && !buffering
+        && (position >= duration / 2. || duration - position <= 45.)
+}
+impl NextPreload {
+    fn clear_job(&mut self) {
+        self.revision += 1;
+        if let Some(job) = self.job.take() {
+            if let Some(ticket) = job.ticket {
+                ticket.cancel();
+            }
+        }
+    }
+    fn take(&mut self, item: &Item) -> Option<PreparedNext> {
+        let ready = self
+            .job
+            .as_mut()
+            .filter(|job| job.item.id == item.id && job.item.source == item.source)
+            .and_then(|job| job.ready.take())
+            .filter(|ready| std::time::Instant::now() < ready.plan.expires);
+        self.clear_job();
+        if ready.is_some() {
+            self.hits += 1;
+        }
+        ready
+    }
+    fn status(&self) -> Value {
+        match &self.job {
+            Some(job) => {
+                json!({"item_id":job.item.id,"title":job.item.title,"phase":if job.loading {"loading"} else if job.ready.as_ref().is_some_and(|r|std::time::Instant::now()<r.plan.expires){"ready"}else if job.error.is_some(){"failed"}else{"waiting"},"prefetched_bytes":job.ready.as_ref().map_or(0,|r|r.plan.prefetched_bytes),"reused":self.hits})
+            }
+            None => json!({"phase":"idle","reused":self.hits}),
+        }
     }
 }
 #[derive(Clone, PartialEq)]
@@ -125,6 +193,7 @@ impl Controller {
             mobile_progress: Mutex::new(None),
             native_status: Mutex::new(None),
             danmaku_generation: Arc::new(AtomicU64::new(0)),
+            preload: Mutex::new(NextPreload::default()),
         })
     }
     fn persist(&self, s: &State) -> Result<()> {
@@ -172,10 +241,49 @@ impl Controller {
     }
     pub fn settings(&self, patch: Value) -> Result<Settings> {
         let _guard = self.control.lock().unwrap();
-        let mut s = self.state.lock().unwrap();
-        s.playlist.settings = s.playlist.settings.patch(patch)?;
-        self.persist(&s)?;
-        Ok(s.playlist.settings.clone())
+        let (settings, output_changed) = {
+            let mut s = self.state.lock().unwrap();
+            let previous = s.playlist.settings.output.clone();
+            s.playlist.settings = s.playlist.settings.patch(patch)?;
+            self.persist(&s)?;
+            (
+                s.playlist.settings.clone(),
+                previous != s.playlist.settings.output,
+            )
+        };
+        if output_changed {
+            let handoff = {
+                let s = self.state.lock().unwrap();
+                if s.session.is_some()
+                    && s.active_output != settings.output
+                    && matches!(s.phase.as_str(), "ready" | "preparing" | "finished")
+                {
+                    s.playlist
+                        .current()
+                        .cloned()
+                        .zip(s.media.clone())
+                        .map(|(item, media)| (item, media, s.active_output == "mpv"))
+                } else {
+                    None
+                }
+            };
+            if let Some((item, media, was_local)) = handoff {
+                // An already closed local player must stay idle. A finished mobile
+                // encoder may still have buffered media playing on the phone.
+                let local_alive = {
+                    let mut running = self.running.lock().unwrap();
+                    match running.as_mut() {
+                        Some(p) if p.local_control.is_some() => p.player.try_wait()?.is_none(),
+                        _ => !was_local,
+                    }
+                };
+                if local_alive {
+                    let position = self.snapshot()["position"].as_f64().unwrap_or(0.);
+                    self.start_locked(item, settings.clone(), position, Some(media))?;
+                }
+            }
+        }
+        Ok(settings)
     }
     pub fn add_catalog(&self, rows: &[Value]) -> Result<()> {
         let mut metadata = Vec::new();
@@ -203,6 +311,65 @@ impl Controller {
         }
         self.persist(&state)
     }
+    // Build the entire series in source order, so both APP and MPV use the same next/previous queue.
+    fn queue_catalog_locked(&self, rows: &[Value], index: usize) -> Result<Item> {
+        if index >= rows.len() {
+            bail!("所选分集不存在");
+        }
+        let mut state = self.state.lock().unwrap();
+        let mut items = Vec::with_capacity(rows.len());
+        let mut seen = std::collections::HashSet::new();
+        let mut selected = None;
+        for (position, row) in rows.iter().enumerate() {
+            let source = row["url"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .context("分集缺少播放地址")?
+                .trim();
+            let existing = items
+                .iter()
+                .find(|i: &&Item| i.source == source)
+                .or_else(|| state.playlist.items.iter().find(|i| i.source == source));
+            let mut item = match existing {
+                Some(item) => item.clone(),
+                None => Item::new(source.into(), row["title"].as_str().map(str::to_owned))?,
+            };
+            if let Some(title) = row["title"].as_str().filter(|s| !s.trim().is_empty()) {
+                item.title = title.into();
+            }
+            if row["online_work"].is_object() {
+                item.online_work = Some(row["online_work"].clone());
+            }
+            if position == index {
+                selected = Some(item.clone());
+            }
+            if seen.insert(source.to_owned()) {
+                items.push(item);
+            }
+        }
+        let selected = selected.context("所选分集不存在")?;
+        let previous_items = std::mem::replace(&mut state.playlist.items, items);
+        let previous_current = state.playlist.current_id.replace(selected.id.clone());
+        if let Err(error) = self.persist(&state) {
+            state.playlist.items = previous_items;
+            state.playlist.current_id = previous_current;
+            return Err(error);
+        }
+        let mut preload = self.preload.lock().unwrap();
+        if preload
+            .job
+            .as_ref()
+            .is_some_and(|job| job.item.id != selected.id || job.item.source != selected.source)
+        {
+            preload.clear_job();
+        }
+        Ok(selected)
+    }
+    pub fn play_catalog(&self, rows: &[Value], index: usize) -> Result<()> {
+        let _guard = self.control.lock().unwrap();
+        let item = self.queue_catalog_locked(rows, index)?;
+        self.play_item_locked(item, None)
+    }
     pub fn play(&self, id: Option<String>, offset: i64, start: Option<f64>) -> Result<()> {
         let _guard = self.control.lock().unwrap();
         let item = {
@@ -223,6 +390,9 @@ impl Controller {
                 .context("No next episode")?
                 .clone()
         };
+        self.play_item_locked(item, start)
+    }
+    fn play_item_locked(&self, item: Item, start: Option<f64>) -> Result<()> {
         let settings = self.state.lock().unwrap().playlist.settings.clone();
         let saved = read_json(&crate::model::progress_path(&self.root, &item.id))
             .and_then(|v| v["position"].as_f64())
@@ -260,6 +430,159 @@ impl Controller {
             .unwrap_or(seconds);
         self.start_locked(item, settings, start, media)
     }
+    fn resolve_item(&self, item: &Item) -> Result<Media> {
+        let resolved = crate::online::resolve(&self.root, &item.source)?;
+        let mut headers = resolved.headers;
+        headers.extend(item.headers.clone());
+        pipeline::probe(
+            &self.root,
+            resolved.video,
+            item.audio_input.clone().or(resolved.audio),
+            headers,
+            item.http_proxy.clone(),
+        )
+    }
+    fn poll_next_preload(self: &Arc<Self>) {
+        let snapshot = self.snapshot();
+        let (owner, item, blocked) = {
+            let state = self.state.lock().unwrap();
+            let candidate = state
+                .playlist
+                .items
+                .iter()
+                .position(|item| Some(&item.id) == state.playlist.current_id.as_ref())
+                .and_then(|index| state.playlist.items.get(index + 1))
+                .filter(|item| crate::sources::provider(&item.source).is_some())
+                .cloned();
+            let owner = state.session.clone();
+            let mut blocked = snapshot["paused"] == true || snapshot["phase"] != "ready";
+            if state.active_output == "mpv" {
+                blocked |= self
+                    .local_playback_status(&state)
+                    .is_none_or(|v| v["buffering"] == true || v["seeking"] == true);
+            }
+            (owner, candidate, blocked)
+        };
+        let mut preload = self.preload.lock().unwrap();
+        let Some((owner, item)) = owner.zip(item) else {
+            preload.clear_job();
+            return;
+        };
+        if preload.job.as_ref().is_some_and(|job| {
+            job.owner != owner || job.item.id != item.id || job.item.source != item.source
+        }) {
+            preload.clear_job();
+        }
+        if blocked && preload.job.as_ref().is_some_and(|job| job.loading) {
+            preload.clear_job();
+        }
+        if !preload_due(
+            snapshot["position"].as_f64().unwrap_or(0.),
+            snapshot["duration"].as_f64().unwrap_or(0.),
+            blocked,
+            false,
+        ) {
+            return;
+        }
+        if let Some(job) = preload.job.as_ref() {
+            if job.loading
+                || job
+                    .ready
+                    .as_ref()
+                    .is_some_and(|r| std::time::Instant::now() < r.plan.expires)
+                || std::time::Instant::now() < job.retry_at
+            {
+                return;
+            }
+        }
+        preload.clear_job();
+        let revision = preload.revision;
+        preload.job = Some(PreloadJob {
+            revision,
+            owner: owner.clone(),
+            item: item.clone(),
+            ticket: None,
+            ready: None,
+            loading: true,
+            retry_at: std::time::Instant::now(),
+            error: None,
+        });
+        drop(preload);
+        let weak = Arc::downgrade(self);
+        let root = self.root.clone();
+        std::thread::spawn(move || {
+            // Like upstream, debounce near the trigger point before occupying a network lane.
+            std::thread::sleep(Duration::from_millis(600));
+            let valid = || {
+                weak.upgrade().is_some_and(|c| {
+                    c.preload
+                        .lock()
+                        .unwrap()
+                        .job
+                        .as_ref()
+                        .is_some_and(|j| j.revision == revision)
+                })
+            };
+            if !valid() {
+                return;
+            }
+            let result = (|| -> Result<PreparedNext> {
+                let ticket = crate::sources::PreloadTicket::new(&root)?;
+                if let Some(c) = weak.upgrade() {
+                    let mut state = c.preload.lock().unwrap();
+                    let job = state
+                        .job
+                        .as_mut()
+                        .filter(|j| j.revision == revision)
+                        .context("预加载任务已取消")?;
+                    job.ticket = Some(ticket.clone());
+                } else {
+                    bail!("播放器已关闭");
+                }
+                let plan = ticket.fetch(&item.source)?;
+                if !valid() {
+                    bail!("预加载任务已取消");
+                }
+                let media = pipeline::probe(
+                    &root,
+                    plan.video.clone(),
+                    item.audio_input.clone(),
+                    item.headers.clone(),
+                    item.http_proxy.clone(),
+                )?;
+                if !valid() {
+                    bail!("预加载任务已取消");
+                }
+                Ok(PreparedNext { media, plan })
+            })();
+            if let Some(c) = weak.upgrade() {
+                let state = c.state.lock().unwrap();
+                let owns = state.session.as_deref() == Some(&owner)
+                    && state
+                        .playlist
+                        .items
+                        .iter()
+                        .position(|i| Some(&i.id) == state.playlist.current_id.as_ref())
+                        .and_then(|index| state.playlist.items.get(index + 1))
+                        .is_some_and(|next| next.id == item.id && next.source == item.source);
+                let mut preload = c.preload.lock().unwrap();
+                if owns && let Some(job) = preload.job.as_mut().filter(|j| j.revision == revision) {
+                    job.loading = false;
+                    job.ticket = None;
+                    match result {
+                        Ok(ready) => {
+                            job.ready = Some(ready);
+                            job.error = None;
+                        }
+                        Err(error) => {
+                            job.error = Some(format!("{error:#}"));
+                            job.retry_at = std::time::Instant::now() + Duration::from_secs(30);
+                        }
+                    }
+                }
+            }
+        });
+    }
     fn start_locked(
         &self,
         item: Item,
@@ -270,6 +593,12 @@ impl Controller {
         if !start.is_finite() || start < 0. {
             bail!("Invalid start position");
         }
+        let keep_active = cached.is_some();
+        let mut prepared = if keep_active {
+            None
+        } else {
+            self.preload.lock().unwrap().take(&item)
+        };
         let generation = self.danmaku_generation.fetch_add(1, Ordering::Relaxed) + 1;
         let session = uuid::Uuid::new_v4().simple().to_string();
         {
@@ -288,18 +617,10 @@ impl Controller {
         let result = (|| -> Result<(Media, Option<Playback>)> {
             let media = match cached {
                 Some(m) => m,
-                None => {
-                    let resolved = crate::online::resolve(&self.root, &item.source)?;
-                    let mut headers = resolved.headers;
-                    headers.extend(item.headers.clone());
-                    pipeline::probe(
-                        &self.root,
-                        resolved.video,
-                        item.audio_input.clone().or(resolved.audio),
-                        headers,
-                        item.http_proxy.clone(),
-                    )?
-                }
+                None => match prepared.as_ref() {
+                    Some(ready) => ready.media.clone(),
+                    None => self.resolve_item(&item)?,
+                },
             };
             if settings.output == "mpv" {
                 let mut running = self.running.lock().unwrap();
@@ -321,6 +642,9 @@ impl Controller {
         })();
         match result {
             Ok((media, process)) => {
+                if !keep_active {
+                    self.preload.lock().unwrap().active = prepared.take().map(|ready| ready.plan);
+                }
                 let mut s = self.state.lock().unwrap();
                 s.duration = media.duration;
                 s.media = Some(media.clone());
@@ -355,6 +679,9 @@ impl Controller {
                 Ok(())
             }
             Err(error) => {
+                if prepared.take().is_some() {
+                    return self.start_locked(item, settings, start, None);
+                }
                 let mut s = self.state.lock().unwrap();
                 s.phase = "failed".into();
                 s.error = Some(format!("{error:#}"));
@@ -390,15 +717,24 @@ impl Controller {
         let _guard = self.control.lock().unwrap();
         {
             let s = self.state.lock().unwrap();
-            if s.phase == "stopped" && s.session.is_none() { return Ok(()); }
-            if s.active_output != "mobile" || s.session.as_deref() != Some(session)
-                || s.playlist.play_generation != playback {
+            if s.phase == "stopped" && s.session.is_none() {
+                return Ok(());
+            }
+            if s.active_output != "mobile"
+                || s.session.as_deref() != Some(session)
+                || s.playlist.play_generation != playback
+            {
                 bail!("Playback session changed; stale stop ignored");
             }
         }
         self.stop_locked()
     }
     fn stop_locked(&self) -> Result<()> {
+        {
+            let mut preload = self.preload.lock().unwrap();
+            preload.clear_job();
+            preload.active = None;
+        }
         self.danmaku_generation.fetch_add(1, Ordering::Relaxed);
         if let Some(mut p) = self.running.lock().unwrap().take() {
             p.stop();
@@ -437,6 +773,7 @@ impl Controller {
         let _guard = self.control.lock().unwrap();
         let mut s = self.state.lock().unwrap();
         let active = s.playlist.current_id.as_deref() == Some(id);
+        self.preload.lock().unwrap().clear_job();
         s.playlist.items.retain(|i| i.id != id);
         if active {
             s.playlist.current_id = s.playlist.items.first().map(|i| i.id.clone());
@@ -445,8 +782,11 @@ impl Controller {
         }
         self.persist(&s)?;
         drop(s);
-        if active && let Some(mut p) = self.running.lock().unwrap().take() {
-            p.stop();
+        if active {
+            if let Some(mut p) = self.running.lock().unwrap().take() {
+                p.stop();
+            }
+            self.preload.lock().unwrap().active = None;
         }
         Ok(())
     }
@@ -458,6 +798,18 @@ impl Controller {
         s.playlist.current_id = None;
         self.persist(&s)
     }
+    // The byte stream needs ownership/liveness only. Avoid serializing the whole
+    // playlist and reading tracks/danmaku JSON for every 64 KiB of media.
+    pub fn media_stream_state(&self, session: &str) -> Option<bool> {
+        let s = self.state.lock().unwrap();
+        if s.session.as_deref() != Some(session)
+            || s.active_output != "mobile"
+            || matches!(s.phase.as_str(), "failed" | "stopped")
+        {
+            return None;
+        }
+        Some(matches!(s.phase.as_str(), "ready" | "preparing"))
+    }
     pub fn snapshot(&self) -> Value {
         let s = self.state.lock().unwrap();
         let mobile = s.active_output == "mobile";
@@ -465,10 +817,7 @@ impl Controller {
         let mut position = s.start;
         let mut paused = false;
         if let Some(id) = &s.session {
-            if !mobile
-                && let Some(v) = self.local_status(id)
-                && v["session_id"] == *id
-            {
+            if !mobile && let Some(v) = self.local_playback_status(&s) {
                 position = v["position"].as_f64().unwrap_or(position);
                 paused = v["paused"].as_bool().unwrap_or(false);
             }
@@ -511,9 +860,10 @@ impl Controller {
             .as_ref()
             .and_then(|id| read_json(&self.root.join(format!("var/mobile-ts/{id}/tracks.json"))));
         if finished {
-            phase = "ready".into();
+            phase = if mobile { "ready" } else { "stopped" }.into();
         }
-        json!({"items":s.playlist.items,"current_id":s.playlist.current_id,"current":s.playlist.current(),"settings":s.playlist.settings,"streaming":active,"session_id":s.session,"playback_id":s.playlist.play_generation,"active_output":s.active_output,"start":s.start,"duration":s.duration,"position":position,"paused":paused,"last_error":s.error,"phase":phase,"mobile_url":media,"mobile_tracks":tracks,"danmaku_settings":crate::danmaku::settings(&self.root)})
+        let next_preload = self.preload.lock().unwrap().status();
+        json!({"next_preload":next_preload,"items":s.playlist.items,"current_id":s.playlist.current_id,"current":s.playlist.current(),"settings":s.playlist.settings,"streaming":active,"session_id":s.session,"playback_id":s.playlist.play_generation,"active_output":s.active_output,"start":s.start,"duration":s.duration,"position":position,"paused":paused,"last_error":s.error,"phase":phase,"mobile_url":media,"mobile_tracks":tracks,"danmaku_settings":crate::danmaku::settings(&self.root)})
     }
     pub fn rife_payload(&self) -> Value {
         let s = self.snapshot();
@@ -531,6 +881,7 @@ impl Controller {
             "phase",
             "position",
             "paused",
+            "next_preload",
         ] {
             out.insert(key.into(), s[key].clone());
         }
@@ -650,6 +1001,49 @@ impl Controller {
         *previous = Some(sample);
         Ok(())
     }
+    // Lua removes its live status on shutdown. Its session-owned history remains
+    // authoritative, including intentional backward seeks.
+    fn local_playback_status(&self, state: &State) -> Option<Value> {
+        let session = state.session.as_ref()?;
+        self.local_status(session)
+            .filter(|v| v["session_id"] == *session)
+            .or_else(|| {
+                let item = state.playlist.current()?;
+                read_json(&crate::model::progress_path(&self.root, &item.id))
+                    .filter(|v| v["session_id"] == *session)
+            })
+            .filter(|v| {
+                v["position"]
+                    .as_f64()
+                    .is_some_and(|p| p.is_finite() && p >= 0.)
+            })
+    }
+    fn finish_playback(&self, success: bool, local_mpv: bool, id: &str) {
+        let mut s = self.state.lock().unwrap();
+        if s.session.as_deref() != Some(id) {
+            return;
+        }
+        if local_mpv {
+            if let Some(v) = self.local_playback_status(&s) {
+                s.start = v["position"].as_f64().unwrap_or(s.start);
+            }
+            // Release the closed player while retaining its last confirmed clock.
+            s.session = None;
+        }
+        s.phase = if !success {
+            "failed"
+        } else if local_mpv {
+            "stopped"
+        } else {
+            "finished"
+        }
+        .into();
+        if !success {
+            s.error = Some(format!(
+                "Native pipeline exited; see var/mobile-ts/{id}/mpv.log"
+            ));
+        }
+    }
     fn local_status(&self, session: &str) -> Option<Value> {
         let path = self.root.join(format!("var/mpv-{session}.json"));
         let metadata = fs::metadata(&path).ok()?;
@@ -762,16 +1156,7 @@ impl Controller {
                     }
                 }
                 if let Some((success, local_mpv, id)) = ended {
-                    let mut s = c.state.lock().unwrap();
-                    if s.session.as_deref() == Some(&id) {
-                        s.phase = if success { "finished" } else { "failed" }.into();
-                        if !success {
-                            s.error = Some(format!(
-                                "Native pipeline exited; see var/mobile-ts/{id}/mpv.log"
-                            ));
-                        }
-                    }
-                    drop(s);
+                    c.finish_playback(success, local_mpv, &id);
                     if let Some(mut p) = c.running.lock().unwrap().take() {
                         p.stop();
                     }
@@ -782,6 +1167,7 @@ impl Controller {
                         });
                     }
                 }
+                c.poll_next_preload();
                 let _ = crate::danmaku::refresh_tracks(&c.root, &c.snapshot());
             }
         });
@@ -1048,5 +1434,387 @@ mod progress_tests {
         }
         assert_eq!(c.snapshot()["position"], 2.);
         fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn media_stream_ownership_liveness_and_cost() {
+        let root = std::env::temp_dir().join(format!("rife-stream-state-{}", uuid::Uuid::new_v4()));
+        let c = Controller::open(root.clone()).unwrap();
+        {
+            let mut s = c.state.lock().unwrap();
+            s.session = Some("owned".into());
+            s.active_output = "mobile".into();
+        }
+        for (phase, expected) in [
+            ("preparing", Some(true)),
+            ("ready", Some(true)),
+            ("finished", Some(false)),
+            ("failed", None),
+            ("stopped", None),
+        ] {
+            c.state.lock().unwrap().phase = phase.into();
+            assert_eq!(c.media_stream_state("owned"), expected);
+            assert_eq!(c.media_stream_state("stale"), None);
+        }
+        c.state.lock().unwrap().phase = "ready".into();
+        let t = std::time::Instant::now();
+        for _ in 0..10000 {
+            std::hint::black_box(c.snapshot());
+        }
+        println!("BASELINE snapshot_10000_us={}", t.elapsed().as_micros());
+        let t = std::time::Instant::now();
+        for _ in 0..10000 {
+            assert_eq!(
+                std::hint::black_box(c.media_stream_state("owned")),
+                Some(true)
+            );
+        }
+        println!("MODIFIED stream_state_10000_us={}", t.elapsed().as_micros());
+        c.state.lock().unwrap().active_output = "mpv".into();
+        assert_eq!(c.media_stream_state("owned"), None);
+        drop(c);
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod local_exit_regression {
+    use super::*;
+    #[test]
+    fn local_close_probe() {
+        let root = std::env::temp_dir().join(format!("rife-close-{}", uuid::Uuid::new_v4()));
+        let c = Controller::open(root.clone()).unwrap();
+        let item = c
+            .add(vec!["https://example.test/episode.mkv".into()], vec![])
+            .unwrap()
+            .remove(0);
+        {
+            let mut s = c.state.lock().unwrap();
+            s.session = Some("close-test".into());
+            s.active_output = "mpv".into();
+            s.start = 2.;
+            s.phase = "ready".into();
+        }
+        let path = root.join("var/mpv-close-test.json");
+        atomic_json(
+            &path,
+            &json!({"session_id":"close-test","position":123.,"paused":false}),
+        )
+        .unwrap();
+        atomic_json(
+            &crate::model::progress_path(&root, &item.id),
+            &json!({"session_id":"close-test","position":123.}),
+        )
+        .unwrap();
+        let before = c.snapshot()["position"].clone();
+        fs::remove_file(path).unwrap();
+        c.state.lock().unwrap().phase = "finished".into();
+        let after = c.snapshot();
+        println!(
+            "LOCAL_CLOSE before={} after={} phase={} streaming={}",
+            before, after["position"], after["phase"], after["streaming"]
+        );
+        assert_eq!(after["position"], 123.);
+        assert_eq!(after["phase"], "stopped");
+        assert_eq!(after["streaming"], false);
+        // A backward seek is valid progress; never clamp to a historical maximum.
+        atomic_json(
+            &crate::model::progress_path(&root, &item.id),
+            &json!({"session_id":"close-test","position":45.}),
+        )
+        .unwrap();
+        c.finish_playback(true, true, "stale-session");
+        assert_eq!(
+            c.state.lock().unwrap().session.as_deref(),
+            Some("close-test")
+        );
+        c.finish_playback(true, true, "close-test");
+        let closed = c.snapshot();
+        assert_eq!(closed["position"], 45.);
+        assert_eq!(closed["phase"], "stopped");
+        assert!(closed["session_id"].is_null());
+        assert_eq!(closed["streaming"], false);
+        println!(
+            "LOCAL_EXIT phase={} position={} session={} backward_seek_preserved=true",
+            closed["phase"], closed["position"], closed["session_id"]
+        );
+        // History from a different playback must not leak into this session.
+        {
+            let mut s = c.state.lock().unwrap();
+            s.session = Some("new-session".into());
+            s.start = 7.;
+            s.phase = "ready".into();
+        }
+        assert_eq!(c.snapshot()["position"], 7.);
+        c.finish_playback(false, true, "new-session");
+        assert_eq!(c.snapshot()["phase"], "failed");
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod output_handoff_tests {
+    use super::*;
+    #[test]
+    #[ignore = "requires RIFE_SWITCH_FIXTURE_EXE process fixture; does not test video rendering"]
+    fn switches_live_output_in_both_directions() {
+        let exe = std::env::var("RIFE_SWITCH_FIXTURE_EXE").unwrap();
+        let root = std::env::temp_dir().join(format!("rife-handoff-{}", uuid::Uuid::new_v4()));
+        let runtime = root.join("runtime/mpv-native");
+        fs::create_dir_all(&runtime).unwrap();
+        fs::copy(&exe, runtime.join("mpv.exe")).unwrap();
+        fs::copy(&exe, runtime.join("ffmpeg.exe")).unwrap();
+        let models = root.join("resources/models/rife");
+        fs::create_dir_all(&models).unwrap();
+        let model = models.join("rife_v4.25.onnx");
+        fs::write(&model, b"process-fixture-only").unwrap();
+        atomic_json(
+            &models.join("SHA256.json"),
+            &json!({"rife_v4.25.onnx":pipeline::hash(&model).unwrap()}),
+        )
+        .unwrap();
+        let c = Controller::open(root.clone()).unwrap();
+        let item = c
+            .add(vec!["https://example.test/episode.mkv".into()], vec![])
+            .unwrap()
+            .remove(0);
+        let media = Media {
+            video: item.source.clone(),
+            audio: None,
+            headers: vec![],
+            http_proxy: None,
+            width: 320,
+            height: 180,
+            fps: 24.,
+            duration: Some(900.),
+            has_audio: false,
+            has_subtitles: false,
+        };
+        c.start_locked(item.clone(), Settings::default(), 10., Some(media))
+            .unwrap();
+        let session = c.snapshot()["session_id"].as_str().unwrap().to_string();
+        atomic_json(
+            &root.join(format!("var/mpv-{session}.json")),
+            &json!({"session_id":session,"position":123.25,"paused":false}),
+        )
+        .unwrap();
+        let mut old = c.running.lock().unwrap().as_ref().unwrap().player.id();
+        c.settings(json!({"output":"mobile"})).unwrap();
+        let mobile = c.snapshot();
+        assert_eq!(mobile["active_output"], "mobile");
+        assert_eq!(mobile["start"], 123.25);
+        assert_eq!(mobile["current_id"], item.id);
+        assert_ne!(mobile["session_id"], session);
+        assert!(
+            pipeline::command("tasklist")
+                .args(["/FI", &format!("PID eq {old}"), "/FO", "CSV", "/NH"])
+                .output()
+                .unwrap()
+                .stdout
+                .windows(old.to_string().len())
+                .all(|v| v != old.to_string().as_bytes())
+        );
+        println!("HANDOFF mpv_to_APP position=123.25 same_item=true old_process_exited=true");
+        let mobile_session = mobile["session_id"].as_str().unwrap();
+        c.mobile_progress(json!({"session_id":mobile_session,"playback_id":mobile["playback_id"],"position":125.5,"paused":false})).unwrap();
+        old = c.running.lock().unwrap().as_ref().unwrap().player.id();
+        c.settings(json!({"output":"mpv"})).unwrap();
+        let local = c.snapshot();
+        assert_eq!(local["active_output"], "mpv");
+        assert_eq!(local["start"], 125.5);
+        assert_eq!(local["current_id"], item.id);
+        assert_ne!(local["session_id"], mobile_session);
+        assert!(
+            c.running
+                .lock()
+                .unwrap()
+                .as_mut()
+                .unwrap()
+                .player
+                .try_wait()
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            pipeline::command("tasklist")
+                .args(["/FI", &format!("PID eq {old}"), "/FO", "CSV", "/NH"])
+                .output()
+                .unwrap()
+                .stdout
+                .windows(old.to_string().len())
+                .all(|v| v != old.to_string().as_bytes())
+        );
+        assert!(c.mobile_progress(json!({"session_id":mobile_session,"playback_id":mobile["playback_id"],"position":1.,"paused":true})).is_err());
+        let generation = local["playback_id"].clone();
+        c.settings(json!({"output":"mpv"})).unwrap();
+        assert_eq!(c.snapshot()["playback_id"], generation);
+        println!(
+            "HANDOFF APP_to_mpv position=125.5 same_item=true old_process_exited=true new_process_alive=true stale_progress_rejected=true duplicate_output_no_restart=true"
+        );
+        c.stop().unwrap();
+        c.settings(json!({"output":"mobile"})).unwrap();
+        assert!(c.snapshot()["session_id"].is_null());
+        assert!(c.running.lock().unwrap().is_none());
+        println!("HANDOFF idle_output_change_does_not_play=true");
+        drop(c);
+        let _ = fs::remove_dir_all(root);
+    }
+}
+
+#[cfg(test)]
+mod episode_queue_tests {
+    use super::*;
+
+    #[test]
+    fn clicking_episode_builds_ordered_series_queue_and_preserves_ids() {
+        let root = std::env::temp_dir().join(format!("rife-series-queue-{}", uuid::Uuid::new_v4()));
+        let c = Controller::open(root.clone()).unwrap();
+        let old = c
+            .add(
+                vec![
+                    "https://media.test/old.mp4".into(),
+                    "https://media.test/ep2.mp4".into(),
+                ],
+                vec![Some("旧队列".into()), Some("第二集".into())],
+            )
+            .unwrap();
+        let rows:Vec<Value>=(1..=3).map(|i|json!({"id":format!("ep{i}"),"title":format!("第{i}集"),"url":format!("https://media.test/ep{i}.mp4"),"online_work":{"title":"连续剧"}})).collect();
+        let selected = {
+            let _guard = c.control.lock().unwrap();
+            c.queue_catalog_locked(&rows, 1).unwrap()
+        };
+        assert_eq!(selected.id, old[1].id);
+        assert_eq!(selected.online_work.as_ref().unwrap()["title"], "连续剧");
+        let state = c.state.lock().unwrap();
+        assert_eq!(state.playlist.items.len(), 3);
+        assert_eq!(
+            state
+                .playlist
+                .items
+                .iter()
+                .map(|item| item.title.as_str())
+                .collect::<Vec<_>>(),
+            vec!["第1集", "第2集", "第3集"]
+        );
+        assert_eq!(state.playlist.items[1].id, old[1].id);
+        assert_eq!(state.playlist.current().unwrap().id, selected.id);
+        drop(state);
+        let persisted: Playlist =
+            serde_json::from_slice(&fs::read(root.join("user-data/playlist.json")).unwrap())
+                .unwrap();
+        assert_eq!(persisted.items.len(), 3);
+        assert_eq!(persisted.current().unwrap().title, "第2集");
+        fs::remove_dir_all(root).unwrap();
+        println!(
+            "SERIES_QUEUE ordered=3 replaces_old=true starts_selected=2 preserves_episode_id=true metadata=true persisted=true"
+        );
+    }
+}
+
+#[cfg(test)]
+mod preload_tests {
+    use super::*;
+    #[test]
+    fn next_episode_preload_trigger_and_cancel_guards() {
+        assert!(!preload_due(1., 90., false, false));
+        assert!(!preload_due(40., 120., false, false));
+        assert!(preload_due(60., 120., false, false));
+        assert!(preload_due(80., 120., false, false));
+        assert!(!preload_due(80., 120., true, false));
+        assert!(!preload_due(80., 120., false, true));
+        assert!(!preload_due(120., 120., false, false));
+        assert!(!preload_due(f64::NAN, 120., false, false));
+        let mut preload = NextPreload::default();
+        let item = Item::new("https://test.invalid/next.mp4".into(), None).unwrap();
+        preload.job = Some(PreloadJob {
+            revision: 0,
+            owner: "old".into(),
+            item,
+            ticket: None,
+            ready: None,
+            loading: true,
+            retry_at: std::time::Instant::now(),
+            error: None,
+        });
+        preload.clear_job();
+        assert!(preload.job.is_none());
+        assert_eq!(preload.revision, 1);
+        println!(
+            "NEXT_PRELOAD trigger=half_or_45s paused=blocked buffering=blocked eof=blocked cancellation=revision_guard"
+        );
+    }
+    #[test]
+    #[ignore = "requires live Hongguo helper, media fixture and ffprobe"]
+    fn live_next_episode_preload_reuses_bytes_and_media() {
+        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+        let root = PathBuf::from(std::env::var("RIFE_PRELOAD_ROOT").unwrap());
+        let fixture: Value = serde_json::from_slice(
+            &fs::read(std::env::var("RIFE_PRELOAD_DETAIL").unwrap()).unwrap(),
+        )
+        .unwrap();
+        let detail = fixture.get("data").unwrap_or(&fixture);
+        let rows:Vec<_>=detail["chapters"].as_array().unwrap()[..2].iter().enumerate().map(|(i,chapter)| {
+            let task=json!({"action":"resolve","drama":detail["drama"],"chapter":chapter,"index":i+1,"force":true});
+            json!({"url":format!("https://rife-source.invalid/hongguo/{}",URL_SAFE_NO_PAD.encode(task.to_string())),"title":format!("第{}集",i+1)})
+        }).collect();
+        let c = Arc::new(Controller::open(root.clone()).unwrap());
+        let first = {
+            let _guard = c.control.lock().unwrap();
+            c.queue_catalog_locked(&rows, 0).unwrap()
+        };
+        {
+            let mut state = c.state.lock().unwrap();
+            state.session = Some("preload-live".into());
+            state.phase = "ready".into();
+            state.active_output = "mobile".into();
+            state.duration = Some(90.);
+            state.start = 60.;
+        }
+        c.poll_next_preload();
+        let t = std::time::Instant::now();
+        loop {
+            let status = c.snapshot()["next_preload"].clone();
+            if status["phase"] == "ready" {
+                break;
+            }
+            assert!(t.elapsed() < Duration::from_secs(40), "{status}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let status = c.snapshot()["next_preload"].clone();
+        let bytes = status["prefetched_bytes"].as_u64().unwrap();
+        assert!(bytes > 0);
+        let next = {
+            let _guard = c.control.lock().unwrap();
+            c.queue_catalog_locked(&rows, 1).unwrap()
+        };
+        let ready = c.preload.lock().unwrap().take(&next).unwrap();
+        assert!(ready.media.fps > 0.);
+        assert!(ready.media.width > 0);
+        assert_eq!(ready.media.video, ready.plan.video);
+        let url = ready.plan.video.clone();
+        let response = reqwest::blocking::Client::new()
+            .get(&url)
+            .header("Range", "bytes=0-4095")
+            .send()
+            .unwrap();
+        assert!(response.status().is_success());
+        assert_eq!(response.bytes().unwrap().len(), 4096);
+        let elapsed = t.elapsed().as_millis();
+        assert_ne!(first.id, next.id);
+        c.preload.lock().unwrap().active = Some(ready.plan);
+        c.stop().unwrap();
+        assert!(c.preload.lock().unwrap().active.is_none());
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let response = reqwest::blocking::get(&url).unwrap();
+            if !response.status().is_success() {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        println!(
+            "LIVE_NEXT_PRELOAD bytes={bytes} prepare_ms={elapsed} metadata_ready=true consumes_exact_next=true prefix_read=4096 stopped_release=true"
+        );
+        fs::write(std::env::var("RIFE_PRELOAD_OUTPUT").unwrap(),serde_json::to_vec_pretty(&json!({"bytes":bytes,"prepare_ms":elapsed,"metadata_ready":true,"consumes_exact_next":true,"prefix_read":4096,"stopped_release":true})).unwrap()).unwrap();
     }
 }

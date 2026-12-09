@@ -303,8 +303,11 @@ fn bilibili_comment_xml(cid: u64) -> Result<Vec<u8>> {
     decode_comment_body(&encoding, &bytes)
 }
 
-fn load(root: &Path, item: &Item) -> Result<Vec<Comment>> {
+fn load(root: &Path, item: &Item, duration: Option<f64>) -> Result<Vec<Comment>> {
     let explicit = item.danmaku_url.as_ref().or(item.olink.as_ref());
+    if explicit.is_none() && crate::sources::provider(&item.source).as_deref() == Some("hongguo") {
+        return crate::sources::danmaku(root, &item.source, duration.unwrap_or(600.));
+    }
     let source = if let Some(s) = explicit {
         s.clone()
     } else if online::official(&item.source) {
@@ -452,7 +455,14 @@ pub fn prepare(
     session: &str,
     _settings: &Settings,
 ) -> Result<()> {
-    let result = load(root, item);
+    let duration = read_json(&directory.join("tracks.json"))
+        .and_then(|v| v["duration"].as_f64())
+        .or_else(|| {
+            read_json(&root.join("var/local-mpv-command.json"))
+                .filter(|v| v["session"] == session)
+                .and_then(|v| v["media"]["duration"].as_f64())
+        });
+    let result = load(root, item, duration);
     let revision = read_json(&directory.join("danmaku-control.json"))
         .and_then(|v| v["revision"].as_u64())
         .unwrap_or(0)

@@ -1,276 +1,182 @@
-#include "distildrba_cuda.h"
-#include "timing.h"
-#include "frame_cache.h"
-#include "startup_trace.h"
-#include "cuda/kernels.h"
-#include <NvInfer.h>
-#include <NvInferPlugin.h>
+#include "rife_cuda.h"
+#include "aji.h"
+#include <windows.h>
 #include <cuda.h>
 #include <array>
 #include <cstdio>
+#include <filesystem>
 #include <memory>
 #include <stdexcept>
 #include <string>
 
 namespace {
-void checked(cudaError_t result)
-{
-    if (result != cudaSuccess)
-        throw std::runtime_error(cudaGetErrorString(result));
+void checked(CUresult result) {
+    if (result == CUDA_SUCCESS) return;
+    const char *text = nullptr; cuGetErrorString(result, &text);
+    throw std::runtime_error(text ? text : "CUDA driver operation failed");
 }
-
 struct ContextScope {
-    explicit ContextScope(CUcontext context)
-    {
-        if (cuCtxPushCurrent(context) != CUDA_SUCCESS)
-            throw std::runtime_error("Cannot activate MPV CUDA context");
+    explicit ContextScope(CUcontext context) { checked(cuCtxPushCurrent(context)); }
+    ~ContextScope() { CUcontext old = nullptr; cuCtxPopCurrent(&old); }
+};
+#define AJI_FUNCTIONS(X) \
+ X(aji_create) X(aji_configure) X(aji_current_log) X(aji_last_error) X(aji_destroy) \
+ X(aji_rife_factor) X(aji_rife_ids_supported) X(aji_infer_rife_ids) X(aji_resize_frame) \
+ X(aji_stream_policy_version_for_config)
+struct Aji {
+    HMODULE library = nullptr;
+#define FIELD(fn) decltype(&::fn) fn = nullptr;
+    AJI_FUNCTIONS(FIELD)
+#undef FIELD
+    template<class T> void bind(T &function, const char *name) {
+        function = reinterpret_cast<T>(GetProcAddress(library, name));
+        if (!function) throw std::runtime_error(std::string("Missing Frelio/libaji ABI: ") + name);
     }
-    ~ContextScope()
-    {
-        CUcontext previous = nullptr;
-        cuCtxPopCurrent(&previous);
+    void open(const char *path) {
+        library = LoadLibraryExW(std::filesystem::u8path(path).c_str(), nullptr,
+            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+        if (!library) throw std::runtime_error("Cannot load Frelio aji.dll (Windows error " + std::to_string(GetLastError()) + ")");
+#define BIND(fn) bind(fn, #fn);
+        AJI_FUNCTIONS(BIND)
+#undef BIND
+    }
+    ~Aji() { if (library) FreeLibrary(library); }
+};
+aji_frame view(const rife_cuda_frame &f) {
+    aji_frame a{}; a.width = f.width; a.height = f.height;
+    a.format = f.bit_depth == 10 ? AJI_FMT_P010 : AJI_FMT_NV12;
+    a.matrix = f.matrix == 601 ? AJI_MATRIX_BT601 : AJI_MATRIX_BT709;
+    a.range = f.full_range ? AJI_RANGE_FULL : AJI_RANGE_LIMITED; a.siting = AJI_SITING_LEFT;
+    a.plane[0] = reinterpret_cast<void *>(f.y); a.plane[1] = reinterpret_cast<void *>(f.uv);
+    a.stride[0] = f.y_pitch; a.stride[1] = f.uv_pitch; return a;
+}
+struct Surface {
+    CUdeviceptr memory = 0;
+    size_t pitch = 0;
+    aji_frame frame{};
+    void prepare(const aji_frame &source, int w, int h) {
+        if (!memory) checked(cuMemAllocPitch(&memory, &pitch, w * (source.format == AJI_FMT_P010 ? 2 : 1), h * 3 / 2, 16));
+        frame = source; frame.width = w; frame.height = h;
+        frame.plane[0] = reinterpret_cast<void *>(memory);
+        frame.plane[1] = reinterpret_cast<void *>(memory + pitch * h);
+        frame.stride[0] = frame.stride[1] = pitch;
     }
 };
-
-struct Logger : nvinfer1::ILogger {
-    std::string error;
-    void log(Severity severity, const char *message) noexcept override
-    {
-        if (severity <= Severity::kERROR) {
-            try { error = message; } catch (...) {}
-        }
-    }
-};
-
-struct Allocation {
-    float *data = nullptr;
-    void allocate(size_t count) { checked(cudaMalloc(reinterpret_cast<void **>(&data), count * sizeof(float))); }
-    ~Allocation() { if (data) cudaFree(data); }
-};
-
 struct Backend {
-    Logger logger;
-    CUcontext cuda_context = nullptr;
-    cudaStream_t stream = nullptr;
-    cudaStream_t decode_stream = nullptr;
-    cudaEvent_t decoded = nullptr;
-    RuntimeKernels kernels;
-    std::unique_ptr<nvinfer1::IRuntime> runtime;
-    std::unique_ptr<nvinfer1::ICudaEngine> engine;
-    std::unique_ptr<nvinfer1::IExecutionContext> execution;
-    std::array<Allocation, 4> frames;
-    Allocation result, time, cut;
+    Aji aji;
+    aji_ctx *session = nullptr;
+    CUcontext context = nullptr;
+    CUstream stream = nullptr, decode_stream = nullptr;
+    CUevent decoded = nullptr;
+    std::array<Surface, 2> scaled;
     int width = 0, height = 0;
-    bool scene = false;
-    FrameCache cache;
-
-    void initialize(const distildrba_cuda_config &config)
-    {
-        StartupTrace startup;
-        if (config.abi != DISTILDRBA_CUDA_ABI || !config.cuda_context || !config.engine ||
-            config.width <= 0 || config.height <= 0 ||
-            config.width % 64 || config.height % 64)
-            throw std::runtime_error("Invalid native backend configuration/ABI");
-        cuda_context = static_cast<CUcontext>(config.cuda_context);
-        ContextScope scope(cuda_context);
-        CUdevice device;
-        if (cuCtxGetDevice(&device) != CUDA_SUCCESS || device != config.gpu)
-            throw std::runtime_error("MPV Vulkan/CUDA GPU does not match the engine GPU; choose the same NVIDIA adapter");
-        width = config.width;
-        height = config.height;
-        scene = config.scene != 0;
-        checked(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
-        decode_stream = static_cast<cudaStream_t>(config.decode_stream);
-        checked(cudaEventCreateWithFlags(&decoded, cudaEventDisableTiming));
-        startup.mark("cuda_context_streams");
-        kernels.initialize(device);
-        startup.mark("cuda_kernels_nvrtc_and_module_load");
-        if (!initLibNvInferPlugins(&logger, ""))
-            throw std::runtime_error("TensorRT plugin initialization failed");
-        startup.mark("tensorrt_plugins_init");
-        EngineBytes bytes(config.engine);
-        startup.mark("engine_file_read");
-        runtime.reset(nvinfer1::createInferRuntime(logger));
-        if (!runtime)
-            throw std::runtime_error("TensorRT runtime creation failed");
-        startup.mark("tensorrt_runtime_create");
-        engine.reset(runtime->deserializeCudaEngine(bytes.data, bytes.size));
-        if (!engine)
-            throw std::runtime_error("Cannot load TensorRT engine: " + logger.error);
-        startup.mark("engine_deserialize");
-        execution.reset(engine->createExecutionContext());
-        if (!execution)
-            throw std::runtime_error("Cannot create TensorRT execution context");
-        startup.mark("execution_context_create");
-        int pixels = width * height;
-        for (auto &frame : frames)
-            frame.allocate(3 * pixels);
-        result.allocate(3 * pixels);
-        time.allocate(1);
-        cut.allocate(1);
-        startup.mark("gpu_buffer_allocate");
-        if (engine->getNbIOTensors() != 5)
-            throw std::runtime_error("Unexpected engine tensor count; rebuild using tools/prepare_native_engine.py");
-        bind("prev", frames[0].data, {1, 3, height, width}, true);
-        bind("center", frames[1].data, {1, 3, height, width}, true);
-        bind("next", frames[2].data, {1, 3, height, width}, true);
-        bind("timestep", time.data, {1, 1, 1, 1}, true);
-        bind("output", result.data, {1, 3, height, width}, false);
-        startup.mark("tensor_bind");
-        startup.publish();
+    bool scene = true;
+    std::string models, config;
+    void initialize(const rife_cuda_config &c) {
+        if (c.abi != RIFE_CUDA_ABI || !c.cuda_context || !c.model || !c.library || !c.config ||
+            c.width <= 0 || c.height <= 0 || c.width % 2 || c.height % 2 || c.width > 8192 || c.height > 8192)
+            throw std::runtime_error("Invalid native RIFE configuration/ABI");
+        context = static_cast<CUcontext>(c.cuda_context); ContextScope scope(context);
+        CUdevice device; checked(cuCtxGetDevice(&device));
+        if (device != c.gpu) throw std::runtime_error("RIFE and MPV must use the same NVIDIA GPU");
+        int major = 0; checked(cuDeviceGetAttribute(&major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, device));
+        if (major < 8) throw std::runtime_error("Native CUDA RIFE requires RTX 30-series or newer");
+        width = c.width; height = c.height; scene = c.scene != 0;
+        checked(cuStreamCreate(&stream, CU_STREAM_NON_BLOCKING));
+        decode_stream = static_cast<CUstream>(c.decode_stream);
+        checked(cuEventCreate(&decoded, CU_EVENT_DISABLE_TIMING));
+        aji.open(c.library); config = c.config;
+        models = std::filesystem::u8path(c.model).parent_path().u8string();
+        if (aji.aji_stream_policy_version_for_config(config.c_str()) < 1)
+            throw std::runtime_error("Frelio libaji does not support cached-only native policy");
+        aji_create_params params{}; params.api_version = AJI_API_VERSION;
+        params.cuda_context = context; params.conf_path = config.c_str();
+        params.model_dir = models.c_str(); params.rife_model_dir = models.c_str();
+        params.slot = 1; params.async_build = 2;
+        session = aji.aji_create(&params);
+        if (!session) throw std::runtime_error("Creating Frelio libaji session failed");
+        int w = 0, h = 0;
+        if (aji.aji_configure(session, width, height, 24.0, &w, &h) < 0)
+            throw std::runtime_error("Configuring RIFE: " + last_error());
+        int num = 0, den = 0;
+        if (aji.aji_rife_factor(session, &num, &den) != 1 || num != 2 || den != 1 || w != width || h != height ||
+            aji.aji_rife_ids_supported(session) != 1)
+            throw std::runtime_error("RIFE configuration/identity ABI is unavailable: " + last_error());
+        const char *log = aji.aji_current_log(session);
+        const std::string evidence = log ? log : "";
+        const std::string name = std::filesystem::u8path(c.model).stem().u8string();
+        if (evidence.find("Native kernels: " + name + " (") == std::string::npos)
+            throw std::runtime_error("Native CUDA kernels unavailable; refusing engine fallback. " + evidence);
+        fprintf(stderr, "%s\n", evidence.c_str());
     }
-
-    void bind(const char *name, float *address, nvinfer1::Dims4 expected, bool input)
-    {
-        bool found = false;
-        for (int index = 0; index < engine->getNbIOTensors(); ++index)
-            found |= std::string(engine->getIOTensorName(index)) == name;
-        if (!found || engine->getTensorDataType(name) != nvinfer1::DataType::kFLOAT ||
-            engine->getTensorLocation(name) != nvinfer1::TensorLocation::kDEVICE ||
-            engine->getTensorFormat(name) != nvinfer1::TensorFormat::kLINEAR ||
-            engine->getTensorIOMode(name) != (input ? nvinfer1::TensorIOMode::kINPUT : nvinfer1::TensorIOMode::kOUTPUT))
-            throw std::runtime_error(std::string("Expected FP32 linear device tensor: ") + name);
-        if (input && !execution->setInputShape(name, expected))
-            throw std::runtime_error(std::string("Engine shape mismatch: ") + name);
-        auto actual = execution->getTensorShape(name);
-        if (actual.nbDims != 4)
-            throw std::runtime_error(std::string("Invalid tensor rank: ") + name);
-        for (int index = 0; index < 4; ++index)
-            if (actual.d[index] != expected.d[index])
-                throw std::runtime_error(std::string("Tensor dimensions mismatch: ") + name);
-        if (!execution->setTensorAddress(name, address))
-            throw std::runtime_error(std::string("Cannot bind tensor: ") + name);
+    std::string last_error() { const char *s = aji.aji_last_error(session); return s ? s : "unknown libaji error"; }
+    static void validate(const rife_cuda_frame &f) {
+        const int bytes = f.bit_depth == 10 ? 2 : 1;
+        if (f.width <= 0 || f.height <= 0 || f.width % 2 || f.height % 2 || !f.y || !f.uv ||
+            (f.bit_depth != 8 && f.bit_depth != 10) || f.y_pitch < f.width * bytes || f.uv_pitch < f.width * bytes)
+            throw std::runtime_error("Invalid NV12/P010 CUDA frame");
     }
-
-    void render(const distildrba_cuda_request &request)
-    {
-        ContextScope scope(cuda_context);
-        if (!(request.fraction >= 0 && request.fraction < 1))
-            throw std::runtime_error("Interpolation fraction must be between 0 and 1");
-        for (const auto &frame : request.frames) {
-            int bytes = frame.bit_depth == 10 ? 2 : 1;
-            if (frame.width <= 0 || frame.height <= 0 || frame.width != request.frames[1].width || frame.height != request.frames[1].height ||
-                frame.width % 2 || frame.height % 2 || !frame.y || !frame.uv ||
-                (frame.bit_depth != 8 && frame.bit_depth != 10) ||
-                frame.y_pitch < frame.width * bytes || frame.uv_pitch < frame.width * bytes)
-                throw std::runtime_error("Invalid NV12/P010 CUDA source frame");
+    void copy(const aji_frame &in, const aji_frame &out) {
+        for (int p = 0; p < 2; ++p) {
+            CUDA_MEMCPY2D c{}; c.srcMemoryType = c.dstMemoryType = CU_MEMORYTYPE_DEVICE;
+            c.srcDevice = reinterpret_cast<CUdeviceptr>(in.plane[p]); c.dstDevice = reinterpret_cast<CUdeviceptr>(out.plane[p]);
+            c.srcPitch = in.stride[p]; c.dstPitch = out.stride[p];
+            c.WidthInBytes = out.width * (out.format == AJI_FMT_P010 ? 2 : 1); c.Height = out.height / (p ? 2 : 1);
+            checked(cuMemcpy2DAsync(&c, stream));
         }
-        const auto &output = request.output;
-        int bytes = output.bit_depth == 10 ? 2 : 1;
-        if (output.width <= 0 || output.height <= 0 || output.width % 2 || output.height % 2 ||
-            output.width > request.frames[1].width || output.height > request.frames[1].height ||
-            output.width > width || output.height > height ||
-            request.frames[1].width > output.width * 16 || request.frames[1].height > output.height * 16 ||
-            output.bit_depth != request.frames[1].bit_depth ||
-            !output.y || !output.uv || output.y_pitch < output.width * bytes || output.uv_pitch < output.width * bytes)
-            throw std::runtime_error("Invalid NV12/P010 output frame");
-        const auto plan = cache.plan(request);
-        prepare_frames(request, plan);
-        const float *original = frames[plan.order[1]].data;
-        if (request.fraction == 0) {
-            finish(original, original, output, false);
-            return;
+    }
+    void render(const rife_cuda_request &r) {
+        ContextScope scope(context);
+        if (!(r.fraction >= 0 && r.fraction < 1) || r.sequence >= uint64_t(INT64_MAX - 2))
+            throw std::runtime_error("Invalid RIFE interpolation time/identity");
+        for (const auto &f : r.frames) validate(f);
+        validate(r.output);
+        if (r.output.width != width || r.output.height != height ||
+            r.frames[0].width != r.frames[1].width || r.frames[0].height != r.frames[1].height ||
+            r.frames[0].bit_depth != r.frames[1].bit_depth || r.output.bit_depth != r.frames[0].bit_depth ||
+            r.frames[0].width < width || r.frames[0].height < height)
+            throw std::runtime_error("RIFE input/output format mismatch");
+        checked(cuEventRecord(decoded, decode_stream)); checked(cuStreamWaitEvent(stream, decoded, 0));
+        aji_frame inputs[2] = {view(r.frames[0]), view(r.frames[1])};
+        const aji_frame output = view(r.output);
+        for (int i = 0; i < 2; ++i) {
+            if (inputs[i].width != width || inputs[i].height != height) {
+                scaled[i].prepare(inputs[i], width, height);
+                if (aji.aji_resize_frame(session, &inputs[i], &scaled[i].frame, stream) < 0)
+                    throw std::runtime_error("RIFE GPU resize: " + last_error());
+                inputs[i] = scaled[i].frame;
+            }
         }
-        if (plan.rebind) bind_window(plan);
-        kernels.fill(time.data, 1, plan.timestep, stream);
-        if (!execution->enqueueV3(stream))
-            throw std::runtime_error("TensorRT inference failed: " + logger.error);
-        finish(result.data, original, output, scene);
+        int status = AJI_SCENE;
+        if (r.fraction != 0) status = aji.aji_infer_rife_ids(session, &inputs[0], int64_t(r.sequence),
+            &inputs[1], int64_t(r.sequence + 1), r.fraction, &output, stream, scene ? -1 : 0);
+        if (status == AJI_SCENE) copy(inputs[0], output);
+        else if (status < 0) throw std::runtime_error("Native CUDA RIFE inference: " + last_error());
+        // Preserve the existing completion contract for MPV and the independent NVENC consumer.
+        checked(cuStreamSynchronize(stream));
     }
-
-    void prepare_frames(const distildrba_cuda_request &request, const RifeFramePlan &plan)
-    {
-        if (!plan.prepare)
-            return;
-        checked(cudaEventRecord(decoded, decode_stream));
-        checked(cudaStreamWaitEvent(stream, decoded, 0));
-        for (int i = plan.first; i < 4; ++i)
-            kernels.pack(request.frames[i], frames[plan.order[i]].data, width, height,
-                         request.output.width, request.output.height, stream);
-        if (!scene)
-            return;
-        checked(cudaMemsetAsync(cut.data, 0, sizeof(float), stream));
-        kernels.difference(frames[plan.order[1]].data, frames[plan.order[2]].data,
-                           cut.data, 3 * width * height, stream);
-    }
-
-    void bind_window(const RifeFramePlan &plan)
-    {
-        const int offset = plan.window;
-        if (!execution->setTensorAddress("prev", frames[plan.order[offset]].data) ||
-            !execution->setTensorAddress("center", frames[plan.order[offset + 1]].data) ||
-            !execution->setTensorAddress("next", frames[plan.order[offset + 2]].data))
-            throw std::runtime_error("Cannot bind DistilDRBA window");
-    }
-
-    void finish(const float *data, const float *original,
-                const distildrba_cuda_frame &output, bool scene_cut)
-    {
-        kernels.unpack(data, original, cut.data, output, width, height, scene_cut, stream);
-        checked(cudaGetLastError());
-        checked(cudaStreamSynchronize(stream));
-    }
-
-    ~Backend()
-    {
-        if (!cuda_context)
-            return;
-        if (cuCtxPushCurrent(cuda_context) != CUDA_SUCCESS)
-            return;
-        if (stream)
-            cudaStreamSynchronize(stream);
-        execution.reset();
-        engine.reset();
-        runtime.reset();
-        for (auto &frame : frames) {
-            if (frame.data) cudaFree(frame.data);
-            frame.data = nullptr;
-        }
-        for (auto buffer : {&result, &time, &cut}) {
-            if (buffer->data) cudaFree(buffer->data);
-            buffer->data = nullptr;
-        }
-        kernels.release();
-        if (decoded) cudaEventDestroy(decoded);
-        if (stream) cudaStreamDestroy(stream);
-        CUcontext previous = nullptr;
-        cuCtxPopCurrent(&previous);
+    ~Backend() {
+        if (!context || cuCtxPushCurrent(context) != CUDA_SUCCESS) return;
+        if (stream) cuStreamSynchronize(stream);
+        if (session && aji.aji_destroy) aji.aji_destroy(&session);
+        for (auto &s : scaled) if (s.memory) cuMemFree(s.memory);
+        if (decoded) cuEventDestroy(decoded);
+        if (stream) cuStreamDestroy(stream);
+        CUcontext old = nullptr; cuCtxPopCurrent(&old);
     }
 };
-
-void report(char *error, int capacity, const char *message)
-{
-    if (error && capacity > 0)
-        std::snprintf(error, static_cast<size_t>(capacity), "%s", message);
+void error_text(char *out, int size, const char *message) { if (out && size > 0) snprintf(out, size, "%s", message); }
 }
-}
-
-extern "C" DISTILDRBA_EXPORT void *distildrba_cuda_create(const distildrba_cuda_config *config, char *error, int capacity)
-{
+extern "C" RIFE_EXPORT void *rife_cuda_create(const rife_cuda_config *config, char *error, int size) {
     try {
-        if (!config) throw std::runtime_error("Missing backend configuration");
-        auto backend = std::make_unique<Backend>();
-        backend->initialize(*config);
-        return backend.release();
-    } catch (const std::exception &exception) {
-        report(error, capacity, exception.what());
-        return nullptr;
-    }
+        if (!config) throw std::runtime_error("Missing RIFE configuration");
+        auto result = std::make_unique<Backend>(); result->initialize(*config); return result.release();
+    } catch (const std::exception &e) { error_text(error, size, e.what()); return nullptr; }
 }
-
-extern "C" DISTILDRBA_EXPORT int distildrba_cuda_render(void *handle, const distildrba_cuda_request *request, char *error, int capacity)
-{
+extern "C" RIFE_EXPORT int rife_cuda_render(void *handle, const rife_cuda_request *request, char *error, int size) {
     try {
-        if (!handle || !request) throw std::runtime_error("Missing render request");
-        static_cast<Backend *>(handle)->render(*request);
-        return 0;
-    } catch (const std::exception &exception) {
-        report(error, capacity, exception.what());
-        return -1;
-    }
+        if (!handle || !request) throw std::runtime_error("Missing RIFE session/request");
+        static_cast<Backend *>(handle)->render(*request); return 0;
+    } catch (const std::exception &e) { error_text(error, size, e.what()); return -1; }
 }
-
-extern "C" DISTILDRBA_EXPORT void distildrba_cuda_destroy(void *handle)
-{
-    delete static_cast<Backend *>(handle);
-}
+extern "C" RIFE_EXPORT void rife_cuda_destroy(void *handle) { delete static_cast<Backend *>(handle); }

@@ -1,5 +1,5 @@
-#ifndef DISTILDRBA_FRAME_DISPATCH_H
-#define DISTILDRBA_FRAME_DISPATCH_H
+#ifndef RIFE_FRAME_DISPATCH_H
+#define RIFE_FRAME_DISPATCH_H
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -12,9 +12,9 @@
 #include "osdep/timer.h"
 #include "video/mp_image.h"
 
-#define DISTILDRBA_DISPATCH_CAPACITY 8
+#define RIFE_DISPATCH_CAPACITY 8
 
-struct distildrba_frame_packet {
+struct rife_frame_packet {
     char session_id[65];
     uint64_t epoch, sequence;
     double pts, duration;
@@ -25,12 +25,12 @@ struct distildrba_frame_packet {
     struct mp_image *frame_ref;
 };
 
-struct distildrba_dispatch {
+struct rife_dispatch {
     mp_mutex mutex;
     mp_cond wake;
     mp_thread thread;
     bool running, stopping;
-    bool (*consume)(void *, const struct distildrba_frame_packet *);
+    bool (*consume)(void *, const struct rife_frame_packet *);
     void *consumer;
     char session_id[65];
     uint64_t epoch, published, consumed, dropped;
@@ -38,18 +38,18 @@ struct distildrba_dispatch {
     size_t byte_limit, held_bytes;
     int frame_limit, count, held_frames;
     int64_t max_age_ns;
-    struct distildrba_frame_packet queue[DISTILDRBA_DISPATCH_CAPACITY];
+    struct rife_frame_packet queue[RIFE_DISPATCH_CAPACITY];
     size_t peak_bytes;
     int peak_frames;
 };
 
-struct distildrba_dispatch_stats {
+struct rife_dispatch_stats {
     uint64_t epoch, published, consumed, dropped, busy_drops;
     size_t held_bytes, peak_bytes;
     int held_frames, peak_frames;
 };
 
-static inline size_t distildrba_dispatch_frame_bytes(struct mp_image *image)
+static inline size_t rife_dispatch_frame_bytes(struct mp_image *image)
 {
     if (!image || !image->hwctx || image->stride[0] <= 0 || image->stride[1] <= 0 ||
         image->h <= 0)
@@ -65,11 +65,11 @@ static inline size_t distildrba_dispatch_frame_bytes(struct mp_image *image)
     return luma <= SIZE_MAX - chroma ? luma + chroma : 0;
 }
 
-static inline struct distildrba_dispatch_stats distildrba_dispatch_snapshot(
-    struct distildrba_dispatch *dispatch)
+static inline struct rife_dispatch_stats rife_dispatch_snapshot(
+    struct rife_dispatch *dispatch)
 {
     mp_mutex_lock(&dispatch->mutex);
-    struct distildrba_dispatch_stats stats = {
+    struct rife_dispatch_stats stats = {
         .epoch = dispatch->epoch, .published = dispatch->published,
         .consumed = dispatch->consumed, .dropped = dispatch->dropped,
         .busy_drops = atomic_load_explicit(&dispatch->busy_drops, memory_order_relaxed),
@@ -80,23 +80,23 @@ static inline struct distildrba_dispatch_stats distildrba_dispatch_snapshot(
     return stats;
 }
 
-static inline void distildrba_packet_release(struct distildrba_frame_packet *packet)
+static inline void rife_packet_release(struct rife_frame_packet *packet)
 {
     mp_image_unrefp(&packet->frame_ref);
 }
 
-static inline void distildrba_dispatch_complete_locked(
-    struct distildrba_dispatch *dispatch, struct distildrba_frame_packet *packet)
+static inline void rife_dispatch_complete_locked(
+    struct rife_dispatch *dispatch, struct rife_frame_packet *packet)
 {
     dispatch->held_bytes -= packet->bytes;
     --dispatch->held_frames;
-    distildrba_packet_release(packet);
+    rife_packet_release(packet);
 }
 
-static inline struct distildrba_frame_packet distildrba_dispatch_take_locked(
-    struct distildrba_dispatch *dispatch)
+static inline struct rife_frame_packet rife_dispatch_take_locked(
+    struct rife_dispatch *dispatch)
 {
-    struct distildrba_frame_packet packet = dispatch->queue[0];
+    struct rife_frame_packet packet = dispatch->queue[0];
     --dispatch->count;
     memmove(dispatch->queue, dispatch->queue + 1,
             dispatch->count * sizeof(dispatch->queue[0]));
@@ -104,33 +104,33 @@ static inline struct distildrba_frame_packet distildrba_dispatch_take_locked(
     return packet;
 }
 
-static inline void distildrba_dispatch_drop_locked(struct distildrba_dispatch *dispatch)
+static inline void rife_dispatch_drop_locked(struct rife_dispatch *dispatch)
 {
-    struct distildrba_frame_packet packet = distildrba_dispatch_take_locked(dispatch);
-    distildrba_dispatch_complete_locked(dispatch, &packet);
+    struct rife_frame_packet packet = rife_dispatch_take_locked(dispatch);
+    rife_dispatch_complete_locked(dispatch, &packet);
     ++dispatch->dropped;
 }
 
-static inline void distildrba_dispatch_expire_locked(
-    struct distildrba_dispatch *dispatch, int64_t now)
+static inline void rife_dispatch_expire_locked(
+    struct rife_dispatch *dispatch, int64_t now)
 {
     while (dispatch->count &&
            now - dispatch->queue[0].published_ns >= dispatch->max_age_ns)
-        distildrba_dispatch_drop_locked(dispatch);
+        rife_dispatch_drop_locked(dispatch);
 }
 
-static inline void distildrba_dispatch_reset(struct distildrba_dispatch *dispatch)
+static inline void rife_dispatch_reset(struct rife_dispatch *dispatch)
 {
     if (!dispatch)
         return;
     mp_mutex_lock(&dispatch->mutex);
     ++dispatch->epoch;
     while (dispatch->count)
-        distildrba_dispatch_drop_locked(dispatch);
+        rife_dispatch_drop_locked(dispatch);
     mp_mutex_unlock(&dispatch->mutex);
 }
 
-static inline bool distildrba_dispatch_publish(struct distildrba_dispatch *dispatch,
+static inline bool rife_dispatch_publish(struct rife_dispatch *dispatch,
     struct mp_image *image, uint64_t sequence, size_t bytes, bool ready)
 {
     if (!dispatch)
@@ -140,18 +140,18 @@ static inline bool distildrba_dispatch_publish(struct distildrba_dispatch *dispa
         return false;
     }
     int64_t now = mp_time_ns();
-    distildrba_dispatch_expire_locked(dispatch, now);
+    rife_dispatch_expire_locked(dispatch, now);
     bool accepted = false;
     if (!dispatch->stopping && image && image->hwctx && image->hwctx->data &&
         bytes && bytes <= dispatch->byte_limit) {
         while (dispatch->count && (dispatch->held_frames >= dispatch->frame_limit ||
                bytes > dispatch->byte_limit - dispatch->held_bytes))
-            distildrba_dispatch_drop_locked(dispatch);
+            rife_dispatch_drop_locked(dispatch);
         if (dispatch->held_frames < dispatch->frame_limit &&
             bytes <= dispatch->byte_limit - dispatch->held_bytes) {
             struct mp_image *reference = mp_image_new_ref(image);
             if (reference) {
-                struct distildrba_frame_packet *packet = &dispatch->queue[dispatch->count++];
+                struct rife_frame_packet *packet = &dispatch->queue[dispatch->count++];
                 memcpy(packet->session_id, dispatch->session_id, sizeof(packet->session_id));
                 packet->epoch = dispatch->epoch;
                 packet->sequence = sequence;
@@ -184,19 +184,19 @@ static inline bool distildrba_dispatch_publish(struct distildrba_dispatch *dispa
     return accepted;
 }
 
-static MP_THREAD_VOID distildrba_dispatch_null_worker(void *opaque)
+static MP_THREAD_VOID rife_dispatch_null_worker(void *opaque)
 {
-    struct distildrba_dispatch *dispatch = opaque;
+    struct rife_dispatch *dispatch = opaque;
     mp_mutex_lock(&dispatch->mutex);
     for (;;) {
-        distildrba_dispatch_expire_locked(dispatch, mp_time_ns());
+        rife_dispatch_expire_locked(dispatch, mp_time_ns());
         if (dispatch->stopping && !dispatch->count)
             break;
         if (!dispatch->count) {
             mp_cond_wait(&dispatch->wake, &dispatch->mutex);
             continue;
         }
-        struct distildrba_frame_packet packet = distildrba_dispatch_take_locked(dispatch);
+        struct rife_frame_packet packet = rife_dispatch_take_locked(dispatch);
         bool current = packet.epoch == dispatch->epoch;
         mp_mutex_unlock(&dispatch->mutex);
         bool accepted = current && (!dispatch->consume || dispatch->consume(dispatch->consumer, &packet));
@@ -206,19 +206,19 @@ static MP_THREAD_VOID distildrba_dispatch_null_worker(void *opaque)
             ++dispatch->dropped;
             if (current && dispatch->consume) dispatch->stopping = true;
         }
-        distildrba_dispatch_complete_locked(dispatch, &packet);
+        rife_dispatch_complete_locked(dispatch, &packet);
     }
     mp_mutex_unlock(&dispatch->mutex);
     MP_THREAD_RETURN();
 }
 
-static inline struct distildrba_dispatch *distildrba_dispatch_create(
+static inline struct rife_dispatch *rife_dispatch_create(
     const char *session_id, int frames, size_t bytes, int64_t max_age_ns, bool worker)
 {
     if (!session_id || !session_id[0] || strlen(session_id) > 64 || frames < 1 ||
-        frames > DISTILDRBA_DISPATCH_CAPACITY || !bytes || max_age_ns <= 0)
+        frames > RIFE_DISPATCH_CAPACITY || !bytes || max_age_ns <= 0)
         return NULL;
-    struct distildrba_dispatch *dispatch = calloc(1, sizeof(*dispatch));
+    struct rife_dispatch *dispatch = calloc(1, sizeof(*dispatch));
     if (!dispatch)
         return NULL;
     if (mp_mutex_init(&dispatch->mutex)) {
@@ -235,7 +235,7 @@ static inline struct distildrba_dispatch *distildrba_dispatch_create(
     dispatch->frame_limit = frames;
     dispatch->byte_limit = bytes;
     dispatch->max_age_ns = max_age_ns;
-    if (worker && mp_thread_create(&dispatch->thread, distildrba_dispatch_null_worker, dispatch)) {
+    if (worker && mp_thread_create(&dispatch->thread, rife_dispatch_null_worker, dispatch)) {
         mp_cond_destroy(&dispatch->wake);
         mp_mutex_destroy(&dispatch->mutex);
         free(dispatch);
@@ -245,7 +245,7 @@ static inline struct distildrba_dispatch *distildrba_dispatch_create(
     return dispatch;
 }
 
-static inline void distildrba_dispatch_stop(struct distildrba_dispatch *dispatch)
+static inline void rife_dispatch_stop(struct rife_dispatch *dispatch)
 {
     if (!dispatch)
         return;
@@ -259,13 +259,13 @@ static inline void distildrba_dispatch_stop(struct distildrba_dispatch *dispatch
     }
 }
 
-static inline void distildrba_dispatch_destroy(struct distildrba_dispatch **owner)
+static inline void rife_dispatch_destroy(struct rife_dispatch **owner)
 {
-    struct distildrba_dispatch *dispatch = *owner;
+    struct rife_dispatch *dispatch = *owner;
     if (!dispatch)
         return;
-    distildrba_dispatch_stop(dispatch);
-    distildrba_dispatch_reset(dispatch);
+    rife_dispatch_stop(dispatch);
+    rife_dispatch_reset(dispatch);
     mp_cond_destroy(&dispatch->wake);
     mp_mutex_destroy(&dispatch->mutex);
     free(dispatch);

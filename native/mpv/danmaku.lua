@@ -8,7 +8,7 @@ end
 -- Lua only loads tracks, synchronizes settings and reports status.
 local mp = require 'mp'
 local utils = require 'mp.utils'
-local path = _G.RIFE_DANMAKU_PATH or os.getenv('DISTILDRBA_DANMAKU')
+local path = _G.RIFE_DANMAKU_PATH or os.getenv('RIFE_DANMAKU')
 if not path or path == '' then return end
 local control, settings, entries = {}, {}, {}
 local revision, data_revision, track_id = nil, nil, nil
@@ -91,7 +91,7 @@ local function status()
             if entries[i]['end'] > time then active = active + 1 end
         end
     end
-    mp.set_property_native('user-data/distildrba-danmaku', {
+    mp.set_property_native('user-data/rife-danmaku', {
         state = control.state or 'loading', message = control.message or '',
         source = control.source or '', count = control.count or 0,
         scheduled = control.scheduled or 0, active = active, enabled = enabled(),
@@ -109,7 +109,7 @@ local function load_track()
         track_id = find_track(pending_path)
         if not track_id and not add_submitted then
             local primary = mp.get_property_native('sid')
-            mp.commandv('sub-add', pending_path, 'auto', 'DistilDRBA 弹幕', 'danmaku')
+            mp.commandv('sub-add', pending_path, 'auto', 'RIFE 弹幕', 'danmaku')
             mp.set_property_native('sid', primary or false)
             add_submitted = true
             track_id = find_track(pending_path)
@@ -167,5 +167,5 @@ mp.register_script_message('rife-set-context', function(next_path)
     poll()
 end)
 mp.add_key_binding('d', 'toggle-danmaku', toggle)
-mp.register_script_message('distildrba-danmaku-toggle', toggle)
+mp.register_script_message('rife-danmaku-toggle', toggle)
 poll()

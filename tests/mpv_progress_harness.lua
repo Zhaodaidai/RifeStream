@@ -6,10 +6,10 @@ local position, paused = 10, true
 local writes = {status=0, history=0}
 local getenv, open, rename, remove = os.getenv, io.open, os.rename, os.remove
 os.getenv = function(name)
-    if name=='DISTILDRBA_NATIVE_STATUS' then return 'status' end
-    if name=='DISTILDRBA_NATIVE_SESSION' then return 'session-a' end
-    if name=='DISTILDRBA_PROGRESS' then return 'history' end
-    if name=='DISTILDRBA_PROGRESS_METADATA' then return '{}' end
+    if name=='RIFE_NATIVE_STATUS' then return 'status' end
+    if name=='RIFE_NATIVE_SESSION' then return 'session-a' end
+    if name=='RIFE_PROGRESS' then return 'history' end
+    if name=='RIFE_PROGRESS_METADATA' then return '{}' end
     if name=='RIFE_STARTUP_READY' or name=='RIFE_PERFORMANCE_SAMPLE' then return nil end
     return getenv(name)
 end

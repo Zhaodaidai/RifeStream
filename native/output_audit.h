@@ -1,40 +1,40 @@
-#ifndef DISTILDRBA_OUTPUT_AUDIT_H
-#define DISTILDRBA_OUTPUT_AUDIT_H
+#ifndef RIFE_OUTPUT_AUDIT_H
+#define RIFE_OUTPUT_AUDIT_H
 /* Diagnostic only: explicit opt-in GPU readback. Never enabled for playback. */
-struct distildrba_output_audit {
+struct rife_output_audit {
     bool checked, failed;
     FILE *file;
     uint64_t frames, epoch;
 };
 #ifdef NATIVE_FILTER_STUBS_H
-static void distildrba_audit_frame(struct mp_filter *f, struct distildrba_output_audit *a,
+static void rife_audit_frame(struct mp_filter *f, struct rife_output_audit *a,
                                  struct mp_image *image, uint64_t sequence, int phase) {}
-static void distildrba_audit_close(struct mp_filter *f, struct distildrba_output_audit *a) {}
+static void rife_audit_close(struct mp_filter *f, struct rife_output_audit *a) {}
 #else
 #include <libavutil/sha.h>
 #include <libavutil/mem.h>
 #include "osdep/timer.h"
 
-static void distildrba_audit_fail(struct mp_filter *filter,
-                                  struct distildrba_output_audit *audit)
+static void rife_audit_fail(struct mp_filter *filter,
+                                  struct rife_output_audit *audit)
 {
     audit->failed = true;
     MP_ERR(filter, "output-audit failed; local playback continues, audit is incomplete.\n");
 }
 
-static void distildrba_audit_frame(struct mp_filter *filter,
-    struct distildrba_output_audit *audit, struct mp_image *image,
+static void rife_audit_frame(struct mp_filter *filter,
+    struct rife_output_audit *audit, struct mp_image *image,
     uint64_t sequence, int phase)
 {
     if (!audit->checked) {
         audit->checked = true;
-        const char *path = getenv("DISTILDRBA_OUTPUT_AUDIT");
+        const char *path = getenv("RIFE_OUTPUT_AUDIT");
         if (!path || !path[0]) return;
         /* Exclusive creation: no accidental replacement of earlier evidence. */
         audit->file = fopen(path, "wx");
-        if (!audit->file) { distildrba_audit_fail(filter, audit); return; }
+        if (!audit->file) { rife_audit_fail(filter, audit); return; }
         if (fprintf(audit->file, "sequence,epoch,phase,pts,duration,width,height,format,sha256,readback_hash_ns\n") < 0)
-            distildrba_audit_fail(filter, audit);
+            rife_audit_fail(filter, audit);
     }
     if (!audit->file || audit->failed) return;
     int64_t start = mp_time_ns();
@@ -64,11 +64,11 @@ static void distildrba_audit_frame(struct mp_filter *filter,
         if (ok) ++audit->frames;
     }
     av_free(sha); av_frame_free(&cpu); av_frame_free(&hardware);
-    if (!ok) distildrba_audit_fail(filter, audit);
+    if (!ok) rife_audit_fail(filter, audit);
 }
 
-static void distildrba_audit_close(struct mp_filter *filter,
-                                  struct distildrba_output_audit *audit)
+static void rife_audit_close(struct mp_filter *filter,
+                                  struct rife_output_audit *audit)
 {
     if (!audit->file) return;
     if (fclose(audit->file)) audit->failed = true;

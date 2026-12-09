@@ -11,12 +11,12 @@ mod discovery;
 mod history;
 mod model;
 mod online;
-mod onnx_export;
 #[cfg(windows)]
 mod pc_danmaku;
 mod pipeline;
 mod protocol;
 mod server;
+mod sources;
 
 use anyhow::Result;
 use std::{path::PathBuf, sync::Arc};
@@ -44,7 +44,7 @@ fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!(
-            "rife 2.0.0 — Rust / CPUI\nrife [--headless] [--port PORT] [--bind IP]\nrife --check\nrife --export-onnx WIDTH HEIGHT\nrife protocol URI\nrife protocol install\nRIFE_ROOT overrides the portable application directory."
+            "rife 2.0.0 — Rust / CPUI\nrife [--headless] [--port PORT] [--bind IP]\nrife --check\nrife protocol URI\nrife protocol install\nRIFE_ROOT overrides the portable application directory."
         );
         return Ok(());
     }
@@ -56,16 +56,11 @@ fn main() -> Result<()> {
         let settings = model::Settings::default();
         println!(
             "{}",
-            serde_json::json!({"ui":"cpui","controller":"rust","local_target_fps":settings.local_target_fps,"mobile_target_fps":settings.mobile_target_fps,"local_factor_23976":model::factor(24000./1001.,settings.local_target_fps)?,"mobile_factor_23976":model::factor(24000./1001.,settings.mobile_target_fps)?,"protocol":1,"transport":"mpegts","python_runtime":false})
+            serde_json::json!({"ui":"cpui","controller":"rust","catalog_sources":["hongguo","sorani"],"catalog_columns":4,"episode_click_play":true,"series_queue":true,"next_episode_prebuffer":true,"history_opens_episodes":true,"source_parallel_requests":true,"progressive_details":true,"recommendation_reuse_cache":true,"hongguo_default":"recommendation","cover_score":true,"visible_cover_loading":true,"catalog_infinite_scroll":true,"hongguo_seasons":true,"hongguo_danmaku":true,"persistent_queue_sidebar":true,"catalog_card_click":true,"episode_badge_background":false,"bounded_page_width":true,"catalog_category_selection":true,"source_history_categories":["hongguo","sorani"],"max_source_fps":settings.max_source_fps,"interpolation":settings.interpolation,"ratio_23976":model::ratio(24000./1001.,&settings)?,"protocol":1,"transport":"mpegts","python_runtime":false,"backend":"cuda-native","model":settings.model,"models":["rife-v4.25","rife-v4.22-lite"]})
         );
         return Ok(());
     }
     let root = root_path()?;
-    if let Some(pair) = args.windows(3).find(|a| a[0] == "--export-onnx") {
-        let output = onnx_export::export(&root, pair[1].parse()?, pair[2].parse()?)?;
-        println!("{}", output.display());
-        return Ok(());
-    }
     if args.first().is_some_and(|a| a == "protocol") {
         return protocol::run(&root, &args[1..]);
     }

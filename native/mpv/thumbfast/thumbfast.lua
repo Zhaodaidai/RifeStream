@@ -277,7 +277,7 @@ end
 options.scale_factor = math.floor(options.scale_factor)
 
 -- Project integration: use the exact player selected by the main pipeline.
-local mpv_path = os.getenv("DISTILDRBA_THUMBFAST_MPV") or options.mpv_path
+local mpv_path = os.getenv("RIFE_THUMBFAST_MPV") or options.mpv_path
 local frontend_path
 
 if mpv_path == "mpv" and os_name == "windows" then

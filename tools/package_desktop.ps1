@@ -2,29 +2,25 @@ param([string]$Executable)
 $ErrorActionPreference = 'Stop'
 $ProjectRoot = Split-Path -Parent $PSScriptRoot
 $Destination = Join-Path $ProjectRoot 'dist\rife-desktop'
-$ModelAssets = Join-Path $Destination 'resources\models'
+if (-not (Test-Path "$Destination\runtime\sources\rife-sources.exe")) { throw 'Build source helper with tools/build_sources.ps1 first.' }
+$ModelAssets = Join-Path $Destination 'resources\models\rife'
 New-Item -ItemType Directory -Force -Path $ModelAssets | Out-Null
-foreach ($Asset in @('distildrba-v2-lite.json', 'distildrba-v2-lite.graph.pb', 'distildrba-v2-lite.safetensors')) {
-    Copy-Item -LiteralPath (Join-Path "$ProjectRoot\native\models" $Asset) -Destination $ModelAssets -Force
-}
-if (-not (Test-Path "$Destination\runtime\mpv-native\mpv.exe")) {
-    throw 'Install native MPV dependencies in dist/rife-desktop/runtime/mpv-native first.'
-}
-$ModelDirectory = Join-Path $Destination '.engines\native'
-$ModelFiles = @(Get-ChildItem -LiteralPath $ModelDirectory -Filter '*.onnx' -File)
-$ModelDigests = @{}
-foreach ($ModelFile in $ModelFiles) {
-    $ModelDigests[(Get-FileHash -LiteralPath $ModelFile.FullName -Algorithm SHA256).Hash] = $true
-}
-foreach ($Manifest in Get-ChildItem -LiteralPath $ModelDirectory -Filter '*.json' -File) {
-    $Configuration = (Get-Content -LiteralPath $Manifest.FullName -Raw -Encoding UTF8 | ConvertFrom-Json).configuration
-    if ($Configuration.abi -eq 2 -and $Configuration.model -eq 'distildrba-v2-lite') {
-        if (-not $ModelDigests.ContainsKey([string]$Configuration.onnx)) {
-            throw "Missing ONNX asset for $($Configuration.width)x$($Configuration.height): SHA256 $($Configuration.onnx). Restore the model in $ModelDirectory before packaging."
+Copy-Item -LiteralPath "$ProjectRoot\native\models\rife\rife_v4.25.onnx", "$ProjectRoot\native\models\rife\rife_v4.22_lite.onnx", "$ProjectRoot\native\models\rife\SHA256.json" -Destination $ModelAssets -Force
+$ModelFiles = @(Get-ChildItem -LiteralPath $ModelAssets -File)
+if (-not (Test-Path "$Destination\runtime\mpv-native\rife_cuda.dll")) { throw 'Build native CUDA RIFE first.' }
+if ($Executable) {
+    $Live = Join-Path $Destination 'rife.exe'
+    if (-not (Test-Path $Live) -or (Get-FileHash -LiteralPath $Live).Hash -ne (Get-FileHash -LiteralPath $Executable).Hash) {
+        $Staged = Join-Path $Destination ('rife-stage-' + [guid]::NewGuid().ToString('N') + '.exe')
+        Copy-Item -LiteralPath $Executable -Destination $Staged
+        if (Test-Path $Live) {
+            $Backups = Join-Path $env:LOCALAPPDATA 'rife\build\package-backups'
+            New-Item -ItemType Directory -Force -Path $Backups | Out-Null
+            Move-Item -LiteralPath $Live -Destination (Join-Path $Backups ('rife-' + [guid]::NewGuid().ToString('N') + '.exe'))
         }
+        Move-Item -LiteralPath $Staged -Destination $Live
     }
 }
-if ($Executable) { Copy-Item -LiteralPath $Executable -Destination "$Destination\rife.exe" -Force }
 $Resources = Join-Path $Destination 'resources\mpv'
 New-Item -ItemType Directory -Force -Path "$Resources\thumbfast" | Out-Null
 foreach ($Script in @('status.lua','rife_queue.lua','danmaku.lua','danmaku_native.lua','thumbfast\thumbfast.lua')) {
@@ -49,7 +45,7 @@ try {
     if ($Stderr.Result) { Write-Host $Stderr.Result.TrimEnd() }
     if ($Check.ExitCode -ne 0) { throw "Portable desktop dependency check failed: $($Check.ExitCode)" }
 } finally { $Check.Dispose() }
-$Files = @((Get-Item "$Destination\rife.exe")) + $ModelFiles + @(Get-ChildItem "$Destination\runtime", "$Destination\resources" -Recurse -File |
+$Files = @((Get-Item "$Destination\rife.exe")) + @(Get-ChildItem "$Destination\runtime", "$Destination\resources" -Recurse -File |
     Where-Object { -not $_.FullName.StartsWith("$Destination\runtime\mpv-native\portable_config\cache\", [StringComparison]::OrdinalIgnoreCase) })
 $Checksums = foreach ($File in $Files) {
     $Relative = $File.FullName.Substring($Destination.Length + 1).Replace('\','/')

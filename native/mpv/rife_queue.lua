@@ -6,7 +6,7 @@ local control_path = os.getenv('RIFE_LOCAL_CONTROL')
 local request_path = os.getenv('RIFE_LOCAL_REQUEST')
 local queue_path = os.getenv('RIFE_LOCAL_QUEUE')
 local last_revision = 1
-local active_session = os.getenv('DISTILDRBA_NATIVE_SESSION')
+local active_session = os.getenv('RIFE_NATIVE_SESSION')
 
 local function read(path)
     if not path then return nil end
@@ -60,25 +60,29 @@ if ffi_ok then
 end
 
 local pending
+local active_command
 mp.add_hook('on_load', 50, function()
     if not pending then return end
     local command = pending
+    active_command = command
     pending = nil
     local ok, err = pcall(function()
             local item = command.item
             active_session = command.session
             for name, value in pairs({
-                DISTILDRBA_NATIVE_ENGINE=command.engine,
-                DISTILDRBA_NATIVE_WIDTH=command.width,
-                DISTILDRBA_NATIVE_HEIGHT=command.height,
-                DISTILDRBA_OUTPUT_WIDTH=command.output_width,
-                DISTILDRBA_OUTPUT_HEIGHT=command.output_height,
-                RIFE_FACTOR=command.factor,
-                DISTILDRBA_NATIVE_SESSION=command.session,
-                DISTILDRBA_NATIVE_STATUS=command.root .. '/var/mpv-' .. command.session .. '.json',
-                DISTILDRBA_PROGRESS=command.progress,
-                DISTILDRBA_PROGRESS_METADATA=utils.format_json({title=item.title,official_url=item.source,online_work=item.online_work}),
-                DISTILDRBA_DANMAKU=command.directory .. '/danmaku-control.json',
+                RIFE_NATIVE_MODEL=command.model_path,
+                RIFE_NATIVE_CONFIG=command.config_path,
+                RIFE_NATIVE_WIDTH=command.width,
+                RIFE_NATIVE_HEIGHT=command.height,
+                RIFE_OUTPUT_WIDTH=command.output_width,
+                RIFE_OUTPUT_HEIGHT=command.output_height,
+                RIFE_FACTOR_NUM=command.factor_num,
+                RIFE_FACTOR_DEN=command.factor_den,
+                RIFE_NATIVE_SESSION=command.session,
+                RIFE_NATIVE_STATUS=command.root .. '/var/mpv-' .. command.session .. '.json',
+                RIFE_PROGRESS=command.progress,
+                RIFE_PROGRESS_METADATA=utils.format_json({title=item.title,official_url=item.source,online_work=item.online_work}),
+                RIFE_DANMAKU=command.directory .. '/danmaku-control.json',
             }) do setenv(name, value) end
             mp.commandv('vf', 'remove', '@rife')
             mp.commandv('script-message-to', 'status', 'rife-set-context', utils.format_json({
@@ -89,7 +93,7 @@ mp.add_hook('on_load', 50, function()
             }))
             mp.commandv('script-message-to', 'danmaku', 'rife-set-context', command.directory .. '/danmaku-control.json')
             mp.set_property('force-media-title', item.title or '')
-            if not command.test_mode then mp.commandv('vf', 'add', '@rife:distildrba-cuda') end
+            if not command.test_mode then mp.commandv('vf', 'add', '@rife:rife-cuda') end
     end)
     if not ok then mp.msg.error('RIFE queue reload failed: ' .. tostring(err)) end
 end)
@@ -111,14 +115,138 @@ local function apply(command)
     if not ok then pending = nil; mp.msg.error('RIFE queue loadfile failed: ' .. tostring(err)) end
 end
 
+-- A failed HTTP range seek can make the demuxer resync to the physical
+-- end of the file. Recover the requested clock, never that spurious EOF clock.
+local seek_target, seek_in_flight, seek_paused
+local recovering = false
+local retries = 0
+local retry_timer, end_timer
+local generation = 0
+local advanced_generation
+local function cancel(timer)
+    if timer then timer:kill() end
+end
+local function reset_recovery()
+    generation = generation + 1
+    cancel(retry_timer); retry_timer = nil
+    cancel(end_timer); end_timer = nil
+    seek_target, seek_in_flight = nil, false
+    recovering, retries = false, 0
+    mp.set_property_native('user-data/rife-seek-recovery', false)
+end
+local function context()
+    local command = active_command or read(control_path)
+    if command and command.session == active_session and command.media then return command end
+end
+local function remote(command)
+    return command and command.media.video:match('^https?://') ~= nil
+end
+local function at_end(command)
+    local finish = mp.get_property_number('duration')
+    if command and command.length and command.length > 0 then
+        finish = command.start + command.length
+    end
+    return finish and seek_target and seek_target >= finish - 1
+end
+local function recover_seek()
+    local command = context()
+    if not remote(command) or not seek_target or at_end(command) then return false end
+    recovering = true
+    mp.set_property_native('user-data/rife-seek-recovery', true)
+    cancel(end_timer); end_timer = nil
+    if retry_timer then return true end
+    if retries >= 3 then
+        mp.msg.error('HTTP seek recovery exhausted; retaining the current episode and progress')
+        mp.commandv('show-text', '跳转网络请求失败，请重试跳转', 5000)
+        return true
+    end
+    retries = retries + 1
+    local owned = generation
+    retry_timer = mp.add_timeout(0.5 * retries, function()
+        retry_timer = nil
+        if owned ~= generation then return end
+        local current = context()
+        if not current or current.session ~= command.session then return end
+        local retry = {}
+        for key, value in pairs(current) do retry[key] = value end
+        retry.start = seek_target
+        -- Preserve an existing skip-outro boundary across the reopen.
+        if current.length and current.length > 0 then
+            retry.length = math.max(0, current.start + current.length - seek_target)
+        end
+        mp.msg.warn('Reopening the same HTTP media after a failed seek at ' .. seek_target)
+        apply(retry)
+    end)
+    return true
+end
+mp.register_event('seek', function()
+    if recovering then return end
+    seek_target = mp.get_property_number('time-pos')
+    seek_paused = mp.get_property_bool('pause', false)
+    seek_in_flight = true
+    retries = 0
+end)
+mp.observe_property('time-pos', 'number', function(_, position)
+    if seek_in_flight and not recovering and position and
+       mp.get_property_bool('seeking', false) then
+        seek_target = position
+    end
+end)
+mp.register_event('file-loaded', function()
+    if recovering then
+        mp.set_property_bool('pause', seek_paused == true)
+    elseif active_command then
+        -- keep-open pauses at EOF; a controller-requested next file must resume.
+        mp.set_property_bool('pause', false)
+    end
+end)
+mp.register_event('playback-restart', function()
+    local position = mp.get_property_number('time-pos')
+    if not seek_target or (position and math.abs(position - seek_target) <= 5) then
+        reset_recovery()
+    end
+end)
+mp.enable_messages('warn')
+mp.register_event('log-message', function(event)
+    if not seek_in_flight or not event.text then return end
+    if event.text:find('Seek failed', 1, true) or
+       event.text:find('Corrupt file detected', 1, true) then
+        recover_seek()
+    end
+end)
 local function poll()
     local command = read(control_path)
     if command and command.revision and command.revision > last_revision then
+        reset_recovery()
         last_revision = command.revision
+        active_command = command
         apply(command)
     end
 end
 mp.add_periodic_timer(0.2, poll)
-mp.register_event('end-file', function(event)
-    if event.reason == 'eof' then mp.commandv('script-message', 'rife_queue_next') end
+local function finish(reason)
+    if reason ~= 'eof' and reason ~= 'error' then return end
+    if recovering or (seek_in_flight and not at_end(context())) then
+        if recover_seek() then return end
+    end
+    if reason == 'eof' and advanced_generation ~= generation then
+        -- FFmpeg's asynchronous seek-error log can follow end-file. Give it a
+        -- chance to claim recovery before dispatching an irreversible next item.
+        local owned = generation
+        cancel(end_timer)
+        end_timer = mp.add_timeout(0.15, function()
+            end_timer = nil
+            if owned ~= generation or recovering or advanced_generation == owned then return end
+            advanced_generation = owned
+            mp.commandv('script-message', 'rife_queue_next')
+        end)
+    end
+end
+mp.register_event('end-file', function(event) finish(event.reason) end)
+-- With keep-open=yes, reaching EOF pauses on the last frame without unloading
+-- the file, so end-file is not emitted until a later load/stop. Watch the actual
+-- EOF state too; both paths share recovery, debounce and once-per-generation guards.
+mp.observe_property('eof-reached', 'bool', function(_, reached)
+    if reached then finish('eof') end
 end)
+mp.register_event('shutdown', reset_recovery)

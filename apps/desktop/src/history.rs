@@ -40,7 +40,10 @@ pub fn history(root: &Path) -> Result<Value> {
             .map(|i| i.source.as_str())
             .or_else(|| v["official_url"].as_str())
             .unwrap_or("");
-        let category = if online::official(source) {
+        let source_provider = crate::sources::provider(source);
+        let category = if let Some(ref provider) = source_provider {
+            provider.as_str()
+        } else if online::official(source) {
             "platform"
         } else {
             "local"
@@ -50,7 +53,7 @@ pub fn history(root: &Path) -> Result<Value> {
             .filter(|work| work.is_object())
             .unwrap_or(&v["online_work"]);
         let fallback_series = title.split(" - ").next().unwrap_or(title).trim();
-        let series = if category == "platform" {
+        let series = if category != "local" {
             work["title"]
                 .as_str()
                 .map(str::trim)
@@ -109,6 +112,44 @@ pub fn remove(root: &Path, id: &str) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn source_history_survives_queue_removal_and_separates_same_titles() {
+        let root =
+            std::env::temp_dir().join(format!("rife-sources-history-{}", uuid::Uuid::new_v4()));
+        let c = crate::controller::Controller::open(root.clone()).unwrap();
+        let mut ids = Vec::new();
+        for provider in ["hongguo", "sorani"] {
+            let source = format!("https://rife-source.invalid/{provider}/fixture");
+            c.add_catalog(&[json!({"url":source,"title":"同名作品 - 第1集","online_work":{"title":"同名作品","provider":provider,"id":format!("{provider}:1")}})]).unwrap();
+            let state = c.snapshot();
+            let item = state["items"].as_array().unwrap().last().unwrap();
+            let id = item["id"].as_str().unwrap().to_owned();
+            atomic_json(&progress_path(&root,&id),&json!({"position":42.0,"title":item["title"],"official_url":source,"online_work":item["online_work"],"session_id":id})).unwrap();
+            ids.push(id);
+        }
+        let result = history(&root).unwrap();
+        assert_eq!(result["items"].as_array().unwrap().len(), 2);
+        for provider in ["hongguo", "sorani"] {
+            assert!(
+                result["items"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|i| i["category"] == provider && i["position"] == 42.0)
+            );
+        }
+        for id in ids {
+            c.remove(&id).unwrap();
+        }
+        assert_eq!(
+            history(&root).unwrap()["items"].as_array().unwrap().len(),
+            2
+        );
+        let _ = fs::remove_dir_all(root);
+        println!(
+            "SOURCE_HISTORY_VERIFIED hongguo=42 sorani=42 same_title=separate queue_removed=retained"
+        );
+    }
     #[test]
     fn retained_work_covers_and_platform_local_categories() {
         let root = std::env::temp_dir().join(format!("rife-history-{}", uuid::Uuid::new_v4()));

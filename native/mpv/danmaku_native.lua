@@ -1,7 +1,7 @@
 -- Control-only bridge: GPU rendering and the high-resolution clock live outside Lua.
 local mp = require 'mp'
 local utils = require 'mp.utils'
-local path = os.getenv('DISTILDRBA_DANMAKU')
+local path = os.getenv('RIFE_DANMAKU')
 local context_key, current, override
 local timer
 local function read(filename)
@@ -48,7 +48,7 @@ local function toggle()
     mp.osd_message(override and '弹幕：开' or '弹幕：关')
 end
 mp.add_key_binding('d', 'toggle-danmaku', toggle)
-mp.register_script_message('distildrba-danmaku-toggle', toggle)
+mp.register_script_message('rife-danmaku-toggle', toggle)
 mp.register_event('file-loaded', poll)
 timer = mp.add_periodic_timer(.5, poll)
 mp.add_timeout(8, function()

@@ -30,7 +30,6 @@ __pycache__/
 
 /apps/android/akdanmaku/build/
 
-/native/rust-core/target/
 
 # Local Android tool configuration and caches
 /apps/android/local.properties

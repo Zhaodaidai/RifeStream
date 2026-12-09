@@ -48,6 +48,7 @@ pub fn router(c: Arc<Controller>) -> Router {
         .route("/api/danmaku/source", post(danmaku_source))
         .route("/api/online/resolvers", get(resolvers).post(save_resolvers))
         .route("/api/online/search", get(search))
+        .route("/api/online/categories", get(source_categories))
         .route("/api/online/episodes", get(episodes))
         .route("/mobile-ts/{id}/{file}", get(media))
         .fallback(|| async {
@@ -70,8 +71,13 @@ async fn rife_progress(State(c): State<Arc<Controller>>, Json(v): Json<Value>) -
     Ok(Json(json!({"protocol":1,"ok":true})))
 }
 async fn rife_stop(State(c): State<Arc<Controller>>, Json(v): Json<Value>) -> ApiResult {
-    let session = v["session_id"].as_str().ok_or_else(|| error("Missing session_id"))?.to_owned();
-    let playback = v["playback_id"].as_u64().ok_or_else(|| error("Missing playback_id"))?;
+    let session = v["session_id"]
+        .as_str()
+        .ok_or_else(|| error("Missing session_id"))?
+        .to_owned();
+    let playback = v["playback_id"]
+        .as_u64()
+        .ok_or_else(|| error("Missing playback_id"))?;
     work(move || c.mobile_stop(&session, playback)).await?;
     Ok(Json(json!({"protocol":1,"ok":true})))
 }
@@ -254,9 +260,31 @@ async fn save_resolvers(State(c): State<Arc<Controller>>, Json(v): Json<Value>) 
         work(move || crate::online::save_config(&root, v)).await?,
     ))
 }
-async fn search(Query(q): Query<HashMap<String, String>>) -> ApiResult {
+async fn search(
+    State(c): State<Arc<Controller>>,
+    Query(q): Query<HashMap<String, String>>,
+) -> ApiResult {
     Ok(Json(
         work(move || {
+            let provider = q.get("provider").map(String::as_str).unwrap_or("bilibili");
+            if crate::sources::supported(provider) {
+                return crate::sources::catalog(
+                    &c.root,
+                    provider,
+                    q.get("q")
+                        .or(q.get("keyword"))
+                        .map(String::as_str)
+                        .unwrap_or(""),
+                    q.get("page").and_then(|p| p.parse().ok()).unwrap_or(1),
+                    q.get("category")
+                        .map(String::as_str)
+                        .unwrap_or(if provider == "hongguo" {
+                            "short_play"
+                        } else {
+                            ""
+                        }),
+                );
+            }
             crate::online::search(
                 q.get("provider").map(String::as_str).unwrap_or("bilibili"),
                 q.get("q")
@@ -268,9 +296,20 @@ async fn search(Query(q): Query<HashMap<String, String>>) -> ApiResult {
         .await?,
     ))
 }
-async fn episodes(Query(q): Query<HashMap<String, String>>) -> ApiResult {
+async fn episodes(
+    State(c): State<Arc<Controller>>,
+    Query(q): Query<HashMap<String, String>>,
+) -> ApiResult {
     Ok(Json(
         work(move || {
+            let provider = q.get("provider").map(String::as_str).unwrap_or("bilibili");
+            if crate::sources::supported(provider) {
+                return crate::sources::episodes(
+                    &c.root,
+                    provider,
+                    q.get("id").map(String::as_str).unwrap_or(""),
+                );
+            }
             crate::online::episodes(
                 q.get("provider").map(String::as_str).unwrap_or("bilibili"),
                 q.get("id").map(String::as_str).unwrap_or(""),
@@ -315,9 +354,9 @@ async fn media(
         let stream = async_stream::stream! {
             let mut buf=vec![0u8;64*1024];
             loop{
-                let state=c.snapshot();if state["session_id"]!=id||state["phase"]=="failed"||state["phase"]=="stopped"{break;}
+                let Some(streaming)=c.media_stream_state(&id) else {break;};
                 let n=match f.read(&mut buf).await {Ok(n)=>n,Err(e)=>{yield Err::<bytes::Bytes,std::io::Error>(e);break;}};
-                if n==0{if state["streaming"] != true {break;}tokio::time::sleep(Duration::from_millis(50)).await;continue;}
+                if n==0{if !streaming {break;}tokio::time::sleep(Duration::from_millis(50)).await;continue;}
                 yield Ok::<bytes::Bytes,std::io::Error>(bytes::Bytes::copy_from_slice(&buf[..n]));
             }
         };
@@ -435,23 +474,43 @@ mod http_tests {
             s.phase = "ready".into();
             s.playlist.play_generation = 9;
         }
-        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
         let address = listener.local_addr().unwrap();
         let app = router(c.clone());
         let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let client = reqwest::Client::new();
         let url = format!("http://{address}/api/rife/v1/stop");
-        for body in [json!({}), json!({"session_id":"old","playback_id":9}), json!({"session_id":"owned","playback_id":8})] {
-            assert_eq!(client.post(&url).json(&body).send().await.unwrap().status(), 400);
+        for body in [
+            json!({}),
+            json!({"session_id":"old","playback_id":9}),
+            json!({"session_id":"owned","playback_id":8}),
+        ] {
+            assert_eq!(
+                client.post(&url).json(&body).send().await.unwrap().status(),
+                400
+            );
             assert_eq!(c.state.lock().unwrap().phase, "ready");
         }
         for _ in 0..2 {
-            assert_eq!(client.post(&url).json(&json!({"session_id":"owned","playback_id":9})).send().await.unwrap().status(), 200);
+            assert_eq!(
+                client
+                    .post(&url)
+                    .json(&json!({"session_id":"owned","playback_id":9}))
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                200
+            );
             let s = c.state.lock().unwrap();
             assert_eq!(s.phase, "stopped");
             assert!(s.session.is_none());
         }
-        println!("PLAYER_EXIT_HTTP stale=400 unchanged=ready owned=200 phase=stopped session=null retry=200");
+        println!(
+            "PLAYER_EXIT_HTTP stale=400 unchanged=ready owned=200 phase=stopped session=null retry=200"
+        );
         task.abort();
         let _ = fs::remove_dir_all(root);
     }
@@ -725,4 +784,16 @@ mod native_danmaku_tests {
         assert_eq!(serde_json::from_str::<Value>(&body).unwrap(), payload);
         assert_eq!(stale, 404);
     }
+}
+
+async fn source_categories(
+    State(c): State<Arc<Controller>>,
+    Query(q): Query<HashMap<String, String>>,
+) -> ApiResult {
+    Ok(Json(
+        work(move || {
+            crate::sources::categories(&c.root, q.get("provider").map(String::as_str).unwrap_or(""))
+        })
+        .await?,
+    ))
 }

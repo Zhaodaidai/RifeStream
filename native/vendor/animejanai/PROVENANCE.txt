@@ -1,0 +1,2 @@
+C ABI header: animejanai-inference v0.33.0, commit 5d2aa649052439d988306e0d94e768cfe5fbc116.
+Runtime DLLs and FP16 RIFE models copied from the user-provided Frelio distribution. Native kernels required by startup log verification; cached-only policy 2 disables engine builds and backend fallback.

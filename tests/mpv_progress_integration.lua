@@ -1,6 +1,6 @@
 local mp=require 'mp'
 local utils=require 'mp.utils'
-local path=os.getenv('DISTILDRBA_NATIVE_STATUS')
+local path=os.getenv('RIFE_NATIVE_STATUS')
 local started=false
 local saved
 local function status()

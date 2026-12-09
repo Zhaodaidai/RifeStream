@@ -1,19 +1,4 @@
-#ifndef DISTILDRBA_TIMING_H
-#define DISTILDRBA_TIMING_H
-
-static inline int distildrba_valid_factor(int factor)
-{
-    return factor >= 2;
+#pragma once
+static inline int rife_valid_ratio(int n, int d) {
+    return (d == 1 && (n == 1 || n == 2 || n == 3 || n == 4)) || ((n == 5 || n == 7) && d == 2);
 }
-
-static inline int distildrba_window_offset(float fraction)
-{
-    return fraction < 0.5f ? 0 : 1;
-}
-
-static inline float distildrba_window_time(float fraction)
-{
-    return fraction < 0.5f ? 1 + fraction : fraction;
-}
-
-#endif

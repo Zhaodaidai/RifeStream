@@ -5,6 +5,7 @@ $ProjectRoot = Split-Path -Parent $PSScriptRoot
 $BuildRoot = Join-Path $RifeDevHome 'build\desktop'
 Push-Location $ProjectRoot
 try {
+    & "$PSScriptRoot\build_sources.ps1"
     & cargo test --locked --target-dir $BuildRoot
     if ($LASTEXITCODE -ne 0) { throw 'Rust tests failed' }
     $BuildArgs = @('build', '--locked', '--target-dir', $BuildRoot)

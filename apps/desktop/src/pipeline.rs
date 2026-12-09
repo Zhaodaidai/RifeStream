@@ -1,4 +1,4 @@
-use crate::model::{Item, Settings, atomic_json, factor, read_json};
+use crate::model::{Item, Settings, atomic_json, ratio, read_json};
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -89,8 +89,11 @@ pub fn check(root: &Path) -> Result<()> {
         "mpv.exe",
         "ffmpeg.exe",
         "ffprobe.exe",
-        "distildrba_cuda.dll",
-        "trtexec.exe",
+        "rife_cuda.dll",
+        "aji.dll",
+        "aji_trt.dll",
+        "nvinfer_11.dll",
+        "cudart64_13.dll",
     ] {
         let p = root.join("runtime/mpv-native").join(name);
         if !p.is_file() {
@@ -102,12 +105,17 @@ pub fn check(root: &Path) -> Result<()> {
         .args(["--no-config", "--vf=help"])
         .output()?;
     if !out.status.success()
-        || !String::from_utf8_lossy(&out.stdout).contains("distildrba-cuda")
-            && !String::from_utf8_lossy(&out.stderr).contains("distildrba-cuda")
+        || !String::from_utf8_lossy(&out.stdout).contains("rife-cuda")
+            && !String::from_utf8_lossy(&out.stderr).contains("rife-cuda")
     {
-        bail!("MPV does not expose distildrba-cuda");
+        bail!("MPV does not expose rife-cuda");
     }
-    println!("OK native CUDA filter; Rust controller does not invoke Python");
+    for model in ["rife-v4.25", "rife-v4.22-lite"] {
+        println!("OK {}", rife_model(root, model)?.display());
+    }
+    println!(
+        "OK native CUDA RIFE filter; native kernels enforced; no TensorRT engine builds or Python runtime"
+    );
     Ok(())
 }
 
@@ -184,7 +192,9 @@ pub fn probe(
             } else {
                 rate(s["r_frame_rate"].as_str().unwrap_or("0/1"))
             };
-            factor(fps, 130)?;
+            if !fps.is_finite() || fps <= 0. {
+                bail!("Invalid source FPS");
+            }
             let width = s["width"].as_u64().context("Missing width")? as u32;
             let height = s["height"].as_u64().context("Missing height")? as u32;
             if width == 0 || height == 0 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
@@ -233,92 +243,40 @@ pub fn dimensions(w: u32, h: u32, scale: bool) -> (u32, u32) {
         ((f64::from(h) * s / 2.).floor() as u32 * 2).max(2),
     )
 }
-pub fn engine(root: &Path, w: u32, h: u32) -> Result<PathBuf> {
-    let dir = root.join(".engines/native");
-    fs::create_dir_all(&dir)?;
-    let gpu = command("nvidia-smi.exe")
-        .args([
-            "--id=0",
-            "--query-gpu=uuid,driver_version",
-            "--format=csv,noheader",
-        ])
-        .output()?;
-    if !gpu.status.success() {
-        bail!("nvidia-smi failed");
-    }
-    let identity = String::from_utf8(gpu.stdout)?.trim().to_string();
-    let trtexec = root.join("runtime/mpv-native/trtexec.exe");
-    let trt_hash = hash(&trtexec)?;
-    let manifests: Vec<_> = fs::read_dir(&dir)?
-        .filter_map(|p| p.ok().map(|p| p.path()))
-        .filter(|p| p.extension().is_some_and(|e| e == "json"))
-        .collect();
-    let mut onnx_digest = None;
-    for path in manifests {
-        let Some(m) = read_json(&path) else { continue };
-        let c = &m["configuration"];
-        if c["abi"] != 2
-            || c["width"] != w
-            || c["height"] != h
-            || c["model"] != "distildrba-v2-lite"
-        {
-            continue;
-        }
-        onnx_digest = c["onnx"].as_str().map(String::from);
-        let file = path.with_extension("engine");
-        if c["gpu"] == identity
-            && c["trtexec"] == trt_hash
-            && file.is_file()
-            && m["sha256"].as_str() == Some(hash(&file)?.as_str())
-        {
-            return Ok(file);
-        }
-    }
-    // Export directly from bundled weights when no matching cached ONNX exists.
-    let named = dir.join(format!("distildrba-{w}x{h}.onnx"));
-    let onnx = if named.is_file() {
-        named
-    } else {
-        let cached = fs::read_dir(&dir)?
-            .filter_map(|p| p.ok().map(|p| p.path()))
-            .find(|p| {
-                p.extension().is_some_and(|e| e == "onnx")
-                    && onnx_digest.is_some()
-                    && hash(p).ok() == onnx_digest
-            });
-        match cached {
-            Some(path) => path,
-            None => crate::onnx_export::export(root, w, h)
-                .context("Rust weights-to-ONNX export failed")?,
-        }
+pub fn rife_model(root: &Path, model: &str) -> Result<PathBuf> {
+    let file = match model {
+        "rife-v4.25" => "rife_v4.25.onnx",
+        "rife-v4.22-lite" => "rife_v4.22_lite.onnx",
+        _ => bail!("Unsupported RIFE model: {model}"),
     };
-    let config = json!({"abi":2,"model":"distildrba-v2-lite","width":w,"height":h,"gpu":identity,"onnx":hash(&onnx)?,"trtexec":trt_hash,"precision":"fp16-fp32-io","workspace":0});
-    let key = format!("{:x}", Sha256::digest(serde_json::to_vec(&config)?));
-    let target = dir.join(format!("distildrba-v2-lite-{}.engine", &key[..32]));
-    let tmp = target.with_extension("tmp.engine");
-    let out = command(&trtexec)
-        .args([
-            format!("--onnx={}", onnx.display()),
-            format!("--saveEngine={}", tmp.display()),
-            "--device=0".into(),
-            "--fp16".into(),
-            "--noTF32".into(),
-            "--skipInference".into(),
-        ])
-        .output()?;
-    fs::write(
-        root.join("var/tensorrt-build.log"),
-        [out.stdout, out.stderr].concat(),
-    )?;
-    if !out.status.success() || !tmp.is_file() {
-        bail!("TensorRT engine build failed; see var/tensorrt-build.log");
+    let path = root.join("resources/models/rife").join(file);
+    if !path.is_file() {
+        bail!("Missing bundled RIFE model: {}", path.display());
     }
-    fs::rename(tmp, &target)?;
-    atomic_json(
-        &target.with_extension("json"),
-        &json!({"configuration":config,"sha256":hash(&target)?}),
+    let manifest: Value =
+        serde_json::from_slice(&fs::read(root.join("resources/models/rife/SHA256.json"))?)?;
+    if manifest[file].as_str() != Some(hash(&path)?.as_str()) {
+        bail!("RIFE model integrity check failed: {file}");
+    }
+    Ok(path)
+}
+
+pub fn rife_config(root: &Path, model: &str, session: &str) -> Result<PathBuf> {
+    let code = match model {
+        "rife-v4.25" => 425,
+        "rife-v4.22-lite" => 4221,
+        _ => bail!("Unsupported RIFE model"),
+    };
+    let dir = root.join("var/rife-config");
+    fs::create_dir_all(&dir)?;
+    let path = dir.join(format!("{session}.conf"));
+    fs::write(
+        &path,
+        format!(
+            "[global]\nconfig_version=3\nbackend=TensorRT\nlogging=yes\nnative=on\nreuse_held_frames=no\n\n[slot_1]\nprofile_name=RIFE native\nchain_1_upscale=no\nchain_1_rife=yes\nchain_1_rife_model={code}\nchain_1_rife_factor_numerator=2\nchain_1_rife_factor_denominator=1\nchain_1_rife_before_upscale=yes\nchain_1_rife_scene_detect_threshold=0.15\n"
+        ),
     )?;
-    Ok(target)
+    Ok(path)
 }
 
 pub struct OwnedChild(Child);
@@ -501,14 +459,12 @@ pub fn start(
 ) -> Result<Playback> {
     let (ow, oh) = dimensions(media.width, media.height, settings.scale_1080p);
     let (w, h) = (ow.div_ceil(64) * 64, oh.div_ceil(64) * 64);
-    let engine = engine(root, w, h)?;
+    let model = rife_model(root, &settings.model)?;
+    let config = rife_config(root, &settings.model, session)?;
     let mobile = settings.output == "mobile";
     let native = root.join("runtime/mpv-native");
-    let target = if mobile {
-        settings.mobile_target_fps
-    } else {
-        settings.local_target_fps
-    };
+    let (numerator, denominator) = ratio(media.fps, settings)?;
+    let target = media.fps * f64::from(numerator) / f64::from(denominator);
     let length = if settings.skip_outro {
         media
             .duration
@@ -528,15 +484,17 @@ pub fn start(
     }
     let mut env = BTreeMap::<String, String>::new();
     for (k, v) in [
-        ("DISTILDRBA_NATIVE_DLL", native.join("distildrba_cuda.dll")),
-        ("DISTILDRBA_NATIVE_ENGINE", engine.clone()),
+        ("RIFE_NATIVE_DLL", native.join("rife_cuda.dll")),
+        ("RIFE_NATIVE_MODEL", model.clone()),
+        ("RIFE_AJI_DLL", native.join("aji.dll")),
+        ("RIFE_NATIVE_CONFIG", config.clone()),
         (
-            "DISTILDRBA_NATIVE_STATUS",
+            "RIFE_NATIVE_STATUS",
             root.join(format!("var/mpv-{session}.json")),
         ),
-        ("DISTILDRBA_THUMBFAST_MPV", native.join("mpv.exe")),
+        ("RIFE_THUMBFAST_MPV", native.join("mpv.exe")),
         (
-            "DISTILDRBA_PROGRESS",
+            "RIFE_PROGRESS",
             if mobile {
                 directory.join("encoder-progress.json")
             } else {
@@ -547,16 +505,17 @@ pub fn start(
         env.insert(k.into(), v.to_string_lossy().into());
     }
     for (k, v) in [
-        ("DISTILDRBA_NATIVE_WIDTH", w.to_string()),
-        ("DISTILDRBA_NATIVE_HEIGHT", h.to_string()),
-        ("DISTILDRBA_OUTPUT_WIDTH", ow.to_string()),
-        ("DISTILDRBA_OUTPUT_HEIGHT", oh.to_string()),
-        ("RIFE_FACTOR", factor(media.fps, target)?.to_string()),
+        ("RIFE_NATIVE_WIDTH", w.to_string()),
+        ("RIFE_NATIVE_HEIGHT", h.to_string()),
+        ("RIFE_OUTPUT_WIDTH", ow.to_string()),
+        ("RIFE_OUTPUT_HEIGHT", oh.to_string()),
+        ("RIFE_FACTOR_NUM", numerator.to_string()),
+        ("RIFE_FACTOR_DEN", denominator.to_string()),
         ("RIFE_SCENE_MODE", "1".into()),
         ("RIFE_GPU", "0".into()),
-        ("DISTILDRBA_NATIVE_SESSION", session.into()),
+        ("RIFE_NATIVE_SESSION", session.into()),
         (
-            "DISTILDRBA_PROGRESS_METADATA",
+            "RIFE_PROGRESS_METADATA",
             json!({"title":item.title,"official_url":item.source,"online_work":item.online_work})
                 .to_string(),
         ),
@@ -584,11 +543,27 @@ pub fn start(
         "--deinterlace=no".into(),
         "--hwdec-software-fallback=no".into(),
         "--hwdec-extra-frames=16".into(),
-        "--vf=@rife:distildrba-cuda".into(),
+        "--vf=@rife:rife-cuda".into(),
         "--cuda-decode-device=0".into(),
         format!("--start={start}"),
         format!("--force-media-title={}", item.title),
     ];
+    if !mobile {
+        // An interrupted HTTP range followed by a transient 5xx must retry the
+        // same byte offset, rather than make an uncached seek look like EOF.
+        args.extend(
+            [
+                "--stream-lavf-o-append=reconnect=1",
+                "--stream-lavf-o-append=reconnect_on_network_error=1",
+                "--stream-lavf-o-append=reconnect_on_http_error=5xx",
+                "--stream-lavf-o-append=reconnect_max_retries=4",
+                "--stream-lavf-o-append=reconnect_delay_max=2",
+                "--stream-lavf-o-append=reconnect_delay_total_max=8",
+                "--stream-lavf-o-append=respect_retry_after=0",
+            ]
+            .map(String::from),
+        );
+    }
     let format = input_format(&media.video);
     if !format.is_empty() {
         args.push(format!("--demuxer-lavf-format={format}"));
@@ -675,18 +650,18 @@ pub fn start(
         }
         mux = Some(OwnedChild(child));
         for (k, v) in [
-            ("DISTILDRBA_FRAME_SINK", "nvenc_ts".into()),
+            ("RIFE_FRAME_SINK", "nvenc_ts".into()),
             (
-                "DISTILDRBA_MOBILE_OUTPUT",
+                "RIFE_MOBILE_OUTPUT",
                 format!("tcp://127.0.0.1:{port}?timeout=2000000"),
             ),
             (
-                "DISTILDRBA_MOBILE_TARGET_FPS",
-                settings.mobile_target_fps.to_string(),
+                "RIFE_MOBILE_TARGET_FPS",
+                (target.ceil() as u32).clamp(1, 1000).to_string(),
             ),
-            ("DISTILDRBA_MOBILE_START", start.to_string()),
+            ("RIFE_MOBILE_START", start.to_string()),
             (
-                "DISTILDRBA_MOBILE_END",
+                "RIFE_MOBILE_END",
                 if length > 0. {
                     (start + length).to_string()
                 } else {
@@ -787,7 +762,7 @@ pub fn start(
             .map(String::from),
         );
         env.insert(
-            "DISTILDRBA_DANMAKU".into(),
+            "RIFE_DANMAKU".into(),
             directory
                 .join("danmaku-control.json")
                 .to_string_lossy()
@@ -813,7 +788,7 @@ pub fn start(
             local_control.as_ref().unwrap(),
             &json!({
                 "revision":1,"session":session,"directory":directory,"item":item,"media":media,
-                "start":start,"length":length,"engine":engine,"factor":factor(media.fps,target)?,
+                "start":start,"length":length,"model_path":model,"config_path":config,"factor_num":numerator,"factor_den":denominator,
                 "width":w,"height":h,"output_width":ow,"output_height":oh,
                 "progress":crate::model::progress_path(root,&item.id),"target_fps":target,"root":root
             }),
@@ -1014,7 +989,8 @@ pub fn reload_local(
     }
     let (ow, oh) = dimensions(media.width, media.height, settings.scale_1080p);
     let (w, h) = (ow.div_ceil(64) * 64, oh.div_ceil(64) * 64);
-    let engine = engine(root, w, h)?;
+    let model = rife_model(root, &settings.model)?;
+    let config = rife_config(root, &settings.model, session)?;
     let length = if settings.skip_outro {
         media
             .duration
@@ -1033,10 +1009,10 @@ pub fn reload_local(
     atomic_json(
         control,
         &json!({"revision":revision,"session":session,"directory":directory,
-        "item":item,"media":media,"input_format":input_format(&media.video),"start":start,"length":length,"engine":engine,
-        "factor":factor(media.fps,settings.local_target_fps)?,"width":w,"height":h,
+        "item":item,"media":media,"input_format":input_format(&media.video),"start":start,"length":length,"model_path":model,"config_path":config,
+        "factor_num":ratio(media.fps,settings)?.0,"factor_den":ratio(media.fps,settings)?.1,"width":w,"height":h,
         "output_width":ow,"output_height":oh,"progress":crate::model::progress_path(root,&item.id),
-        "target_fps":settings.local_target_fps,"root":root}),
+        "target_fps":media.fps * f64::from(ratio(media.fps,settings)?.0) / f64::from(ratio(media.fps,settings)?.1),"root":root}),
     )?;
     for worker in &mut playback.workers {
         let _ = worker.kill();

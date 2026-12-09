@@ -643,13 +643,14 @@ fn run_inner(pid: u32, writer: &Writer, report: &std::path::Path, args: &[String
             dirty = true;
         }
         if viewport != last_view {
-            renderer.invalidate_cache();
+            // Position/letterbox changes only move textures; the renderer tracks actual font pixels.
             last_view = viewport;
             dirty = true;
         }
         let visible = unsafe { IsWindowVisible(owner).as_bool() && !IsIconic(owner).as_bool() }
             && !clock.idle
-            && scene.settings.enabled;
+            && scene.settings.enabled
+            && scene.settings.opacity > 0.;
         let visibility_changed = visible != shown;
         if visibility_changed {
             unsafe {
@@ -686,13 +687,15 @@ fn run_inner(pid: u32, writer: &Writer, report: &std::path::Path, args: &[String
             || visibility_changed
             || stationary_changed
         {
-            let stats = json!({"renderer":"dcomp-d2d","state":"ready","session":session,"frames":frames,"samples":samples,
+            let (cache_bytes, rasterizations, cache_hits, vector_fallbacks, cached_phases) =
+                renderer.cache_stats();
+            let stats = json!({"cache_bytes":cache_bytes,"rasterizations":rasterizations,"cache_hits":cache_hits,"vector_fallbacks":vector_fallbacks,"subpixel_phases":cached_phases,"renderer":"dcomp-d2d","state":"ready","session":session,"frames":frames,"samples":samples,
                 "active":indices.len(),"selection_scans":active_window.scans,"paused":!clock.moving(),"visible":shown,"position":time,"cache":renderer.cache_count(),
                 "elapsed":started.elapsed().as_secs_f64(),"hwnd":hwnd.0 as usize,"owner":owner.0 as usize});
             crate::model::atomic_json(report, &stats)?;
             send(
                 writer,
-                json!(["set_property", "user-data/distildrba-danmaku", stats]),
+                json!(["set_property", "user-data/rife-danmaku", stats]),
             )?;
             last_report = Instant::now();
         }

@@ -1,18 +1,3 @@
-# DistilDRBA v2_lite export assets
+# Native CUDA RIFE models
 
-These are persistent model assets, not engine caches. Packaging copies them to
-`resources/models`. Keep them when deleting `.engines`.
-
-- `distildrba-v2-lite.safetensors`: 98 named F32 parameter tensors (21,204,912 raw bytes).
-- `distildrba-v2-lite.graph.pb`: ONNX architecture and tensor schemas, with parameter data removed.
-- `distildrba-v2-lite.json`: asset SHA256 checksums and 56 spatial constant recipes.
-
-Provenance: weights and architecture were recovered losslessly from the existing
-archived ONNX, SHA256 `f68077ad5e0f1ae9d54460df258ff0198ef8d738c242864fe5af6ad7cb8569ee`.
-The original PyTorch checkpoint was absent. All 98 parameter tensors are identical
-across the separately exported 1472x1088, 1920x832 and 3840x2176 reference models.
-The Rust exporter builds the requested spatial constants, restores initializers
-from safetensors and writes ONNX directly; no Python or Torch is used at runtime.
-
-This is a fixed-architecture model exporter, not a general `.pth` interpreter.
-Checksums reject modified/corrupted assets before an ONNX file is committed.
+`rife/rife_v4.25.onnx` and `rife/rife_v4.22_lite.onnx` are copied unchanged from the user-provided Frelio distribution (`runtime/animejanai/rife`). Upstream model pack: https://github.com/the-database/animejanai-inference/releases/tag/models-rife-fp16-2 . SHA256.json locks the shipped bytes. The Rust runtime verifies the selected model before playback. These models execute through libaji native kernels; no DistilDRBA export or TensorRT engine build is used.
