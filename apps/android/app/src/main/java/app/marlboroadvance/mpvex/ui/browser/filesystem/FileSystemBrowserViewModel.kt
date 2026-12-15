@@ -267,7 +267,7 @@ class FileSystemBrowserViewModel(
           Log.d(TAG, "Successfully deleted folder: ${folder.path}")
         } else {
           failureCount++
-          Log.w(TAG, "Failed to delete folder: ${folder.path}")
+          Log.w(TAG, "删除失败 folder: ${folder.path}")
         }
       } catch (e: Exception) {
         Log.e(TAG, "Exception deleting folder: ${folder.path}", e)

@@ -636,7 +636,7 @@ class NetworkStreamingProxy private constructor() : NanoHTTPD("127.0.0.1", 0) {
       val okHttpClient = okhttp3.OkHttpClient.Builder()
         .addInterceptor { chain ->
           val request = chain.request().newBuilder()
-            .addHeader("Range", "bytes=$offset-")
+            .addHeader("范围", "bytes=$offset-")
             .build()
           chain.proceed(request)
         }

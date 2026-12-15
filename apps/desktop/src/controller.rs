@@ -374,22 +374,34 @@ impl Controller {
         let _guard = self.control.lock().unwrap();
         let item = {
             let s = self.state.lock().unwrap();
-            let index = id
-                .as_ref()
-                .and_then(|id| s.playlist.items.iter().position(|i| &i.id == id))
-                .or_else(|| {
-                    s.playlist
-                        .items
-                        .iter()
-                        .position(|i| Some(&i.id) == s.playlist.current_id.as_ref())
-                })
-                .context("No media selected")?;
+            let selected = id.as_ref().or(s.playlist.current_id.as_ref());
+            let index = s.playlist.items.iter()
+                .position(|i| Some(&i.id) == selected)
+                .context("Selected media no longer exists")?;
             s.playlist
                 .items
                 .get((index as i64 + offset).max(0) as usize)
                 .context("No next episode")?
                 .clone()
         };
+        // Repeated play for the live selection is idempotent. Explicit seek and
+        // output handoff use their own paths and must still be applied.
+        if start.is_none() && offset == 0 {
+            let same = {
+                let s = self.state.lock().unwrap();
+                s.playlist.current_id.as_deref() == Some(item.id.as_str())
+                    && s.active_output == s.playlist.settings.output
+                    && matches!(s.phase.as_str(), "ready" | "preparing")
+            };
+            if same {
+                let mut running = self.running.lock().unwrap();
+                if let Some(p) = running.as_mut()
+                    && p.player.try_wait()?.is_none()
+                {
+                    return Ok(());
+                }
+            }
+        }
         self.play_item_locked(item, start)
     }
     fn play_item_locked(&self, item: Item, start: Option<f64>) -> Result<()> {
@@ -583,6 +595,7 @@ impl Controller {
             }
         });
     }
+    #[track_caller]
     fn start_locked(
         &self,
         item: Item,
@@ -592,6 +605,13 @@ impl Controller {
     ) -> Result<()> {
         if !start.is_finite() || start < 0. {
             bail!("Invalid start position");
+        }
+        // Keep the trigger site with each new session for real playback diagnosis.
+        let caller = std::panic::Location::caller();
+        let trace = json!({"at":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis(),"item":item.id,"start":start,"caller":format!("{}:{}",caller.file(),caller.line())});
+        use std::io::Write as _;
+        if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(self.root.join("var/playback-starts.jsonl")) {
+            let _ = writeln!(f,"{trace}");
         }
         let keep_active = cached.is_some();
         let mut prepared = if keep_active {
@@ -634,10 +654,12 @@ impl Controller {
                     return Ok((media, None));
                 }
             }
+            let mut pending = None;
             if let Some(mut old) = self.running.lock().unwrap().take() {
+                pending = old.subtitles.take();
                 old.stop();
             }
-            let process = pipeline::start(&self.root, &item, &settings, &media, &session, start)?;
+            let process = pipeline::start(&self.root, &item, &settings, &media, &session, start, pending)?;
             Ok((media, Some(process)))
         })();
         match result {
@@ -1091,6 +1113,21 @@ impl Controller {
         };
         self.play(Some(id), 0, None)
     }
+    fn play_local_request(&self, id: String, owner: String) -> Result<()> {
+        // Revalidate ownership after taking the playback lock. A queued task must
+        // never replace a newer episode selected while it was waiting.
+        let _guard = self.control.lock().unwrap();
+        let item = {
+            let s = self.state.lock().unwrap();
+            if s.active_output != "mpv" || s.session.as_deref() != Some(owner.as_str())
+                || s.playlist.current_id.as_deref() == Some(id.as_str()) {
+                return Ok(());
+            }
+            s.playlist.items.iter().find(|item| item.id == id).cloned()
+        };
+        if let Some(item) = item { self.play_item_locked(item, None)?; }
+        Ok(())
+    }
     pub fn monitor(self: &Arc<Self>) {
         let weak = Arc::downgrade(self);
         std::thread::spawn(move || {
@@ -1109,9 +1146,10 @@ impl Controller {
                     drop(state);
                     let _ = fs::remove_file(&request_path);
                     if owned && let Some(id) = id {
+                        let owner = request["session"].as_str().unwrap_or_default().to_owned();
                         let controller = c.clone();
                         std::thread::spawn(move || {
-                            let _ = controller.play(Some(id), 0, None);
+                            let _ = controller.play_local_request(id, owner);
                         });
                     }
                 }
@@ -1124,36 +1162,10 @@ impl Controller {
                             .map(|success| (success, p.local_control.is_some(), p.session.clone()))
                     })
                 };
-                // Progress has one writer per output: MPV Lua locally, APP samples remotely.
+                if let Some(p) = c.running.lock().unwrap().as_mut()
+                    && let Some(job) = &mut p.subtitles
                 {
-                    let mut guard = c.running.lock().unwrap();
-                    if let Some(p) = guard.as_mut() {
-                        for worker in &mut p.workers {
-                            if worker
-                                .try_wait()
-                                .ok()
-                                .flatten()
-                                .is_some_and(|s| s.success())
-                                && let Some(job) = read_json(&p.directory.join("subtitle-job.json"))
-                            {
-                                let paths = || {
-                                    Some((
-                                        PathBuf::from(job["temporary"].as_str()?),
-                                        PathBuf::from(job["target"].as_str()?),
-                                        PathBuf::from(job["cache"].as_str()?),
-                                    ))
-                                };
-                                if let Some((temp, target, cache)) = paths()
-                                    && temp.is_file()
-                                    && pipeline::subtitle_valid(&c.root, &temp)
-                                    && fs::rename(&temp, &target).is_ok()
-                                {
-                                    let _ = fs::copy(&target, &cache);
-                                    let _ = fs::remove_file(p.directory.join("subtitle-job.json"));
-                                }
-                            }
-                        }
-                    }
+                    job.poll(&c.root, &p.directory);
                 }
                 if let Some((success, local_mpv, id)) = ended {
                     c.finish_playback(success, local_mpv, &id);
@@ -1178,6 +1190,7 @@ impl Controller {
             "seek_sent",
             "render_failed",
             "subtitle_failed",
+            "subtitle_loaded",
             "connect",
             "disconnect",
             "state_error",
@@ -1816,5 +1829,30 @@ mod preload_tests {
             "LIVE_NEXT_PRELOAD bytes={bytes} prepare_ms={elapsed} metadata_ready=true consumes_exact_next=true prefix_read=4096 stopped_release=true"
         );
         fs::write(std::env::var("RIFE_PRELOAD_OUTPUT").unwrap(),serde_json::to_vec_pretty(&json!({"bytes":bytes,"prepare_ms":elapsed,"metadata_ready":true,"consumes_exact_next":true,"prefix_read":4096,"stopped_release":true})).unwrap()).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod load_request_tests {
+    use super::*;
+    #[test]
+    fn stale_unknown_and_current_local_requests_do_not_start_playback() {
+        let root = std::env::temp_dir().join(format!("rife-load-{}", uuid::Uuid::new_v4()));
+        let c = Controller::open(root.clone()).unwrap();
+        let item = c.add(vec!["https://example.test/episode.mkv".into()], vec![]).unwrap().remove(0);
+        {
+            let mut s = c.state.lock().unwrap();
+            s.session = Some("current-owner".into());
+            s.active_output = "mpv".into();
+            s.phase = "ready".into();
+        }
+        c.play_local_request(item.id.clone(), "old-owner".into()).unwrap();
+        c.play_local_request("missing".into(), "current-owner".into()).unwrap();
+        c.play_local_request(item.id, "current-owner".into()).unwrap();
+        assert_eq!(c.snapshot()["session_id"], "current-owner");
+        assert!(!root.join("var/playback-starts.jsonl").exists());
+        assert!(c.play(Some("missing".into()), 0, None).is_err());
+        println!("LOAD_GUARDS stale_owner=ignored unknown_item=ignored current_item=ignored invalid_explicit_id=rejected starts=0");
+        fs::remove_dir_all(root).unwrap();
     }
 }

@@ -114,6 +114,13 @@ pub fn parse(data: &[u8]) -> Result<Vec<Comment>> {
                         .or_else(|| a[2].as_u64().map(|n| n as u32))
                         .unwrap_or(0xffffff),
                 )
+            } else if let Some(fields) = r["p"].as_str() {
+                let f: Vec<_> = fields.split(',').collect();
+                if f.len() < 4 { continue; }
+                let mode = f[1].parse::<u32>().unwrap_or(0);
+                if ![1, 4, 5].contains(&mode) { continue; }
+                normal(f[0].parse().unwrap_or(-1.), r["m"].as_str().unwrap_or("").into(),
+                    mode, f[2].parse().unwrap_or(0xffffff))
             } else {
                 normal(
                     num(&r["time"]),
@@ -313,6 +320,9 @@ fn load(root: &Path, item: &Item, duration: Option<f64>) -> Result<Vec<Comment>>
     } else if online::official(&item.source) {
         item.source.clone()
     } else {
+        if root.join("user-data/dandanplay.json").is_file() {
+            return auto_dandanplay(root, item, duration);
+        }
         return auto_bilibili(item);
     };
     if source.contains("bilibili.com/bangumi/play/") {
@@ -367,6 +377,81 @@ fn load(root: &Path, item: &Item, duration: Option<f64>) -> Result<Vec<Comment>>
         .bytes()?;
     let rows = parse(&bytes)?;
     fs::write(path, &bytes)?;
+    Ok(rows)
+}
+// Protocol reference: Animeko DandanplayClient; independently implemented in Rust.
+fn dandan_signature(id: &str, secret: &str, timestamp: &str, path: &str) -> String {
+    use sha2::{Digest, Sha256};
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD.encode(
+        Sha256::digest(format!("{id}{timestamp}{path}{secret}").as_bytes()))
+}
+fn dandan_response(response: reqwest::blocking::Response) -> Result<Value> {
+    let status = response.status();
+    if !status.is_success() {
+        let reason = response.headers().get("X-Error-Message")
+            .and_then(|v| v.to_str().ok()).unwrap_or("HTTP request failed");
+        bail!("弹弹play HTTP {status}: {reason}");
+    }
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    response.take(8 * 1024 * 1024 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > 8 * 1024 * 1024 { bail!("Danmaku exceeds 8 MiB"); }
+    let value: Value = serde_json::from_slice(&bytes)?;
+    if value["success"] == false || value["errorCode"].as_i64().is_some_and(|c| c != 0) {
+        bail!("弹弹play: {}", value["errorMessage"].as_str().unwrap_or("API error"));
+    }
+    Ok(value)
+}
+fn matched_dandan_episode(value: &Value) -> Result<&Value> {
+    let matches = value["matches"].as_array().context("弹弹play未找到匹配剧集")?;
+    if value["isMatched"] != true || matches.len() != 1 {
+        bail!("弹弹play分集匹配不唯一，请指定分集弹幕链接");
+    }
+    let matched = &matches[0];
+    if matched["episodeId"].as_u64().is_none_or(|id| id == 0) {
+        bail!("弹弹play剧集 ID 无效");
+    }
+    Ok(matched)
+}
+fn auto_dandanplay(root: &Path, item: &Item, duration: Option<f64>) -> Result<Vec<Comment>> {
+    let cfg = read_json(&root.join("user-data/dandanplay.json")).context("缺少弹弹play配置")?;
+    let id = cfg["app_id"].as_str().filter(|s| !s.is_empty()).context("缺少弹弹play App ID")?;
+    let secret = cfg["app_secret"].as_str().filter(|s| !s.is_empty()).context("缺少弹弹play密钥")?;
+    let client = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(60)).connect_timeout(std::time::Duration::from_secs(15))
+        .user_agent("dandanplay/15.10.0.0 (uwp) anixplayer/15.10.0.0").build()?;
+    let authorize = |request: reqwest::blocking::RequestBuilder, path: &str| -> Result<_> {
+        let timestamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs().to_string();
+        Ok(request.header("X-Auth", "1").header("Referer", "").header("X-AppId", id).header("X-Timestamp", &timestamp)
+            .header("X-Signature", dandan_signature(id, secret, &timestamp, path)))
+    };
+    let path = "/api/v2/match";
+    let result = dandan_response(authorize(client.post(format!("https://api.dandanplay.net{path}"))
+        .json(&json!({"fileName":item.title,"videoDuration":duration.unwrap_or(0.) as u64,"matchMode":"fileNameOnly"})), path)?.send()?)?;
+    let matched = matched_dandan_episode(&result)?;
+    let episode = matched["episodeId"].as_u64().unwrap();
+    let cache = root.join("var/danmaku-rust-cache/dandanplay");
+    fs::create_dir_all(&cache)?;
+    let file = cache.join(format!("{episode}.json"));
+    let fresh = fs::metadata(&file).and_then(|m| m.modified()).ok()
+        .and_then(|t| t.elapsed().ok()).is_some_and(|age| age.as_secs() < 86400);
+    let value = if fresh {
+        read_json(&file).context("弹弹play缓存损坏")?
+    } else {
+        let path = format!("/api/v2/comment/{episode}");
+        let value = dandan_response(authorize(client.get(format!("https://api.dandanplay.net{path}"))
+            .query(&[("chConvert", "0"), ("withRelated", "true")]), &path)?.send()?)?;
+        parse(&serde_json::to_vec(&value)?)?;
+        atomic_json(&file, &value)?;
+        value
+    };
+    let mut rows = parse(&serde_json::to_vec(&value)?)?;
+    let shift = matched["shift"].as_f64().filter(|v| v.is_finite()).unwrap_or(0.);
+    for row in &mut rows { row.time = (row.time + shift).max(0.); }
+    atomic_json(&root.join("var/dandanplay-match.json"), &json!({"provider":"dandanplay","item_id":item.id,
+        "file_name":item.title,"anime_title":matched["animeTitle"],"episode_title":matched["episodeTitle"],
+        "episode_id":episode,"shift":shift,"count":rows.len()}))?;
     Ok(rows)
 }
 fn string_id(v: &Value) -> String {
@@ -493,7 +578,10 @@ pub fn prepare_with_retry(
         match prepare(root, item, directory, session, settings) {
             Ok(()) => return,
             Err(error) => {
-                let _ = fs::write(directory.join("danmaku-error.log"), format!("{error:#}"));
+                let message = format!("{error:#}");
+                let _ = fs::write(directory.join("danmaku-error.log"), &message);
+                // Credential errors require corrected configuration, not background retries.
+                if message.contains("Invalid Signature") || message.contains("HTTP 401") || message.contains("HTTP 403") { return; }
             }
         }
         // Keep playback/control threads free; stop retrying as soon as the session changes.
@@ -611,15 +699,23 @@ pub fn refresh_tracks(root: &Path, snapshot: &Value) -> Result<()> {
         tracks["danmaku_state"] = control["state"].clone();
     }
     let sub = dir.join("source-subtitles.mks");
-    // Publish only after extraction has finished (FFmpeg releases the file handle).
-    if tracks["subtitle_url"].is_null() && sub.metadata().is_ok_and(|m| m.len() > 0) {
+    // Preview files are validated and atomically renamed by the extraction job.
+    if tracks["subtitle_state"] != "ready" && sub.metadata().is_ok_and(|m| m.len() > 0) {
         let previous = tracks["subtitle_bytes"].as_u64();
         let n = sub.metadata()?.len();
         tracks["subtitle_bytes"] = json!(n);
-        if previous == Some(n) {
+        if previous != Some(n) {
             if pipeline::subtitle_valid(root, &sub) {
                 tracks["subtitle_url"] = json!(format!("/mobile-ts/{id}/source-subtitles.mks"));
                 tracks["subtitle_state"] = json!("ready");
+            }
+        }
+    } else if tracks["subtitle_state"] != "ready" {
+        for name in ["extended.mks", "preview.mks"] {
+            if dir.join(name).is_file() {
+                tracks["subtitle_url"] = json!(format!("/mobile-ts/{id}/{name}"));
+                tracks["subtitle_state"] = json!("preview");
+                break;
             }
         }
     }
@@ -918,5 +1014,34 @@ mod tests {
         assert!(a.contains("hello & world"));
         assert_eq!(e.len(), 1);
         assert!(parse(b"<!ENTITY x SYSTEM 'secret'><i/>").is_err());
+    }
+}
+
+#[cfg(test)]
+mod dandanplay_tests {
+    use super::*;
+    #[test]
+    fn protocol_comments_match_and_signature() {
+        let comments = br#"{"comments":[{"p":"12.5,1,16711680,user","m":"hello"},{"p":"13,5,16777215,user","m":"top"},{"p":"14,7,0,user","m":"unsupported"}]}"#;
+        let rows = parse(comments).unwrap();
+        assert_eq!(rows.len(), 2); assert_eq!(rows[0].time, 12.5);
+        assert_eq!(rows[0].color, 0xff0000); assert_eq!(rows[1].mode, 5);
+        let (ass, entries) = ass(&rows, &json!({}));
+        assert!(ass.contains("hello")); assert_eq!(entries.len(), 2);
+        assert!(matched_dandan_episode(&json!({"isMatched":false,"matches":[]})).is_err());
+        assert!(matched_dandan_episode(&json!({"isMatched":true,"matches":[{"episodeId":1},{"episodeId":2}]})).is_err());
+        assert_eq!(matched_dandan_episode(&json!({"isMatched":true,"matches":[{"episodeId":33}]})).unwrap()["episodeId"],33);
+        assert_eq!(dandan_signature("fixture-id","fixture-secret","1700000000","/api/v2/match"), "Swu3hk3AZx1EUSou7fgnOFJ80KWgclCiKXbtmDYCGsU=");
+        println!("DANDAN_PROTOCOL parsed=2 unsupported_skipped=true ass=2 ambiguous=rejected signature=verified");
+    }
+    #[test]
+    #[ignore = "live Dandanplay API with local credentials"]
+    fn live_playlist_episode() {
+        let root = std::path::PathBuf::from(std::env::var("RIFE_DANDAN_TEST_ROOT").unwrap());
+        let playlist = read_json(&root.join("user-data/playlist.json")).unwrap();
+        let id = std::env::var("RIFE_DANDAN_TEST_ITEM").unwrap();
+        let item: Item = serde_json::from_value(playlist["items"].as_array().unwrap().iter().find(|i|i["id"]==id).unwrap().clone()).unwrap();
+        let rows = auto_dandanplay(&root,&item,Some(1441.086)).unwrap();
+        assert!(!rows.is_empty()); println!("LIVE_DANDANPLAY comments={}",rows.len());
     }
 }

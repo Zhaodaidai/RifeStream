@@ -99,7 +99,7 @@ object AdvancedPreferencesScreen : Screen {
               onFailure = { error ->
                 Toast.makeText(
                   context,
-                  "Export failed: ${error.message}",
+                  "导出失败，${error.message}",
                   Toast.LENGTH_LONG,
                 ).show()
               },
@@ -123,7 +123,7 @@ object AdvancedPreferencesScreen : Screen {
               onFailure = { error ->
                 Toast.makeText(
                   context,
-                  "Import failed: ${error.message}",
+                  "导入失败，${error.message}",
                   Toast.LENGTH_LONG,
                 ).show()
               },
@@ -136,7 +136,7 @@ object AdvancedPreferencesScreen : Screen {
     if (showExportDialog && exportStats != null) {
       AlertDialog(
         onDismissRequest = { showExportDialog = false },
-        title = { Text("Export Complete") },
+        title = { Text("导出完成") },
         text = {
           Column(
             modifier = Modifier
@@ -150,7 +150,7 @@ object AdvancedPreferencesScreen : Screen {
         },
         confirmButton = {
           TextButton(onClick = { showExportDialog = false }) {
-            Text("OK")
+            Text("确定")
           }
         },
       )
@@ -160,7 +160,7 @@ object AdvancedPreferencesScreen : Screen {
     if (showImportDialog && importStats != null) {
       AlertDialog(
         onDismissRequest = { showImportDialog = false },
-        title = { Text("Import Complete") },
+        title = { Text("导入完成") },
         text = {
           Text(
             "Successfully imported: ${importStats?.imported}\n" +
@@ -171,7 +171,7 @@ object AdvancedPreferencesScreen : Screen {
         },
         confirmButton = {
           TextButton(onClick = { showImportDialog = false }) {
-            Text("OK")
+            Text("确定")
           }
         },
       )
@@ -249,16 +249,16 @@ object AdvancedPreferencesScreen : Screen {
         ) {
           // Backup & Restore Section
           item {
-            PreferenceSectionHeader(title = "Backup & Restore")
+            PreferenceSectionHeader(title = "备份与恢复")
           }
           
           item {
             PreferenceCard {
               Preference(
-                title = { Text(text = "Export Settings") },
+                title = { Text(text = "导出设置") },
                 summary = { 
                   Text(
-                    text = "Export settings to an XML file",
+                    text = "将设置导出为 XML 文件",
                     color = MaterialTheme.colorScheme.outline,
                   ) 
                 },
@@ -277,10 +277,10 @@ object AdvancedPreferencesScreen : Screen {
               PreferenceDivider()
               
               Preference(
-                title = { Text(text = "Import Settings") },
+                title = { Text(text = "导入设置") },
                 summary = { 
                   Text(
-                    text = "Import settings from an XML file",
+                    text = "从 XML 文件导入设置",
                     color = MaterialTheme.colorScheme.outline,
                   ) 
                 },
@@ -300,7 +300,7 @@ object AdvancedPreferencesScreen : Screen {
           
           // MPV Configuration Section
           item {
-            PreferenceSectionHeader(title = "MPV Configuration")
+            PreferenceSectionHeader(title = "MPV 配置")
           }
           
           item {
@@ -439,7 +439,7 @@ object AdvancedPreferencesScreen : Screen {
           // Scripts Section
           // History Section
           item {
-            PreferenceSectionHeader(title = "History")
+            PreferenceSectionHeader(title = "播放记录")
           }
           
           item {
@@ -492,7 +492,7 @@ object AdvancedPreferencesScreen : Screen {
                           Toast
                             .makeText(
                               context,
-                              "Failed to clear: ${error.message}",
+                              "清除失败，${error.message}",
                               Toast.LENGTH_LONG,
                             ).show()
                         }
@@ -507,7 +507,7 @@ object AdvancedPreferencesScreen : Screen {
           
           // Cache Section
           item {
-            PreferenceSectionHeader(title = "Cache")
+            PreferenceSectionHeader(title = "缓存")
           }
           
           item {
@@ -517,10 +517,10 @@ object AdvancedPreferencesScreen : Screen {
               val thumbnailRepository = koinInject<ThumbnailRepository>()
               
               Preference(
-                title = { Text(text = "Clear config cache") },
+                title = { Text(text = "清除配置缓存") },
                 summary = { 
                   Text(
-                    text = "Clear the cached mpv.conf settings",
+                    text = "清除缓存的 mpv.conf 设置",
                     color = MaterialTheme.colorScheme.outline,
                   ) 
                 },
@@ -546,10 +546,10 @@ object AdvancedPreferencesScreen : Screen {
               PreferenceDivider()
 
               Preference(
-                title = { Text(text = "Clear thumbnail cache") },
+                title = { Text(text = "清除缩略图缓存") },
                 summary = {
                   Text(
-                    text = "Delete all cached video thumbnails (will regenerate as you browse folders)",
+                    text = "删除所有视频缩略图，浏览文件夹时会重新生成",
                     color = MaterialTheme.colorScheme.outline,
                   )
                 },
@@ -558,8 +558,8 @@ object AdvancedPreferencesScreen : Screen {
 
               if (isClearThumbsConfirmShown) {
                 ConfirmDialog(
-                  title = "Clear thumbnail cache?",
-                  subtitle = "This will delete cached thumbnails from storage and memory.",
+                  title = "清除缩略图缓存？",
+                  subtitle = "将清除存储和内存中的缩略图缓存。",
                   onConfirm = {
                     scope.launch(Dispatchers.IO) {
                       runCatching {
@@ -567,12 +567,12 @@ object AdvancedPreferencesScreen : Screen {
                       }.onSuccess {
                         withContext(Dispatchers.Main) {
                           isClearThumbsConfirmShown = false
-                          Toast.makeText(context, "Thumbnail cache cleared", Toast.LENGTH_SHORT).show()
+                          Toast.makeText(context, "已清除缩略图缓存", Toast.LENGTH_SHORT).show()
                         }
                       }.onFailure { error ->
                         withContext(Dispatchers.Main) {
                           isClearThumbsConfirmShown = false
-                          Toast.makeText(context, "Failed to clear: ${error.message}", Toast.LENGTH_LONG).show()
+                          Toast.makeText(context, "清除失败，${error.message}", Toast.LENGTH_LONG).show()
                         }
                       }
                     }
@@ -587,7 +587,7 @@ object AdvancedPreferencesScreen : Screen {
                 title = { Text(text = stringResource(id = R.string.pref_advanced_clear_fonts_cache)) },
                 summary = { 
                   Text(
-                    text = "Remove all cached subtitle fonts",
+                    text = "清除所有缓存的字幕字体",
                     color = MaterialTheme.colorScheme.outline,
                   ) 
                 },
@@ -622,7 +622,7 @@ object AdvancedPreferencesScreen : Screen {
           
           // Logging Section
           item {
-            PreferenceSectionHeader(title = "Logging")
+            PreferenceSectionHeader(title = "日志")
           }
           
           item {

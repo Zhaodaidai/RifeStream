@@ -147,10 +147,10 @@ data class ControlLayoutEditorScreen(
     val title =
       remember(region) {
         when (region) {
-          ControlRegion.TOP_RIGHT -> "Edit Top Right"
-          ControlRegion.BOTTOM_RIGHT -> "Edit Bottom Right"
-          ControlRegion.BOTTOM_LEFT -> "Edit Bottom Left"
-          ControlRegion.PORTRAIT_BOTTOM -> "Edit Portrait Bottom"
+          ControlRegion.TOP_RIGHT -> "编辑右上角"
+          ControlRegion.BOTTOM_RIGHT -> "编辑右下角"
+          ControlRegion.BOTTOM_LEFT -> "编辑左下角"
+          ControlRegion.PORTRAIT_BOTTOM -> "编辑竖屏底部"
         }
       }
 
@@ -158,8 +158,8 @@ data class ControlLayoutEditorScreen(
 
     if (showResetDialog) {
       ConfirmDialog(
-        title = "Reset to default?",
-        subtitle = "This will reset the controls in this region to their default configuration.",
+        title = "恢复默认设置？",
+        subtitle = "此区域的按钮将恢复默认布局。",
         onConfirm = {
           prefToEdit.delete()
           selectedButtons = prefToEdit
@@ -187,12 +187,12 @@ data class ControlLayoutEditorScreen(
           title = { Text(text = title) },
           navigationIcon = {
             IconButton(onClick = backstack::removeLastOrNull) {
-              Icon(Icons.AutoMirrored.Outlined.ArrowBack, contentDescription = "Back")
+              Icon(Icons.AutoMirrored.Outlined.ArrowBack, contentDescription = "返回")
             }
           },
           actions = {
             IconButton(onClick = { showResetDialog = true }) {
-              Icon(Icons.Outlined.Restore, contentDescription = "Reset to default")
+              Icon(Icons.Outlined.Restore, contentDescription = "恢复默认布局")
             }
           },
         )
@@ -228,7 +228,7 @@ data class ControlLayoutEditorScreen(
             // --- 1. Header & Active Selected Zone ---
             item(span = { GridItemSpan(maxLineSpan) }) {
               androidx.compose.material3.Text(
-                      text = "Long press to reorder items. Tap the '-' icon to remove them.",
+                      text = "长按拖动可调整顺序，点击减号可移除按钮。",
                       style = MaterialTheme.typography.bodySmall,
                       color = MaterialTheme.colorScheme.onSurfaceVariant,
                       modifier = Modifier.padding(bottom = 12.dp, start = 4.dp)
@@ -263,13 +263,13 @@ data class ControlLayoutEditorScreen(
                                  tint = MaterialTheme.colorScheme.primary.copy(alpha = 0.5f)
                              )
                              androidx.compose.material3.Text(
-                                  text = "Drop zone is empty",
+                                  text = "拖动按钮到这里",
                                   style = MaterialTheme.typography.bodyMedium,
                                   fontWeight = androidx.compose.ui.text.font.FontWeight.Medium,
                                   color = MaterialTheme.colorScheme.onSurfaceVariant,
                              )
                              androidx.compose.material3.Text(
-                                  text = "Tap buttons from the 'Available Palette' below",
+                                  text = "点击下方的可用按钮即可添加",
                                   style = MaterialTheme.typography.labelSmall,
                                   color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
                              )
@@ -363,7 +363,7 @@ data class ControlLayoutEditorScreen(
                                 contentAlignment = Alignment.Center
                             ) {
                                 androidx.compose.material3.Text(
-                                    text = "All available buttons are in use.",
+                                    text = "已使用全部可用按钮",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -407,7 +407,7 @@ private fun IconsLegend() {
         ) {
             // Header
             Text(
-                text = "Icons Legend",
+                text = "图标说明",
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = androidx.compose.ui.text.font.FontWeight.Bold,
                 color = MaterialTheme.colorScheme.onSurface,
@@ -426,30 +426,14 @@ private fun IconsLegend() {
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         modifier = Modifier.wrapContentWidth()
                     ) {
-                        if (button == PlayerButton.AB_LOOP) {
-                            // Show Autorenew icon for AB_LOOP
-                            Icon(
-                                imageVector = button.icon,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(20.dp)
+                        Icon(
+                            imageVector = button.icon,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(20.dp).then(
+                                if (button == PlayerButton.VERTICAL_FLIP) Modifier.rotate(90f) else Modifier
                             )
-                        } else {
-                            val modifier = if (button == PlayerButton.VERTICAL_FLIP) {
-                                Modifier.rotate(90f)
-                            } else {
-                                Modifier
-                            }
-
-                            Icon(
-                                imageVector = button.icon,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier
-                                    .size(20.dp)
-                                    .then(modifier)
-                            )
-                        }
+                        )
                         
                         Text(
                             text = app.marlboroadvance.mpvex.preferences.getPlayerButtonLabel(button),

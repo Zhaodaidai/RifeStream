@@ -149,7 +149,7 @@ fun PlaybackSpeedSheet(
            onClick = { onSpeedChange((speed - 0.05f).coerceAtLeast(0.05f)) },
            modifier = Modifier.size(40.dp)
         ) {
-           Icon(Icons.Default.Remove, null, modifier = Modifier.size(24.dp))
+           Icon(Icons.Default.Remove, "降低倍速", modifier = Modifier.size(24.dp))
         }
 
           Slider(
@@ -167,7 +167,7 @@ fun PlaybackSpeedSheet(
            onClick = { onSpeedChange((speed + 0.05f).coerceAtMost(4.0f)) },
            modifier = Modifier.size(40.dp)
         ) {
-           Icon(Icons.Default.Add, null, modifier = Modifier.size(24.dp))
+           Icon(Icons.Default.Add, "提高倍速", modifier = Modifier.size(24.dp))
         }
       }
 
@@ -222,8 +222,8 @@ fun PlaybackSpeedSheet(
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
                         modifier = buttonModifier
                     ) {
-                       Icon(Icons.Default.Remove, null, modifier = Modifier.size(16.dp).padding(end = 4.dp))
-                       Text("Remove")
+                       Icon(Icons.Default.Remove, "降低倍速", modifier = Modifier.size(16.dp).padding(end = 4.dp))
+                       Text("移除")
                     }
                 }
             } else {
@@ -232,8 +232,8 @@ fun PlaybackSpeedSheet(
                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
                     modifier = buttonModifier
                 ) {
-                  Icon(Icons.Default.Add, null, modifier = Modifier.size(16.dp).padding(end = 4.dp))
-                  Text("Add")
+                  Icon(Icons.Default.Add, "提高倍速", modifier = Modifier.size(16.dp).padding(end = 4.dp))
+                  Text("添加")
                 }
             }
       }

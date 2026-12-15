@@ -9,7 +9,7 @@ use std::{
     io::Read,
     net::TcpListener,
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Child, Command},
     thread,
     time::Duration,
 };
@@ -78,7 +78,6 @@ pub fn check(root: &Path) -> Result<()> {
         "rife_queue.lua",
         "danmaku.lua",
         "danmaku_native.lua",
-        "thumbfast/thumbfast.lua",
     ] {
         let path = root.join("resources/mpv").join(script);
         if !path.is_file() {
@@ -297,13 +296,16 @@ impl Drop for OwnedChild {
         let _ = self.0.wait();
     }
 }
+mod subtitles;
+pub use subtitles::SubtitleJob;
+
 pub struct Playback {
     pub session: String,
     pub player: OwnedChild,
     pub mobile_audio: Option<OwnedChild>,
     pub mobile_audio_playing: bool,
     pub mux: Option<OwnedChild>,
-    pub workers: Vec<OwnedChild>,
+    pub subtitles: Option<SubtitleJob>,
     pub danmaku: Option<OwnedChild>,
     pub directory: PathBuf,
     pub local_control: Option<PathBuf>,
@@ -324,10 +326,7 @@ impl Playback {
             let _ = overlay.kill();
             let _ = overlay.wait();
         }
-        for w in &mut self.workers {
-            let _ = w.kill();
-            let _ = w.wait();
-        }
+        self.subtitles = None;
     }
     pub fn exit(&mut self) -> Result<Option<bool>> {
         if let Some(status) = self.player.try_wait()? {
@@ -456,6 +455,7 @@ pub fn start(
     media: &Media,
     session: &str,
     start: f64,
+    pending: Option<SubtitleJob>,
 ) -> Result<Playback> {
     let (ow, oh) = dimensions(media.width, media.height, settings.scale_1080p);
     let (w, h) = (ow.div_ceil(64) * 64, oh.div_ceil(64) * 64);
@@ -492,7 +492,6 @@ pub fn start(
             "RIFE_NATIVE_STATUS",
             root.join(format!("var/mpv-{session}.json")),
         ),
-        ("RIFE_THUMBFAST_MPV", native.join("mpv.exe")),
         (
             "RIFE_PROGRESS",
             if mobile {
@@ -610,7 +609,7 @@ pub fn start(
         ));
     }
     let mut mux = None;
-    let mut workers = Vec::new();
+    let mut subtitles = None;
     if mobile {
         args.retain(|s| !s.starts_with("--config-dir=") && !s.starts_with("--vo="));
         args.extend(
@@ -680,62 +679,7 @@ pub fn start(
                 "{:x}.mks",
                 Sha256::digest(serde_json::to_vec(&json!([media.video, media.headers]))?)
             ));
-            fs::create_dir_all(cached.parent().unwrap())?;
-            let target = directory.join("source-subtitles.mks");
-            if subtitle_valid(root, &cached) {
-                fs::copy(&cached, &target)?;
-            } else {
-                let log = fs::File::create(directory.join("subtitles.log"))?;
-                let mut c = command(native.join("ffmpeg.exe"));
-                c.args([
-                    "-v",
-                    "error",
-                    "-nostdin",
-                    "-y",
-                    "-copyts",
-                    "-rw_timeout",
-                    "15000000",
-                ]);
-                if !media.headers.is_empty() {
-                    c.args(["-headers", &(media.headers.join("\r\n") + "\r\n")]);
-                }
-                let format = input_format(&media.video);
-                if !format.is_empty() {
-                    c.args([
-                        "-protocol_whitelist",
-                        "file,http,https,tcp,tls,crypto",
-                        "-f",
-                        format,
-                    ]);
-                }
-                let temporary = directory.join("source-subtitles.tmp.mks");
-                atomic_json(
-                    &directory.join("subtitle-job.json"),
-                    &json!({"cache":cached,"temporary":temporary,"target":target}),
-                )?;
-                workers.push(OwnedChild(
-                    c.args([
-                        "-i",
-                        &media.video,
-                        "-map",
-                        "0:s",
-                        "-map",
-                        "0:t?",
-                        "-c",
-                        "copy",
-                        "-vn",
-                        "-an",
-                        "-fs",
-                        "134217728",
-                        "-f",
-                        "matroska",
-                    ])
-                    .arg(&temporary)
-                    .stdout(Stdio::null())
-                    .stderr(log)
-                    .spawn()?,
-                ));
-            }
+            subtitles = SubtitleJob::begin(root, &directory, media, start, cached, pending);
         }
     } else {
         args.push(format!(
@@ -746,21 +690,10 @@ pub fn start(
             "RIFE_PC_DANMAKU_DIR".into(),
             root.join("resources/mpv").to_string_lossy().into(),
         );
-        for script in ["danmaku.lua", "thumbfast/thumbfast.lua"] {
-            args.push(format!(
-                "--script={}",
-                root.join("resources/mpv").join(script).display()
-            ));
-        }
-        args.extend(
-            [
-                "--script-opts-append=thumbfast-network=yes",
-                "--script-opts-append=thumbfast-max_width=320",
-                "--script-opts-append=thumbfast-max_height=180",
-                "--script-opts-append=thumbfast-direct_io=yes",
-            ]
-            .map(String::from),
-        );
+        args.push(format!(
+            "--script={}",
+            root.join("resources/mpv/danmaku.lua").display()
+        ));
         env.insert(
             "RIFE_DANMAKU".into(),
             directory
@@ -809,9 +742,6 @@ pub fn start(
             if let Some(p) = &mut mux {
                 let _ = p.kill();
                 let _ = p.wait();
-            }
-            for p in &mut workers {
-                let _ = p.kill();
             }
             return Err(err.into());
         }
@@ -862,7 +792,7 @@ pub fn start(
         mobile_audio,
         mobile_audio_playing: false,
         mux,
-        workers,
+        subtitles,
         danmaku,
         directory,
         local_control,
@@ -1014,11 +944,7 @@ pub fn reload_local(
         "output_width":ow,"output_height":oh,"progress":crate::model::progress_path(root,&item.id),
         "target_fps":media.fps * f64::from(ratio(media.fps,settings)?.0) / f64::from(ratio(media.fps,settings)?.1),"root":root}),
     )?;
-    for worker in &mut playback.workers {
-        let _ = worker.kill();
-        let _ = worker.wait();
-    }
-    playback.workers.clear();
+    playback.subtitles = None;
     playback.session = session.into();
     playback.directory = directory;
     Ok(())

@@ -173,14 +173,14 @@ fun VideoCard(
             thumbnail?.let {
               Image(
                 bitmap = it.asImageBitmap(),
-                contentDescription = "Thumbnail",
+                contentDescription = "缩略图",
                 modifier = Modifier.matchParentSize(),
                 contentScale = ContentScale.Crop,
               )
             } ?: run {
               Icon(
                 Icons.Filled.PlayArrow,
-                contentDescription = "Play",
+                contentDescription = "播放",
                 modifier = Modifier.size(48.dp),
                 tint = MaterialTheme.colorScheme.secondary,
               )
@@ -188,13 +188,13 @@ fun VideoCard(
           } else {
             Icon(
               Icons.Filled.PlayArrow,
-              contentDescription = "Play",
+              contentDescription = "播放",
               modifier = Modifier.size(48.dp),
               tint = MaterialTheme.colorScheme.secondary,
             )
           }
 
-          // Show "NEW" label for recently added unplayed videos if enabled (top-left corner).
+          // Show "新" label for recently added unplayed videos if enabled (top-left corner).
           // The age + unplayed check is already resolved by the ViewModel (isOldAndUnplayed),
           // so we only need to check the preference toggle here.
           if (showUnplayedOldVideoLabel && isOldAndUnplayed) {
@@ -445,14 +445,14 @@ fun VideoCard(
             thumbnail?.let {
               Image(
                 bitmap = it.asImageBitmap(),
-                contentDescription = "Thumbnail",
+                contentDescription = "缩略图",
                 modifier = Modifier.matchParentSize(),
                 contentScale = ContentScale.Crop,
               )
             } ?: run {
               Icon(
                 Icons.Filled.PlayArrow,
-                contentDescription = "Play",
+                contentDescription = "播放",
                 modifier = Modifier.size(48.dp),
                 tint = MaterialTheme.colorScheme.secondary,
               )
@@ -460,13 +460,13 @@ fun VideoCard(
           } else {
             Icon(
               Icons.Filled.PlayArrow,
-              contentDescription = "Play",
+              contentDescription = "播放",
               modifier = Modifier.size(48.dp),
               tint = MaterialTheme.colorScheme.secondary,
             )
           }
 
-          // Show "NEW" label for recently added unplayed videos if enabled (top-left corner).
+          // Show "新" label for recently added unplayed videos if enabled (top-left corner).
           // The age + unplayed check is already resolved by the ViewModel (isOldAndUnplayed),
           // so we only need to check the preference toggle here.
           if (showUnplayedOldVideoLabel && isOldAndUnplayed) {

@@ -531,7 +531,7 @@ fun PlayerControls(
             is PlayerUpdates.VideoZoom -> {
               val zoomPercentage = (videoZoom * 100).toInt()
               TextPlayerUpdate(
-                text = String.format("Zoom:%3d%%", zoomPercentage), 
+                text = String.format("缩放 %3d%%", zoomPercentage),
                 modifier = Modifier, // Let content size determine width
               )
             }
@@ -548,13 +548,13 @@ fun PlayerControls(
             is PlayerUpdates.RepeatMode -> {
               val mode = (currentPlayerUpdate as PlayerUpdates.RepeatMode).mode
               val text = when (mode) {
-                app.marlboroadvance.mpvex.ui.player.RepeatMode.OFF -> "Repeat: Off"
-                app.marlboroadvance.mpvex.ui.player.RepeatMode.ONE -> "Repeat: Current file"
+                app.marlboroadvance.mpvex.ui.player.RepeatMode.OFF -> "关闭循环"
+                app.marlboroadvance.mpvex.ui.player.RepeatMode.ONE -> "单集循环"
                 app.marlboroadvance.mpvex.ui.player.RepeatMode.ALL -> {
                   if (playlistMode && viewModel.hasPlaylistSupport()) {
-                    "Repeat: All playlist"
+                    "列表循环"
                   } else {
-                    "Repeat: Current file"
+                    "单集循环"
                   }
                 }
               }
@@ -565,12 +565,12 @@ fun PlayerControls(
               val enabled = (currentPlayerUpdate as PlayerUpdates.Shuffle).enabled
               val text = if (enabled) {
                 if (playlistMode && viewModel.hasPlaylistSupport()) {
-                  "Shuffle: On"
+                  "随机播放已开启"
                 } else {
-                  "Shuffle: Not available"
+                  "无法随机播放"
                 }
               } else {
-                "Shuffle: Off"
+                "随机播放已关闭"
               }
               TextPlayerUpdate(text)
             }
@@ -578,9 +578,9 @@ fun PlayerControls(
             is PlayerUpdates.FrameInfo -> {
               val frameInfo = (currentPlayerUpdate as PlayerUpdates.FrameInfo)
               val text = if (frameInfo.totalFrames > 0) {
-                "Frame: ${frameInfo.currentFrame}/${frameInfo.totalFrames}"
+                "帧号 ${frameInfo.currentFrame}/${frameInfo.totalFrames}"
               } else {
-                "Frame: ${frameInfo.currentFrame}"
+                "当前帧 ${frameInfo.currentFrame}"
               }
               TextPlayerUpdate(text)
             }
@@ -687,7 +687,7 @@ fun PlayerControls(
                   ) {
                     Icon(
                       imageVector = Icons.Default.SkipPrevious,
-                      contentDescription = "Previous",
+                      contentDescription = "上一集",
                       tint =
                         if (viewModel.hasPrevious()) {
                           if (hideBackground) controlColor else MaterialTheme.colorScheme.onSurface
@@ -742,7 +742,7 @@ fun PlayerControls(
                       modifier = Modifier
                         .fillMaxSize()
                         .padding(MaterialTheme.spacing.medium),
-                      contentDescription = null,
+                      contentDescription = if (paused == false) "暂停" else "播放",
                       colorFilter = ColorFilter.tint(LocalContentColor.current),
                     )
                   }
@@ -785,7 +785,7 @@ fun PlayerControls(
                   ) {
                     Icon(
                       imageVector = Icons.Default.SkipNext,
-                      contentDescription = "Next",
+                      contentDescription = "下一集",
                       tint =
                         if (viewModel.hasNext()) {
                           if (hideBackground) controlColor else MaterialTheme.colorScheme.onSurface
@@ -841,7 +841,7 @@ fun PlayerControls(
                     modifier = Modifier
                       .fillMaxSize()
                       .padding(MaterialTheme.spacing.medium),
-                    contentDescription = null,
+                    contentDescription = if (paused == false) "暂停" else "播放",
                     colorFilter = ColorFilter.tint(LocalContentColor.current),
                   )
                 }

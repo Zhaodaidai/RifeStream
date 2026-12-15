@@ -48,12 +48,10 @@ import androidx.compose.material.icons.filled.Subtitles
 import androidx.compose.material.icons.filled.ZoomIn
 import androidx.compose.material.icons.filled.ZoomOutMap
 import androidx.compose.material.icons.filled.Flip
-import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.PlayCircle
 import androidx.compose.material.icons.filled.Headset
 import androidx.compose.material.icons.filled.BlurOn
 import androidx.compose.material.icons.outlined.BlurOn
-import androidx.compose.material.icons.outlined.Autorenew
 import androidx.compose.ui.draw.rotate
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -109,10 +107,12 @@ fun RenderPlayerButton(
   buttonSize: Dp = 40.dp,
 ) {
   val clickEvent = LocalPlayerButtonsClickEvent.current
+  val buttonLabel = app.marlboroadvance.mpvex.preferences.getPlayerButtonLabel(button)
   when (button) {
     PlayerButton.BACK_ARROW -> {
       ControlsButton(
         icon = Icons.AutoMirrored.Default.ArrowBack,
+        title = buttonLabel,
         onClick = onBackPress,
         color = if (hideBackground) controlColor else MaterialTheme.colorScheme.onSurface,
         modifier = Modifier.size(buttonSize),
@@ -202,6 +202,7 @@ fun RenderPlayerButton(
       if (chapters.isNotEmpty()) {
         ControlsButton(
           Icons.Default.Bookmarks,
+          title = buttonLabel,
           onClick = { onOpenSheet(Sheets.Chapters) },
           color = if (hideBackground) controlColor else MaterialTheme.colorScheme.onSurface,
           modifier = Modifier.size(buttonSize),
@@ -243,7 +244,7 @@ fun RenderPlayerButton(
           ) {
             Icon(
               imageVector = Icons.Default.Speed,
-              contentDescription = "Playback Speed",
+              contentDescription = "播放倍速",
               tint = MaterialTheme.colorScheme.primary,
               modifier = Modifier.size(20.dp),
             )
@@ -258,6 +259,7 @@ fun RenderPlayerButton(
       } else {
         ControlsButton(
           icon = Icons.Default.Speed,
+          title = buttonLabel,
           onClick = { onOpenSheet(Sheets.PlaybackSpeed) },
           color = if (hideBackground) controlColor else MaterialTheme.colorScheme.onSurface,
           modifier = Modifier.size(buttonSize),
@@ -323,6 +325,7 @@ fun RenderPlayerButton(
     PlayerButton.SCREEN_ROTATION -> {
       ControlsButton(
         icon = Icons.Default.ScreenRotation,
+        title = buttonLabel,
         onClick = viewModel::cycleScreenRotations,
         color = if (hideBackground) controlColor else MaterialTheme.colorScheme.onSurface,
         modifier = Modifier.size(buttonSize),
@@ -370,7 +373,7 @@ fun RenderPlayerButton(
                 Box(contentAlignment = Alignment.Center) {
                   Icon(
                     imageVector = Icons.Default.FastRewind,
-                    contentDescription = "Previous Frame",
+                    contentDescription = "上一帧",
                     tint = if (hideBackground) controlColor else MaterialTheme.colorScheme.onSurface,
                     modifier = Modifier.size(20.dp),
                   )
@@ -413,7 +416,7 @@ fun RenderPlayerButton(
                   Box(contentAlignment = Alignment.Center) {
                     Icon(
                       imageVector = Icons.Default.CameraAlt,
-                      contentDescription = "Take Screenshot",
+                      contentDescription = "截图",
                       tint = if (hideBackground) controlColor else MaterialTheme.colorScheme.onSurface,
                       modifier = Modifier.size(20.dp),
                     )
@@ -436,7 +439,7 @@ fun RenderPlayerButton(
                 Box(contentAlignment = Alignment.Center) {
                   Icon(
                     imageVector = Icons.Default.FastForward,
-                    contentDescription = "Next Frame",
+                    contentDescription = "下一帧",
                     tint = if (hideBackground) controlColor else MaterialTheme.colorScheme.onSurface,
                     modifier = Modifier.size(20.dp),
                   )
@@ -448,6 +451,7 @@ fun RenderPlayerButton(
           // Collapsed: Show camera icon button
           ControlsButton(
             icon = Icons.Default.Camera,
+            title = buttonLabel,
             onClick = viewModel::toggleFrameNavigationExpanded,
             onLongClick = { onOpenSheet(Sheets.FrameNavigation) },
             color = if (hideBackground) controlColor else MaterialTheme.colorScheme.onSurface,
@@ -496,7 +500,7 @@ fun RenderPlayerButton(
           ) {
             Icon(
               imageVector = Icons.Default.ZoomIn,
-              contentDescription = "Video Zoom",
+              contentDescription = "画面缩放",
               tint = MaterialTheme.colorScheme.primary,
               modifier = Modifier.size(20.dp),
             )
@@ -511,6 +515,7 @@ fun RenderPlayerButton(
       } else {
         ControlsButton(
           Icons.Default.ZoomIn,
+          title = buttonLabel,
           onClick = {
             clickEvent()
             onOpenSheet(Sheets.VideoZoom)
@@ -525,6 +530,7 @@ fun RenderPlayerButton(
     PlayerButton.PICTURE_IN_PICTURE -> {
       ControlsButton(
         Icons.Default.PictureInPictureAlt,
+        title = buttonLabel,
         onClick = { activity.enterPipModeHidingOverlay() },
         color = if (hideBackground) controlColor else MaterialTheme.colorScheme.onSurface,
         modifier = Modifier.size(buttonSize),
@@ -555,6 +561,7 @@ fun RenderPlayerButton(
     PlayerButton.LOCK_CONTROLS -> {
       ControlsButton(
         Icons.Default.LockOpen,
+        title = buttonLabel,
         onClick = viewModel::lockControls,
         color = if (hideBackground) controlColor else MaterialTheme.colorScheme.onSurface,
         modifier = Modifier.size(buttonSize),
@@ -564,6 +571,7 @@ fun RenderPlayerButton(
     PlayerButton.AUDIO_TRACK -> {
       ControlsButton(
         Icons.Default.Audiotrack,
+        title = buttonLabel,
         onClick = { onOpenSheet(Sheets.AudioTracks) },
         onLongClick = { onOpenPanel(Panels.AudioDelay) },
         color = if (hideBackground) controlColor else MaterialTheme.colorScheme.onSurface,
@@ -574,6 +582,7 @@ fun RenderPlayerButton(
     PlayerButton.SUBTITLES -> {
       ControlsButton(
         Icons.Default.Subtitles,
+        title = buttonLabel,
         onClick = { onOpenSheet(Sheets.SubtitleTracks) },
         onLongClick = { onOpenPanel(Panels.SubtitleDelay) },
         color = if (hideBackground) controlColor else MaterialTheme.colorScheme.onSurface,
@@ -584,6 +593,7 @@ fun RenderPlayerButton(
     PlayerButton.MORE_OPTIONS -> {
       ControlsButton(
         Icons.Default.MoreVert,
+        title = buttonLabel,
         onClick = { onOpenSheet(Sheets.More) },
         onLongClick = { onOpenPanel(Panels.VideoFilters) },
         color = if (hideBackground) controlColor else MaterialTheme.colorScheme.onSurface,
@@ -617,6 +627,7 @@ fun RenderPlayerButton(
       val playerPreferences = org.koin.compose.koinInject<app.marlboroadvance.mpvex.preferences.PlayerPreferences>()
       ControlsButton(
         icon = Icons.Default.FastForward,
+        title = buttonLabel,
         onClick = { viewModel.seekBy(playerPreferences.customSkipDuration.get()) },
         color = if (hideBackground) controlColor else MaterialTheme.colorScheme.onSurface,
         modifier = Modifier.size(buttonSize),
@@ -631,6 +642,7 @@ fun RenderPlayerButton(
       val isMirrored by viewModel.isMirrored.collectAsState()
       ControlsButton(
         icon = Icons.Default.Flip,
+        title = buttonLabel,
         onClick = viewModel::toggleMirroring,
         color = if (hideBackground) {
           if (isMirrored) MaterialTheme.colorScheme.primary else controlColor
@@ -661,141 +673,13 @@ fun RenderPlayerButton(
         Box(contentAlignment = Alignment.Center) {
           Icon(
             imageVector = Icons.Default.Flip,
-            contentDescription = "Vertical Flip",
+            contentDescription = "垂直翻转",
             tint = vFlipColor,
             modifier = Modifier
               .padding(MaterialTheme.spacing.small)
               .size(20.dp)
               .rotate(90f),
           )
-        }
-      }
-    }
-
-    PlayerButton.AB_LOOP -> {
-      val isExpanded by viewModel.isABLoopExpanded.collectAsState()
-      val loopA by viewModel.abLoopA.collectAsState()
-      val loopB by viewModel.abLoopB.collectAsState()
-
-      AnimatedContent(
-        targetState = isExpanded,
-        transitionSpec = {
-          (fadeIn(animationSpec = tween(200)) + expandHorizontally(animationSpec = tween(250)))
-            .togetherWith(fadeOut(animationSpec = tween(200)) + shrinkHorizontally(animationSpec = tween(250)))
-            .using(SizeTransform(clip = false))
-        },
-        label = "ABLoopExpandCollapse",
-      ) { expanded ->
-        if (expanded) {
-          Surface(
-            shape = MaterialTheme.shapes.extraLarge,
-            color = MaterialTheme.colorScheme.surfaceContainer.copy(alpha = 0.55f),
-            border = if (hideBackground) null else BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f)),
-            modifier = Modifier.height(buttonSize),
-          ) {
-            Row(
-              horizontalArrangement = Arrangement.spacedBy(2.dp),
-              verticalAlignment = Alignment.CenterVertically,
-              modifier = Modifier.padding(horizontal = 4.dp),
-            ) {
-              // Point A Button - always transparent background
-              Surface(
-                shape = CircleShape,
-                color = if (loopA != null) MaterialTheme.colorScheme.tertiaryContainer else Color.Transparent,
-                modifier = Modifier
-                  .height(buttonSize - 4.dp)
-                  .widthIn(min = buttonSize - 4.dp)
-                  .clip(CircleShape)
-                  .clickable(onClick = { viewModel.setLoopA() }),
-              ) {
-                Box(contentAlignment = Alignment.Center) {
-                  Text(
-                    text = if (loopA != null) viewModel.formatTimestamp(loopA!!) else "A",
-                    style = MaterialTheme.typography.labelLarge,
-                    fontFamily = FontFamily.Monospace,
-                    color = if (loopA != null) {
-                      MaterialTheme.colorScheme.onTertiaryContainer
-                    } else {
-                      if (hideBackground) controlColor else MaterialTheme.colorScheme.onSurface
-                    },
-                    modifier = Modifier.padding(horizontal = if (loopA != null) 8.dp else 0.dp),
-                  )
-                }
-              }
-
-              // Clear/Close Button - always has background
-              Surface(
-                shape = CircleShape,
-                color = MaterialTheme.colorScheme.surfaceContainer.copy(alpha = 0.55f),
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f)),
-                modifier = Modifier
-                  .size(buttonSize - 4.dp)
-                  .clip(CircleShape)
-                  .clickable(onClick = {
-                    viewModel.clearABLoop()
-                    viewModel.toggleABLoopExpanded()
-                  }),
-              ) {
-                Box(contentAlignment = Alignment.Center) {
-                  Icon(
-                    imageVector = Icons.Default.Close,
-                    contentDescription = "Clear Loop",
-                    tint = MaterialTheme.colorScheme.onSurface,
-                    modifier = Modifier.size(16.dp),
-                  )
-                }
-              }
-
-              // Point B Button - always transparent background
-              Surface(
-                shape = CircleShape,
-                color = if (loopB != null) MaterialTheme.colorScheme.tertiaryContainer else Color.Transparent,
-                modifier = Modifier
-                  .height(buttonSize - 4.dp)
-                  .widthIn(min = buttonSize - 4.dp)
-                  .clip(CircleShape)
-                  .clickable(onClick = { viewModel.setLoopB() }),
-              ) {
-                Box(contentAlignment = Alignment.Center) {
-                  Text(
-                    text = if (loopB != null) viewModel.formatTimestamp(loopB!!) else "B",
-                    style = MaterialTheme.typography.labelLarge,
-                    fontFamily = FontFamily.Monospace,
-                    color = if (loopB != null) {
-                      MaterialTheme.colorScheme.onTertiaryContainer
-                    } else {
-                      if (hideBackground) controlColor else MaterialTheme.colorScheme.onSurface
-                    },
-                    modifier = Modifier.padding(horizontal = if (loopB != null) 8.dp else 0.dp),
-                  )
-                }
-              }
-            }
-          }
-        } else {
-          // Collapsed: Show Autorenew icon
-          Surface(
-            shape = CircleShape,
-            color = if (hideBackground) Color.Transparent else MaterialTheme.colorScheme.surfaceContainer.copy(alpha = 0.55f),
-            border = if (hideBackground) null else BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f)),
-            modifier = Modifier
-              .size(buttonSize)
-              .clip(CircleShape)
-              .clickable(onClick = viewModel::toggleABLoopExpanded),
-          ) {
-            Box(contentAlignment = Alignment.Center) {
-              Icon(
-                imageVector = Icons.Outlined.Autorenew,
-                contentDescription = "AB Loop",
-                tint = if (loopA != null && loopB != null) {
-                  MaterialTheme.colorScheme.primary
-                } else {
-                  if (hideBackground) controlColor else MaterialTheme.colorScheme.onSurface
-                },
-                modifier = Modifier.size(24.dp),
-              )
-            }
-          }
         }
       }
     }

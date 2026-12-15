@@ -9,20 +9,6 @@ This project integrates the window into its existing GPU color conversion rather
 See [LGPL-2.1](COPYING.LGPLv2.1) for the upstream license.
 
 
-# Progress bar thumbnails
-
-`mpv/thumbfast/thumbfast.lua`: https://github.com/po5/thumbfast
-Pinned commit: `0f711de3138c9bd6718209d819ac54022c23ded2`.
-Mozilla Public License 2.0; license included in `mpv/thumbfast/LICENSE`.
-Local changes: select the pipeline MPV through `RIFE_THUMBFAST_MPV`,
-and forward HTTP headers, user agent, referrer, proxy and cookie options to the helper.
-The helper runs without project scripts or the RIFE filter.
-For HLS, the helper disables persistent segment connections and allows a 4 MiB
-demuxer buffer for UHD keyframes; other sources keep upstream buffer defaults.
-HLS previews seek without extra demuxer preroll to avoid decoding earlier
-segments. The preview scheduler coalesces hover requests and reuses the current
-frame.
-
 # Online catalog references
 
 The MGTV adapter follows the catalog flow documented in

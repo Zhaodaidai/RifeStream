@@ -453,7 +453,7 @@ class RecentlyPlayedViewModel(application: Application) : AndroidViewModel(appli
     val uri = Uri.parse(url)
     
     // Use parsed title from database if available, otherwise fallback to URI path
-    val videoTitle = parsedVideoTitle ?: uri.lastPathSegment ?: "Stream"
+    val videoTitle = parsedVideoTitle ?: uri.lastPathSegment ?: "媒体流"
     val displayName = videoTitle
     
     // Use metadata from entity if available
@@ -540,7 +540,7 @@ class RecentlyPlayedViewModel(application: Application) : AndroidViewModel(appli
                   listOf(video),
                 )
               if (deleted <= 0 || failed > 0) {
-                Log.w("RecentlyPlayedViewModel", "Failed to delete file: ${video.path}")
+                Log.w("RecentlyPlayedViewModel", "删除失败 file: ${video.path}")
                 failCount++
               } else {
                 Log.d("RecentlyPlayedViewModel", "Deleted file: ${video.path}")

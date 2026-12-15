@@ -70,7 +70,7 @@ fun SubtitleSettingsTypographyCard(modifier: Modifier = Modifier) {
   val preferences = koinInject<SubtitlesPreferences>()
   val fileManager = koinInject<FileManager>()
   var isExpanded by remember { mutableStateOf(true) }
-  val fonts by remember { mutableStateOf(mutableListOf<String>("Default")) }
+  val fonts by remember { mutableStateOf(mutableListOf<String>("默认")) }
   var fontsLoadingIndicator: (@Composable () -> Unit)? by remember {
     val indicator: (@Composable () -> Unit) = {
       CircularProgressIndicator(Modifier.size(32.dp))
@@ -199,11 +199,11 @@ fun SubtitleSettingsTypographyCard(modifier: Modifier = Modifier) {
           modifier = Modifier.size(32.dp),
         )
         ExposedTextDropDownMenu(
-          selectedValue = font!!.ifEmpty { "Default" },
+          selectedValue = font!!.ifEmpty { "默认" },
           options = fonts.toImmutableList(),
           label = stringResource(R.string.player_sheets_sub_typography_font),
           onValueChangedEvent = {
-            val actualFont = if (it == "Default") "" else it
+            val actualFont = if (it == "默认") "" else it
             preferences.font.set(actualFont)
             MPVLib.setPropertyString("sub-font", actualFont)
             MPVLib.setPropertyString("secondary-sub-font", actualFont)

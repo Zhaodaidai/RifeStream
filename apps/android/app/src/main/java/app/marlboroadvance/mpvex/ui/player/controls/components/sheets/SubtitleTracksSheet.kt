@@ -43,10 +43,10 @@ fun SubtitlesSheet(
     val external = tracks.filter { it.external == true }
     
     if (internal.isNotEmpty() || external.isNotEmpty()) {
-        list.add(SubtitleItem.Header(if (internal.isNotEmpty()) "Embedded Subtitles" else "Local Subtitles"))
+        list.add(SubtitleItem.Header(if (internal.isNotEmpty()) "内封字幕" else "本地字幕"))
         list.addAll(internal.map { SubtitleItem.Track(it) })
         if (internal.isNotEmpty() && external.isNotEmpty()) {
-          list.add(SubtitleItem.Header("External Subtitles"))
+          list.add(SubtitleItem.Header("外挂字幕"))
         }
         list.addAll(external.map { SubtitleItem.Track(it) })
     }
@@ -63,10 +63,10 @@ fun SubtitlesSheet(
         onAddSubtitle,
         actions = {
           IconButton(onClick = onOpenSubtitleSettings) {
-            Icon(Icons.Default.Palette, null)
+            Icon(Icons.Default.Palette, stringResource(R.string.player_sheets_subtitles_settings_title))
           }
           IconButton(onClick = onOpenSubtitleDelay) {
-            Icon(Icons.Default.MoreTime, null)
+            Icon(Icons.Default.MoreTime, "字幕同步")
           }
         },
       )
@@ -131,7 +131,7 @@ fun SubtitleTrackRow(
     Checkbox(checked = isSelected, onCheckedChange = { onToggle() })
     Text(title, fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal, modifier = Modifier.weight(1f))
     if (isExternal) {
-      IconButton(onClick = onRemove) { Icon(Icons.Default.Delete, contentDescription = null) }
+      IconButton(onClick = onRemove) { Icon(Icons.Default.Delete, contentDescription = "移除字幕") }
     }
   }
 }

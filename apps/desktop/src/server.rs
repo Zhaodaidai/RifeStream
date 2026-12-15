@@ -26,8 +26,24 @@ async fn work<T: Send + 'static>(
         .map_err(error)?
         .map_err(error)
 }
+async fn local_playback(
+    axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<std::net::SocketAddr>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if !peer.ip().to_canonical().is_loopback() {
+        eprintln!("Blocked remote {} from {}", request.uri().path(), peer.ip());
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    next.run(request).await
+}
+
 pub fn router(c: Arc<Controller>) -> Router {
     Router::new()
+        .route("/api/play", post(play))
+        .route("/api/items", post(items))
+        .route("/api/seek", post(seek))
+        .route_layer(axum::middleware::from_fn(local_playback))
         .route("/api/state", get(state))
         .route("/api/history", get(history))
         .route("/api/history/{id}", delete(remove_history))
@@ -37,10 +53,7 @@ pub fn router(c: Arc<Controller>) -> Router {
         .route("/api/rife/v1/stop", post(rife_stop))
         .route("/api/rife/v1/queue/{direction}", post(rife_queue))
         .route("/api/rife/v1/events", post(events))
-        .route("/api/items", post(items))
         .route("/api/items/{id}", delete(remove))
-        .route("/api/play", post(play))
-        .route("/api/seek", post(seek))
         .route("/api/stop", post(stop))
         .route("/api/clear", post(clear))
         .route("/api/settings", post(settings))
@@ -331,6 +344,8 @@ async fn media(
         || ![
             "stream.ts",
             "source-subtitles.mks",
+            "preview.mks",
+            "extended.mks",
             "danmaku.ass",
             "danmaku-data.json",
         ]

@@ -79,7 +79,7 @@ class MainActivity : ComponentActivity() {
       val bars = insets.getInsets(androidx.core.view.WindowInsetsCompat.Type.systemBars() or androidx.core.view.WindowInsetsCompat.Type.ime())
       view.setPadding(bars.left, bars.top, bars.right, bars.bottom); insets
     }
-    layout.addView(text("rife  /  CONNECT", 12f, accent).apply { letterSpacing = .16f })
+    layout.addView(text("rife  /  连接电脑", 12f, accent).apply { letterSpacing = .16f })
     layout.addView(text("让好画面，\n随你而来。", 32f).apply {
       typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL)
       setPadding(0, dp(18), 0, dp(12))

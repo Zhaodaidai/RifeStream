@@ -44,7 +44,10 @@ class RifeDiscoveryTest {
     try {
       val found = mutableListOf<DiscoveredServer>()
       withTimeout(7000) { RifeDiscovery.scan("http://127.0.0.1:12345/") { found.add(it) } }
-      assertEquals(listOf(DiscoveredServer("Fixture PC", "http://127.0.0.1:12345/")), found)
+      // Broadcast discovery can also find real desktops on the test network.
+      val fixture = DiscoveredServer("Fixture PC", "http://127.0.0.1:12345/")
+      assertEquals(listOf(fixture), found.filter { it.base == fixture.base })
+      assertEquals(found.size, found.distinctBy { it.base }.size)
       val scan = launch { RifeDiscovery.scan(null) {} }
       delay(100)
       withTimeout(1000) { scan.cancelAndJoin() }

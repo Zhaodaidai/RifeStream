@@ -18,8 +18,8 @@ android {
     applicationId = "app.rife.player"
     minSdk = 26
     targetSdk = 36
-    versionCode = 10
-    versionName = "1.0.9-rife"
+    versionCode = 13
+    versionName = "1.0.12-rife"
 
     vectorDrawables {
       useSupportLibrary = true

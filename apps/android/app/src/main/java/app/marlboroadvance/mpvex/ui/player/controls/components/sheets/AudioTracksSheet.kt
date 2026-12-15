@@ -59,7 +59,7 @@ fun AudioTracksSheet(
         onAddAudioTrack,
         actions = {
           IconButton(onClick = onOpenDelayPanel) {
-            Icon(Icons.Default.MoreTime, null)
+            Icon(Icons.Default.MoreTime, "音画同步")
           }
         },
       )
@@ -225,8 +225,8 @@ private fun formatAudioChannels(track: TrackNode): String? {
   val raw = track.demuxChannels?.lowercase(Locale.US)?.trim()
   if (!raw.isNullOrBlank()) {
     when {
-      raw == "stereo" -> return "Stereo"
-      raw == "mono" -> return "Mono"
+      raw == "stereo" -> return "立体声"
+      raw == "mono" -> return "单声道"
       raw.startsWith("5.1") -> return "5.1 ch"
       raw.startsWith("7.1") -> return "7.1 ch"
       raw.startsWith("2.1") -> return "2.1 ch"
@@ -236,8 +236,8 @@ private fun formatAudioChannels(track: TrackNode): String? {
 
   val count = track.demuxChannelCount ?: track.audioChannels
   return when (count) {
-    1L -> "Mono"
-    2L -> "Stereo"
+    1L -> "单声道"
+    2L -> "立体声"
     6L -> "5.1 ch"
     8L -> "7.1 ch"
     null -> raw?.replaceFirstChar { if (it.isLowerCase()) it.titlecase(Locale.US) else it.toString() }

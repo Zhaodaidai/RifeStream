@@ -74,7 +74,7 @@ object PlayerPreferencesScreen : Screen {
         ) {
           // General Section
           item {
-            PreferenceSectionHeader(title = "General")
+            PreferenceSectionHeader(title = "常规")
           }
           
           item {
@@ -118,11 +118,11 @@ object PlayerPreferencesScreen : Screen {
               SwitchPreference(
                 value = autoplayNextVideo,
                 onValueChange = preferences.autoplayNextVideo::set,
-                title = { Text(text = "Autoplay next video") },
+                title = { Text(text = "自动播放下一集") },
                 summary = {
                   Text(
                     text = if (autoplayNextVideo)
-                      "Automatically play next video when current ends"
+                      "当前视频结束后自动播放下一集"
                     else
                       "Stay on current video when it ends",
                     color = MaterialTheme.colorScheme.outline,
@@ -136,13 +136,13 @@ object PlayerPreferencesScreen : Screen {
               SwitchPreference(
                 value = playlistMode,
                 onValueChange = preferences.playlistMode::set,
-                title = { Text(text = "Enable next/previous navigation") },
+                title = { Text(text = "显示上一集和下一集按钮") },
                 summary = {
                   Text(
                     text = if (playlistMode)
-                      "Show next/previous buttons for all videos in folder"
+                      "可切换同一文件夹中的视频"
                     else
-                      "Play videos individually (select multiple for playlist)",
+                      "单独播放视频，多选可创建播放列表",
                     color = MaterialTheme.colorScheme.outline,
                   )
                 },
@@ -163,10 +163,10 @@ object PlayerPreferencesScreen : Screen {
               SwitchPreference(
                 value = autoPiPOnNavigation,
                 onValueChange = preferences.autoPiPOnNavigation::set,
-                title = { Text("Auto Picture-in-Picture") },
+                title = { Text("自动进入画中画") },
                 summary = {
                   Text(
-                    text = "Automatically enter PIP mode when pressing home or back",
+                    text = "按主页键或返回键时自动进入画中画",
                     color = MaterialTheme.colorScheme.outline,
                   )
                 },
@@ -178,7 +178,7 @@ object PlayerPreferencesScreen : Screen {
               SwitchPreference(
                 value = keepScreenOnWhenPaused,
                 onValueChange = preferences.keepScreenOnWhenPaused::set,
-                title = { Text("Keep screen on when paused") },
+                title = { Text("暂停时保持屏幕常亮") },
                 summary = {
                   Text(
                     text = if (keepScreenOnWhenPaused)
@@ -333,10 +333,10 @@ object PlayerPreferencesScreen : Screen {
               SwitchPreference(
                 value = showDynamicSpeedOverlay,
                 onValueChange = preferences.showDynamicSpeedOverlay::set,
-                title = { Text("Dynamic Speed Overlay") },
+                title = { Text("动态倍速提示") },
                 summary = { 
                   Text(
-                    "Show advance overlay for speed control during long press and swipe",
+                    "长按并滑动调速时显示倍速面板",
                     color = MaterialTheme.colorScheme.outline,
                   ) 
                 }
@@ -400,7 +400,7 @@ object PlayerPreferencesScreen : Screen {
               SwitchPreference(
                 value = showSystemNavigationBar,
                 onValueChange = preferences.showSystemNavigationBar::set,
-                title = { Text("Show navigation bar with controls") },
+                title = { Text("显示播放控件时显示系统导航栏") },
               )
               
               PreferenceDivider()

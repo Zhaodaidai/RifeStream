@@ -110,7 +110,8 @@ fn main() -> Result<()> {
     }
     let app = server::router(controller.clone());
     runtime.spawn(async move {
-        if let Err(error) = axum::serve(listener, app).await {
+        let service = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
+        if let Err(error) = axum::serve(listener, service).await {
             eprintln!("API server: {error}");
         }
     });

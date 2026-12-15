@@ -112,8 +112,8 @@ class PlayerActivity :
   private var rifeNativeJob: kotlinx.coroutines.Job? = null
   private var rifeController: RifePlayerController? = null
   private var rifeVideoLoaded = false
-  private var rifeOverlayKey = ""
-  private var rifePrimary: String? = null
+  @Volatile private var rifeOverlayKey = ""
+  @Volatile private var rifePrimary: String? = null
   private val isRife: Boolean get() = intent.hasExtra(RifeProtocol.SERVER_EXTRA)
   private var rifeOverlayJob: kotlinx.coroutines.Job? = null
   private var rifeOverlayLoading = ""
@@ -184,7 +184,7 @@ class PlayerActivity :
       }
     }
     if (!rifeVideoLoaded || MPVLib.getPropertyString("path") != state.media || tracks.revision == rifeOverlayKey) return
-    val key = "${state.media}:${tracks.revision}"
+    val key = "${state.media}:${tracks.subtitle}"
     if (rifeOverlayLoading == key && rifeOverlayJob?.isActive == true) return
     rifeOverlayLoading = key
     rifeOverlayJob?.cancel()
@@ -194,22 +194,44 @@ class PlayerActivity :
         try {
           if (MPVLib.getPropertyString("path") != state.media) return@launch
 
-      // Source subtitles keep the same source clock as the independent native overlay.
-      val shift = state.timeline.subtitleDelay
-      MPVLib.setPropertyDouble("sub-delay", shift)
-      if (tracks.subtitle != null && tracks.subtitle != rifePrimary) {
-        MPVLib.command("sub-add", tracks.subtitle, "select", "源字幕", "source")
-        kotlinx.coroutines.currentCoroutineContext().ensureActive()
-        if (MPVLib.getPropertyString("path") != state.media) return@launch
-        rifePrimary = tracks.subtitle
-      }
-      // Danmaku now belongs to a separate display-paced native View. Source subtitles stay primary.
-      MPVLib.setPropertyString("secondary-sid", "no")
+          MPVLib.setPropertyDouble("sub-delay", state.timeline.subtitleDelay)
+          if (tracks.subtitle != null && tracks.subtitle != rifePrimary) {
+            replaceRifeSubtitles(state, tracks.subtitle)
+          }
+          MPVLib.setPropertyString("secondary-sid", "no")
           if (MPVLib.getPropertyString("path") == state.media) rifeOverlayKey = tracks.revision
         } finally { rifeOverlayMutex.unlock() }
       } catch (e: kotlinx.coroutines.CancellationException) { throw e }
         catch (e: Exception) { rifeController?.report("subtitle_failed", e.message); Log.w("rife", "字幕加载失败", e) }
     }
+  }
+
+  private fun rifeSubtitleIds(url: String?): List<Int> {
+    if (url == null) return emptyList()
+    return (0 until (MPVLib.getPropertyInt("track-list/count") ?: 0)).mapNotNull { i ->
+      val track = "track-list/$i"
+      if (MPVLib.getPropertyString("$track/type") == "sub" &&
+        MPVLib.getPropertyString("$track/external-filename") == url
+      ) MPVLib.getPropertyInt("$track/id") else null
+    }
+  }
+
+  private suspend fun replaceRifeSubtitles(state: RifeState, url: String) {
+    val old = rifeSubtitleIds(rifePrimary)
+    val selected = MPVLib.getPropertyString("sid")
+    val index = old.indexOfFirst { it.toString() == selected }
+    // Keep the previous tracks usable until libmpv confirms the replacement.
+    if (rifeSubtitleIds(url).isEmpty()) MPVLib.command("sub-add", url, "auto")
+    kotlinx.coroutines.currentCoroutineContext().ensureActive()
+    if (MPVLib.getPropertyString("path") != state.media) return
+    val added = rifeSubtitleIds(url)
+    check(added.isNotEmpty()) { "libmpv 未加载源字幕" }
+    if (old.isEmpty() || index >= 0) {
+      MPVLib.setPropertyInt("sid", added.getOrElse(index) { added.first() })
+    }
+    old.forEach { MPVLib.command("sub-remove", it.toString()) }
+    rifePrimary = url
+    rifeController?.report("subtitle_loaded", "${url.substringAfterLast('/')}:${added.size}")
   }
 
   // ==================== ViewModels and Bindings ====================
@@ -524,7 +546,7 @@ class PlayerActivity :
     // Extract fileName early so it's available when video loads
     fileName = getFileName(intent)
     if (fileName.isBlank()) {
-      fileName = intent.data?.lastPathSegment ?: "Unknown Video"
+      fileName = intent.data?.lastPathSegment ?: "未知视频"
     }
     mediaIdentifier = getMediaIdentifier(intent, fileName)
 
@@ -1473,7 +1495,7 @@ class PlayerActivity :
     }
 
     // For file:// and content:// URIs - preserve # characters as they're part of the filename
-    val lastSegment = uri.lastPathSegment?.substringAfterLast("/") ?: uri.path ?: "Unknown Video"
+    val lastSegment = uri.lastPathSegment?.substringAfterLast("/") ?: uri.path ?: "未知视频"
     
     // For local files, only decode URL encoding but preserve # characters
     return try {
@@ -1838,7 +1860,7 @@ class PlayerActivity :
       fileName = getFileName(intent)
       // Ensure fileName is not blank - use a fallback if necessary
       if (fileName.isBlank()) {
-        fileName = intent.data?.lastPathSegment ?: "Unknown Video"
+        fileName = intent.data?.lastPathSegment ?: "未知视频"
       }
       mediaIdentifier = getMediaIdentifier(intent, fileName)
     } else if (mediaIdentifier.isBlank()) {
@@ -2531,7 +2553,7 @@ class PlayerActivity :
     // Extract the new fileName before loading the file
     fileName = getFileName(intent)
     if (fileName.isBlank()) {
-      fileName = intent.data?.lastPathSegment ?: "Unknown Video"
+      fileName = intent.data?.lastPathSegment ?: "未知视频"
     }
     mediaIdentifier = getMediaIdentifier(intent, fileName)
 

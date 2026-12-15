@@ -22,13 +22,9 @@ if ($Executable) {
     }
 }
 $Resources = Join-Path $Destination 'resources\mpv'
-New-Item -ItemType Directory -Force -Path "$Resources\thumbfast" | Out-Null
-foreach ($Script in @('status.lua','rife_queue.lua','danmaku.lua','danmaku_native.lua','thumbfast\thumbfast.lua')) {
+New-Item -ItemType Directory -Force -Path $Resources | Out-Null
+foreach ($Script in @('status.lua','rife_queue.lua','danmaku.lua','danmaku_native.lua')) {
     Copy-Item -LiteralPath (Join-Path "$ProjectRoot\native\mpv" $Script) -Destination (Join-Path $Resources $Script) -Force
-}
-foreach ($License in @('LICENSE','LICENSE.md','LICENSE.txt')) {
-    $Source = Join-Path "$ProjectRoot\native\mpv\thumbfast" $License
-    if (Test-Path $Source) { Copy-Item -LiteralPath $Source -Destination "$Resources\thumbfast" -Force }
 }
 $Check = [Diagnostics.Process]::new()
 try {

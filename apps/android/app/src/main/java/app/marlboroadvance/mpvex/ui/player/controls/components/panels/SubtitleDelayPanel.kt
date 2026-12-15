@@ -230,7 +230,7 @@ fun DelayCardContent( // Renamed from DelayCard and removed the Card wrapper
            onClick = onReset,
            enabled = isDirectionPositive == null,
          ) {
-           Icon(Icons.Default.Refresh, null)
+           Icon(Icons.Default.Refresh, "重置")
          }
        }
     }
@@ -255,7 +255,7 @@ fun SubtitleDelayTitle(
     )
     Spacer(Modifier.weight(1f))
     IconButton(onClick = onClose) {
-      Icon(Icons.Default.Close, null, modifier = Modifier.size(32.dp))
+      Icon(Icons.Default.Close, "关闭", modifier = Modifier.size(32.dp))
     }
   }
 }

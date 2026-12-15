@@ -428,7 +428,7 @@ private fun FrameInfoDisplay(
       verticalAlignment = Alignment.CenterVertically,
     ) {
       Text(
-        text = "Frame: ",
+        text = "帧号 ",
         style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.ExtraBold),
         color = MaterialTheme.colorScheme.tertiary,
       )
@@ -448,7 +448,7 @@ private fun FrameInfoDisplay(
       verticalAlignment = Alignment.CenterVertically,
     ) {
       Text(
-        text = "Timestamp: ",
+        text = "时间 ",
         style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.ExtraBold),
         color = MaterialTheme.colorScheme.tertiary,
       )
@@ -485,7 +485,7 @@ private fun ControlButtons(
     ) {
       Icon(
         Icons.Default.FastRewind,
-        contentDescription = null,
+        contentDescription = "上一帧",
         modifier = Modifier.size(32.dp),
       )
     }
@@ -499,7 +499,7 @@ private fun ControlButtons(
     ) {
       Icon(
         if (isPaused) Icons.Default.PlayArrow else Icons.Default.Pause,
-        contentDescription = null,
+        contentDescription = if (isPaused) "播放" else "暂停",
         modifier = Modifier.size(32.dp),
       )
     }
@@ -513,7 +513,7 @@ private fun ControlButtons(
     ) {
       Icon(
         Icons.Default.FastForward,
-        contentDescription = null,
+        contentDescription = "下一帧",
         modifier = Modifier.size(32.dp),
       )
     }
@@ -534,7 +534,7 @@ private fun ControlButtons(
       } else {
         Icon(
           Icons.Default.CameraAlt,
-          contentDescription = null,
+          contentDescription = "截图",
           modifier = Modifier.size(32.dp),
         )
       }
@@ -624,7 +624,7 @@ private suspend fun takeSnapshot(
       // Check if file was created
       if (!tempFile.exists() || tempFile.length() == 0L) {
         withContext(Dispatchers.Main) {
-          Toast.makeText(context, "Failed to create screenshot", Toast.LENGTH_SHORT).show()
+          Toast.makeText(context, "截图失败", Toast.LENGTH_SHORT).show()
         }
         return@withContext
       }
@@ -676,7 +676,7 @@ private suspend fun takeSnapshot(
               ).show()
           }
         } else {
-          throw Exception("Failed to create MediaStore entry")
+          throw Exception("无法创建截图文件")
         }
       } else {
         // Android 9 and below - Use legacy external storage
@@ -690,7 +690,7 @@ private suspend fun takeSnapshot(
         if (!snapshotsDir.exists()) {
           val created = snapshotsDir.mkdirs()
           if (!created && !snapshotsDir.exists()) {
-            throw Exception("Failed to create mpvSnaps directory")
+            throw Exception("无法创建截图目录")
           }
         }
 
@@ -717,7 +717,7 @@ private suspend fun takeSnapshot(
       }
     } catch (e: Exception) {
       withContext(Dispatchers.Main) {
-        Toast.makeText(context, "Failed to save snapshot: ${e.message}", Toast.LENGTH_LONG).show()
+        Toast.makeText(context, "截图保存失败，${e.message}", Toast.LENGTH_LONG).show()
       }
     }
   }

@@ -113,7 +113,7 @@ object GesturePreferencesScreen : Screen {
             values = predefinedValues + listOf(-1),
             valueToText = { value ->
               if (value == -1) {
-                AnnotatedString("Custom")
+                AnnotatedString("自定义")
               } else {
                 AnnotatedString("${value}s")
               }
@@ -140,13 +140,13 @@ object GesturePreferencesScreen : Screen {
               text = {
                 Column {
                   Text(
-                    text = "Enter custom seek duration in seconds (1-120)",
+                    text = "输入跳转秒数（1 至 120）",
                     modifier = Modifier.padding(bottom = 8.dp),
                   )
                   OutlinedTextField(
                     value = customSeekValue,
                     onValueChange = { customSeekValue = it },
-                    label = { Text("Seconds") },
+                    label = { Text("秒") },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     modifier = Modifier.fillMaxWidth(),
                     singleLine = true,
@@ -182,10 +182,10 @@ object GesturePreferencesScreen : Screen {
             onValueChange = { preferences.doubleTapSeekAreaWidth.set(it) },
             values = seekAreaValues,
             valueToText = { AnnotatedString("${it}%") },
-            title = { Text(text = "Double Tap Seek Area Width") },
+            title = { Text(text = "双击快进和快退区域宽度") },
             summary = {
               Text(
-                text = "Current: ${doubleTapSeekAreaWidth}%",
+                text = "当前为 ${doubleTapSeekAreaWidth}%",
                 color = MaterialTheme.colorScheme.outline,
               )
             },
@@ -391,7 +391,7 @@ object GesturePreferencesScreen : Screen {
             }
           }
 
-          // View Section removed - "Tap thumbnail to select" moved to Appearance Preferences
+          // View Section removed - "点击缩略图选择视频" moved to Appearance Preferences
         }
       }
     }

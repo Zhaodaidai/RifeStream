@@ -50,11 +50,11 @@ enum class Decoder(
   val title: String,
   val value: String,
 ) {
-  AutoCopy("Auto", "auto-copy"),
-  Auto("Auto", "auto"),
-  SW("SW", "no"),
-  HW("HW", "mediacodec-copy"),
-  HWPlus("HW+", "mediacodec"),
+  AutoCopy("自动", "auto-copy"),
+  Auto("自动", "auto"),
+  SW("软解", "no"),
+  HW("硬解", "mediacodec-copy"),
+  HWPlus("硬解+", "mediacodec"),
   ;
 
   companion object {
@@ -74,12 +74,12 @@ enum class MPVProfile(
   val displayName: String,
   val value: String,
 ) {
-  Fast("Fast", "fast"),
-  Default("Default", "default"),
-  HighQuality("High Quality", "high-quality"),
-  GpuHQ("GPU HQ", "gpu-hq"),
-  LowLatency("Low Latency", "low-latency"),
-  SwFast("SW Fast", "sw-fast"),
+  Fast("快速", "fast"),
+  Default("默认", "default"),
+  HighQuality("高画质", "high-quality"),
+  GpuHQ("GPU 高画质", "gpu-hq"),
+  LowLatency("低延迟", "low-latency"),
+  SwFast("快速软解", "sw-fast"),
   ;
 
   override fun toString(): String = displayName
@@ -164,8 +164,8 @@ enum class FilterPreset(
   val sharpness: Int,
 ) {
   NONE(
-    displayName = "None",
-    description = "Default settings with no adjustments",
+    displayName = "无",
+    description = "保留原始画面",
     brightness = 0,
     saturation = 0,
     contrast = 0,
@@ -174,8 +174,8 @@ enum class FilterPreset(
     sharpness = 0,
   ),
   VIVID(
-    displayName = "Vivid",
-    description = "Enhanced colors with crisp details",
+    displayName = "鲜艳",
+    description = "色彩鲜明，细节清晰",
     brightness = 5,
     saturation = 25,
     contrast = 15,
@@ -184,8 +184,8 @@ enum class FilterPreset(
     sharpness = 0,
   ),
   WARM_TONE(
-    displayName = "Warm Tone",
-    description = "Warmer colors with golden tint",
+    displayName = "暖色调",
+    description = "偏金黄的暖色调",
     brightness = 5,
     saturation = 10,
     contrast = 5,
@@ -194,8 +194,8 @@ enum class FilterPreset(
     sharpness = 0,
   ),
   COOL_TONE(
-    displayName = "Cool Tone",
-    description = "Cooler colors with blue tint",
+    displayName = "冷色调",
+    description = "偏蓝的冷色调",
     brightness = 0,
     saturation = 5,
     contrast = 10,
@@ -204,8 +204,8 @@ enum class FilterPreset(
     sharpness = 0,
   ),
   SOFT_PASTEL(
-    displayName = "Soft Pastel",
-    description = "Soft, muted colors with gentle look",
+    displayName = "柔和粉彩",
+    description = "低饱和度的柔和色彩",
     brightness = 10,
     saturation = -15,
     contrast = -10,
@@ -214,8 +214,8 @@ enum class FilterPreset(
     sharpness = 0,
   ),
   CINEMATIC(
-    displayName = "Cinematic",
-    description = "Film-like color grading with depth",
+    displayName = "电影感",
+    description = "富有层次的电影色调",
     brightness = -5,
     saturation = -10,
     contrast = 20,
@@ -224,8 +224,8 @@ enum class FilterPreset(
     sharpness = 0,
   ),
   DRAMATIC(
-    displayName = "Dramatic",
-    description = "High contrast dramatic look",
+    displayName = "强对比",
+    description = "增强明暗对比",
     brightness = -10,
     saturation = 15,
     contrast = 30,
@@ -234,8 +234,8 @@ enum class FilterPreset(
     sharpness = 0,
   ),
   NIGHT_MODE(
-    displayName = "Night Mode",
-    description = "Reduced brightness for dark environments",
+    displayName = "夜间模式",
+    description = "降低亮度，适合暗光环境",
     brightness = -20,
     saturation = -5,
     contrast = 5,
@@ -244,8 +244,8 @@ enum class FilterPreset(
     sharpness = 0,
   ),
   NOSTALGIC(
-    displayName = "Nostalgic",
-    description = "Vintage film look with soft focus",
+    displayName = "怀旧",
+    description = "柔焦复古胶片效果",
     brightness = 5,
     saturation = -20,
     contrast = 10,
@@ -254,8 +254,8 @@ enum class FilterPreset(
     sharpness = 0,
   ),
   GHIBLI_STYLE(
-    displayName = "Ghibli Style",
-    description = "Soft, dreamy anime colors",
+    displayName = "动画风格",
+    description = "柔和梦幻的动画色彩",
     brightness = 8,
     saturation = 15,
     contrast = -5,
@@ -264,8 +264,8 @@ enum class FilterPreset(
     sharpness = 0,
   ),
   NEON_POP(
-    displayName = "Neon Pop",
-    description = "Vibrant neon-like colors with edge",
+    displayName = "霓虹",
+    description = "鲜明的霓虹色彩",
     brightness = 5,
     saturation = 40,
     contrast = 20,
@@ -274,8 +274,8 @@ enum class FilterPreset(
     sharpness = 0,
   ),
   DEEP_BLACK(
-    displayName = "Deep Black",
-    description = "Enhanced blacks for OLED displays",
+    displayName = "深邃黑",
+    description = "增强 OLED 屏幕的黑色表现",
     brightness = -15,
     saturation = 5,
     contrast = 25,

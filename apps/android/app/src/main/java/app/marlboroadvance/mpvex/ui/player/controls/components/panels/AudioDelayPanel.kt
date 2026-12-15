@@ -100,7 +100,7 @@ fun AudioDelayCardTitle(
     )
     Spacer(Modifier.weight(1f))
     IconButton(onClick = onClose) {
-      Icon(Icons.Default.Close, null, modifier = Modifier.size(32.dp))
+      Icon(Icons.Default.Close, "关闭", modifier = Modifier.size(32.dp))
     }
   }
 }

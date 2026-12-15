@@ -209,16 +209,19 @@ end)
 mp.enable_messages('warn')
 mp.register_event('log-message', function(event)
     if not seek_in_flight or not event.text then return end
-    if event.text:find('Seek failed', 1, true) or
-       event.text:find('Corrupt file detected', 1, true) then
+    -- Corrupt packets can be recoverable while a seek is still buffering.
+    -- Only a transport seek failure warrants reopening the current file.
+    if event.prefix == 'ffmpeg' and event.text:find('Seek failed (to ', 1, true) then
         recover_seek()
     end
 end)
 local function poll()
     local command = read(control_path)
     if command and command.revision and command.revision > last_revision then
-        reset_recovery()
         last_revision = command.revision
+        -- A published revision for the active session is already applied.
+        if command.session == active_session then return end
+        reset_recovery()
         active_command = command
         apply(command)
     end
