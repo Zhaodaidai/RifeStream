@@ -5,12 +5,12 @@ use cpui::Bitmap;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet, VecDeque},
     fs,
     io::Read,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, mpsc},
-    time::Duration,
+    sync::{Arc, Condvar, Mutex},
+    time::{Duration, Instant},
 };
 pub fn normalize(raw: &str) -> String {
     let raw = raw.trim();
@@ -109,6 +109,14 @@ fn discover(source: &str) -> Result<String> {
     anyhow::bail!("Platform did not provide a cover")
 }
 pub fn load(root: &Path, row: &Value) -> Result<Bitmap> {
+    load_with_client(root, row, &mut None)
+}
+mod thumbnail;
+fn load_with_client(
+    root: &Path,
+    row: &Value,
+    client: &mut Option<reqwest::blocking::Client>,
+) -> Result<Bitmap> {
     let mut url = cover(row);
     let source = row["source"].as_str().or(row["url"].as_str()).unwrap_or("");
     let metadata = root
@@ -119,18 +127,29 @@ pub fn load(root: &Path, row: &Value) -> Result<Bitmap> {
             .and_then(|v| v["cover"].as_str().map(String::from))
             .unwrap_or_default();
     }
-    if url.is_empty() {
+    let discovered = url.is_empty();
+    if discovered {
         url = discover(source)?;
     }
     anyhow::ensure!(!url.is_empty(), "Empty cover URL");
     let cache = root
         .join("var/cover-cache")
         .join(format!("{}.image", key(&url)));
-    let mut bytes = if cache.is_file() {
-        fs::read(&cache)?
-    } else {
+    // Only decoded images enter the disk cache. A broken hit falls through to fetch.
+    if let Ok(bytes) = fs::read(&cache)
+        && let Ok(bitmap) = thumbnail::decode(&cache, &bytes)
+    {
+        if discovered {
+            let _ = atomic_json(&metadata, &json!({"cover":url}));
+        }
+        return Ok(bitmap);
+    }
+    let mut bytes = {
         let mut bytes = Vec::new();
-        let mut response = crate::online::client()?
+        if client.is_none() {
+            *client = Some(crate::online::client()?);
+        }
+        let mut response = client.as_ref().unwrap()
             .get(&url)
             .header(
                 "Referer",
@@ -194,113 +213,243 @@ pub fn load(root: &Path, row: &Value) -> Result<Bitmap> {
         );
         bytes = output.stdout;
     }
-    let bitmap = Bitmap::from_png(&bytes)
-        .or_else(|_| Bitmap::from_jpeg(&bytes))
-        .or_else(|_| Bitmap::from_webp(&bytes))
-        .map_err(|e| anyhow::anyhow!("Invalid cover image: {e}"))?;
-    fs::create_dir_all(cache.parent().unwrap())?;
-    fs::write(&cache, &bytes)?;
-    if !source.is_empty() {
-        atomic_json(&metadata, &json!({"cover":url}))?;
+    let bitmap = thumbnail::decode(&cache, &bytes)?;
+    if fs::create_dir_all(cache.parent().unwrap()).is_ok() {
+        let temp = cache.with_extension(uuid::Uuid::new_v4().to_string());
+        if fs::write(&temp, &bytes).and_then(|_| fs::rename(&temp, &cache)).is_err() {
+            let _ = fs::remove_file(temp);
+        }
+        if !source.is_empty() {
+            let _ = atomic_json(&metadata, &json!({"cover":url}));
+        }
     }
     Ok(bitmap)
 }
+const MEMORY_LIMIT: usize = 64 * 1024 * 1024;
+const MAX_PENDING: usize = 48;
+type Job = (String, Value);
+
 #[derive(Default)]
 struct ImageCache {
-    entries: HashMap<String, (Option<Bitmap>, u64)>,
+    entries: HashMap<String, (Bitmap, u64)>,
+    failed: HashMap<String, Instant>,
     clock: u64,
+    bytes: usize,
+    frame: VecDeque<Job>,
+    pending: VecDeque<Job>,
+    active: HashSet<String>,
+    closed: bool,
 }
-type Images = Arc<Mutex<ImageCache>>;
-pub struct Covers {
-    images: Images,
-    queue: mpsc::SyncSender<(String, Value)>,
-    waker: Arc<Mutex<Option<cpui::Waker>>>,
+
+fn bitmap_bytes(bitmap: &Bitmap) -> usize {
+    let (w, h) = bitmap.size();
+    w as usize * h as usize * 4
 }
+
+impl ImageCache {
+    fn store(&mut self, key: String, bitmap: Bitmap) {
+        self.clock += 1;
+        self.failed.remove(&key);
+        self.bytes += bitmap_bytes(&bitmap);
+        if let Some((old, _)) = self.entries.insert(key, (bitmap, self.clock)) {
+            self.bytes -= bitmap_bytes(&old);
+        }
+        while self.bytes > MEMORY_LIMIT || self.entries.len() > 256 {
+            let oldest = self.entries.iter().min_by_key(|(_, (_, tick))| tick).unwrap().0.clone();
+            let (old, _) = self.entries.remove(&oldest).unwrap();
+            self.bytes -= bitmap_bytes(&old);
+        }
+    }
+
+    fn lookup(&mut self, key: String, url: &str, source: &str) -> Option<Bitmap> {
+        self.clock += 1;
+        if let Some((bitmap, last)) = self.entries.get_mut(&key) {
+            *last = self.clock;
+            return Some(bitmap.clone());
+        }
+        if self.failed.get(&key).is_some_and(|t| t.elapsed() < Duration::from_secs(30)) {
+            return None;
+        }
+        self.failed.remove(&key);
+        if self.frame.len() < MAX_PENDING && !self.active.contains(&key)
+            && !self.frame.iter().any(|(id, _)| id == &key)
+        {
+            self.frame.push_back((key, json!({"source":source, "cover":url})));
+        }
+        None
+    }
+
+    // A frame describes the full viewport in priority order. Discard queued jobs for
+    // old views; keep running requests so returning to the same URL never duplicates one.
+    fn publish(&mut self) {
+        self.frame.retain(|(key, _)| !self.active.contains(key)
+            && !self.entries.contains_key(key) && !self.failed.contains_key(key));
+        std::mem::swap(&mut self.pending, &mut self.frame);
+        self.frame.clear();
+    }
+
+    fn next(&mut self) -> Option<Job> {
+        let job = self.pending.pop_front()?;
+        self.active.insert(job.0.clone());
+        Some(job)
+    }
+}
+
+#[derive(Default)]
+struct Workers {
+    cache: Mutex<ImageCache>,
+    ready: Condvar,
+    waker: Mutex<Option<cpui::Waker>>,
+}
+
+pub struct Covers(Arc<Workers>);
+
+impl Drop for Covers {
+    fn drop(&mut self) {
+        self.0.cache.lock().unwrap().closed = true;
+        self.0.ready.notify_all();
+    }
+}
+
 impl Covers {
     pub fn preload(&self, root: &Path, row: &Value) -> Result<()> {
         let bitmap = load(root, row)?;
-        let url = cover(row);
-        let key = if url.is_empty() {
-            row["source"]
-                .as_str()
-                .or(row["url"].as_str())
-                .unwrap_or("")
-                .into()
-        } else {
-            url
-        };
-        let mut cache = self.images.lock().unwrap();
-        cache.clock += 1;
-        let tick = cache.clock;
-        cache.entries.insert(key, (Some(bitmap), tick));
+        let mut key = cover(row);
+        if key.is_empty() {
+            key = row["source"].as_str().or(row["url"].as_str()).unwrap_or("").to_owned();
+        }
+        self.0.cache.lock().unwrap().store(key, bitmap);
         Ok(())
     }
     pub fn new(root: PathBuf) -> Self {
-        let images: Images = Arc::new(Mutex::new(ImageCache::default()));
-        let shared = images.clone();
-        let waker: Arc<Mutex<Option<cpui::Waker>>> = Arc::new(Mutex::new(None));
-        let notify = waker.clone();
-        let (queue, rx) = mpsc::sync_channel::<(String, Value)>(128);
-        std::thread::spawn(move || {
-            while let Ok((key, row)) = rx.recv() {
-                let result = load(&root, &row);
-                if let Err(e) = &result {
-                    let _ = fs::create_dir_all(root.join("var/cover-cache"));
-                    let _ = fs::write(
-                        root.join("var/cover-cache/last-error.txt"),
-                        format!("{key}: {e:#}"),
-                    );
+        let workers = Arc::new(Workers::default());
+        for _ in 0..4 {
+            let shared = workers.clone();
+            let root = root.clone();
+            std::thread::spawn(move || {
+                let mut client = None;
+                loop {
+                    let mut cache = shared.cache.lock().unwrap();
+                    while !cache.closed && cache.pending.is_empty() {
+                        cache = shared.ready.wait(cache).unwrap();
+                    }
+                    if cache.closed { return; }
+                    let (key, row) = cache.next().unwrap();
+                    drop(cache);
+                    let result = load_with_client(&root, &row, &mut client);
+                    if let Err(e) = &result {
+                        let _ = fs::create_dir_all(root.join("var/cover-cache"));
+                        let _ = fs::write(root.join("var/cover-cache/last-error.txt"), format!("{key}: {e:#}"));
+                    }
+                    let mut cache = shared.cache.lock().unwrap();
+                    cache.active.remove(&key);
+                    match result {
+                        Ok(bitmap) => cache.store(key, bitmap),
+                        Err(_) => {
+                            if cache.failed.len() >= 256 {
+                                let oldest = cache.failed.iter().min_by_key(|(_, t)| **t).unwrap().0.clone();
+                                cache.failed.remove(&oldest);
+                            }
+                            cache.failed.insert(key, Instant::now());
+                        }
+                    }
+                    drop(cache);
+                    if let Some(waker) = shared.waker.lock().unwrap().as_ref() { waker.wake(); }
                 }
-                if let Some(entry) = shared.lock().unwrap().entries.get_mut(&key) {
-                    entry.0 = result.ok();
-                }
-                if let Some(waker) = notify.lock().unwrap().as_ref() {
-                    waker.wake();
-                }
-            }
-        });
-        Self {
-            images,
-            queue,
-            waker,
+            });
         }
+        Self(workers)
     }
     pub fn set_waker(&self, waker: cpui::Waker) {
-        *self.waker.lock().unwrap() = Some(waker);
+        *self.0.waker.lock().unwrap() = Some(waker);
+    }
+    pub fn finish_frame(&self) {
+        let mut cache = self.0.cache.lock().unwrap();
+        cache.publish();
+        if !cache.pending.is_empty() { self.0.ready.notify_all(); }
     }
     pub fn get(&self, row: &Value) -> Option<Bitmap> {
         let url = cover(row);
         let source = row["source"].as_str().or(row["url"].as_str()).unwrap_or("");
-        if url.is_empty() && !crate::online::official(source) {
-            return None;
-        }
-        let key = if url.is_empty() { source.into() } else { url };
-        let mut images = self.images.lock().unwrap();
-        images.clock += 1;
-        let tick = images.clock;
-        if let Some((bitmap, last)) = images.entries.get_mut(&key) {
-            *last = tick;
-            return bitmap.clone();
-        }
-        if self.queue.try_send((key.clone(), row.clone())).is_ok() {
-            if images.entries.len() >= 256 {
-                if let Some(oldest) = images
-                    .entries
-                    .iter()
-                    .min_by_key(|(_, (_, tick))| tick)
-                    .map(|(key, _)| key.clone())
-                {
-                    images.entries.remove(&oldest);
-                }
-            }
-            images.entries.insert(key, (None, tick));
-        }
-        None
+        if url.is_empty() && !crate::online::official(source) { return None; }
+        let key = if url.is_empty() { source.to_owned() } else { url.clone() };
+        self.0.cache.lock().unwrap().lookup(key, &url, source)
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn scrolling_drops_stale_work_and_coalesces_active_urls() {
+        let mut cache = ImageCache::default();
+        for i in 0..100 {
+            cache.lookup(format!("old-{i}"), "", "");
+        }
+        cache.publish();
+        assert_eq!(cache.pending.len(), MAX_PENDING);
+        let (running, _) = cache.next().unwrap();
+        for key in ["visible", "visible", running.as_str(), "edge"] {
+            cache.lookup(key.into(), "", "");
+        }
+        cache.publish();
+        assert_eq!(cache.next().unwrap().0, "visible");
+        assert_eq!(cache.next().unwrap().0, "edge");
+        assert!(cache.next().is_none());
+        assert!(cache.active.contains(&running));
+    }
+    #[test]
+    fn thumbnails_recover_from_corruption_and_original_change() {
+        let root = std::env::temp_dir().join(format!("rife-thumb-{}", uuid::Uuid::new_v4()));
+        let file = root.join("test.image");
+        let derived = root.join("thumb-v1/test.rgba");
+        let make = |color| {
+            let mut data = Vec::new();
+            png::Encoder::new(&mut data, 640, 920).write_header().unwrap()
+                .write_image_data(&vec![color; 640 * 920]).unwrap();
+            data
+        };
+        let bytes = make(43);
+        let first = thumbnail::decode(&file, &bytes).unwrap();
+        assert_eq!(first.size(), (320, 460));
+        let mut broken = fs::read(&derived).unwrap();
+        broken[100] ^= 0xff;
+        fs::write(&derived, broken).unwrap();
+        assert!(first == thumbnail::decode(&file, &bytes).unwrap());
+        assert!(first != thumbnail::decode(&file, &make(98)).unwrap());
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn bitmap_budget_evicts_cold_images_first() {
+        let mut cache = ImageCache::default();
+        let bitmap = Bitmap::from_rgba(320, 460, vec![0; 320 * 460 * 4]).unwrap();
+        let count = MEMORY_LIMIT / bitmap_bytes(&bitmap);
+        for i in 0..count { cache.store(i.to_string(), bitmap.clone()); }
+        cache.lookup("0".into(), "", "");
+        cache.store("new".into(), bitmap);
+        assert!(cache.bytes <= MEMORY_LIMIT);
+        assert!(cache.entries.contains_key("0"));
+        assert!(!cache.entries.contains_key("1"));
+    }
+    #[test]
+    fn disk_hit_does_not_rewrite_or_connect() {
+        let root = std::env::temp_dir().join(format!("rife-hit-{}", uuid::Uuid::new_v4()));
+        let cache = root.join("var/cover-cache");
+        fs::create_dir_all(&cache).unwrap();
+        let url = "https://cover.test/poster.png";
+        let file = cache.join(format!("{}.image", key(url)));
+        let mut bytes = Vec::new();
+        png::Encoder::new(&mut bytes, 1, 1).write_header().unwrap()
+            .write_image_data(&[42]).unwrap();
+        fs::write(&file, bytes).unwrap();
+        let old = std::time::SystemTime::now() - Duration::from_secs(3600);
+        fs::File::options().write(true).open(&file).unwrap().set_modified(old).unwrap();
+        let before = fs::metadata(&file).unwrap().modified().unwrap();
+        let mut client = None;
+        load_with_client(&root, &json!({"cover":url}), &mut client).unwrap();
+        assert!(client.is_none());
+        assert_eq!(fs::metadata(&file).unwrap().modified().unwrap(), before);
+        fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     fn full_cover_cache_retains_visible_images() {
         let root = std::env::temp_dir().join(format!("rife-cover-cache-{}", uuid::Uuid::new_v4()));
@@ -332,6 +481,12 @@ mod tests {
         }
         let first = covers.get(&rows[0]).unwrap();
         covers.get(&rows[256]);
+        covers.finish_frame();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while covers.get(&rows[256]).is_none() {
+            assert!(Instant::now() < deadline, "worker did not finish disk hit");
+            std::thread::sleep(Duration::from_millis(2));
+        }
         let retained = covers.get(&rows[0]);
         println!(
             "COVER_CACHE_THRESHOLD count=257 visible_retained={} full_cache_reset={}",

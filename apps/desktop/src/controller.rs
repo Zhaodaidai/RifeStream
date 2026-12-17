@@ -1015,7 +1015,7 @@ impl Controller {
             atomic_json(
                 &crate::model::progress_path(&self.root, &item.id),
                 &json!({
-                    "position":position,"session_id":s.session,"title":item.title,
+                    "position":position,"duration":s.duration,"session_id":s.session,"title":item.title,
                     "official_url":item.source,"online_work":item.online_work,"completed":false
                 }),
             )?;

@@ -32,6 +32,34 @@ enum Action {
     InstallProtocol,
     Flush(Sender<()>),
 }
+// Preserve the distinguishing part when a provider prefixes each episode with the series.
+fn queue_title(item: &Value) -> (&str, Option<&str>) {
+    let title = item["title"].as_str().unwrap_or("未命名媒体");
+    if let Some(series) = item["online_work"]["title"].as_str().filter(|s| !s.is_empty())
+        && let Some(suffix) = title.strip_prefix(series)
+    {
+        let episode = suffix.trim_start_matches([' ', '-', '·', '：', ':']);
+        if !episode.is_empty() {
+            return (episode, Some(series));
+        }
+    }
+    (title, None)
+}
+
+fn watch_progress(item: &Value) -> String {
+    if item["completed"] == true {
+        return "本集已看完".into();
+    }
+    let position = item["position"].as_f64().unwrap_or(0.).max(0.);
+    let label = format!("上次看到 {}", d::clock(position));
+    match item["duration"].as_f64().filter(|n| *n > 0.) {
+        Some(total) => {
+            let ratio = (position / total).min(1.);
+            format!("{label} / {} · {:.0}%", d::clock(total), (ratio * 100.).floor())
+        }
+        None => label,
+    }
+}
 fn catalog_score(item: &Value) -> Option<String> {
     let score = item["score"]
         .as_f64()
@@ -134,10 +162,21 @@ impl CatalogExecutor {
                 if self.generation.load(Ordering::Relaxed) != generation {
                     return Ok(());
                 }
-                let data = if crate::sources::supported(&provider) {
-                    crate::sources::search(&self.root, &provider, &q, 1)?
+                let result = if crate::sources::supported(&provider) {
+                    crate::sources::search(&self.root, &provider, &q, 1)
                 } else {
-                    crate::online::search(&provider, &q)?
+                    crate::online::search(&provider, &q)
+                };
+                let data = match result {
+                    Ok(data) => data,
+                    Err(error) => {
+                        let mut target = self.results.lock().unwrap();
+                        if self.generation.load(Ordering::Relaxed) != generation {
+                            return Ok(());
+                        }
+                        *target = Arc::new(json!({"items":[], "search_failed":true}));
+                        return Err(error);
+                    }
                 };
                 if self.generation.load(Ordering::Relaxed) == generation {
                     let category = if provider == "hongguo" {
@@ -265,12 +304,17 @@ struct Desktop {
     endpoint: String,
     fallback: String,
     query: String,
+    submitted_query: String,
+    recent_searches: Vec<String>,
+    catalog_offset: f32,
+    restore_offset: Option<f32>,
     source_page: u64,
     card_rects: std::collections::HashMap<String, cpui::Rect>,
     scores: Arc<std::sync::Mutex<std::collections::HashMap<String, Value>>>,
     score_jobs: mpsc::SyncSender<Value>,
     catalog_generation: Arc<AtomicU64>,
     feed_layout_len: usize,
+    page_offset: f32,
     season_id: String,
     source_category: String,
     source_categories: Arc<std::sync::Mutex<Value>>,
@@ -286,15 +330,19 @@ struct Desktop {
     danmaku: Value,
     provider: String,
     episode_work: Option<Value>,
-    search_results: Option<Value>,
+    search_results: Option<Arc<Value>>,
     episode_group: usize,
     history_episode_source: Option<String>,
+    history_marker: Option<(String, String)>,
 }
 impl Desktop {
     fn new(c: Arc<Controller>, port: u16) -> Self {
         let covers = crate::artwork::Covers::new(c.root.clone());
         let settings = c.state.lock().unwrap().playlist.settings.clone();
         let cfg = crate::online::config(&c.root);
+        let recent_searches = crate::model::read_json(&c.root.join("user-data/recent-searches.json"))
+            .and_then(|v| v["bilibili"].as_array().cloned()).unwrap_or_default()
+            .into_iter().filter_map(|v| v.as_str().map(str::to_owned)).take(8).collect();
         let (tx, actions) = mpsc::channel();
         let (done, rx) = mpsc::channel();
         let result = Arc::new(std::sync::Mutex::new(Arc::new(json!({}))));
@@ -524,12 +572,17 @@ impl Desktop {
             endpoint: cfg["endpoint"].as_str().unwrap_or("").into(),
             fallback: cfg["fallback_endpoint"].as_str().unwrap_or("").into(),
             query: String::new(),
+            submitted_query: String::new(),
+            recent_searches,
+            catalog_offset: 0.,
+            restore_offset: None,
             source_page: 1,
             card_rects: std::collections::HashMap::new(),
             scores,
             score_jobs,
             catalog_generation,
             feed_layout_len: usize::MAX,
+            page_offset: 0.,
             season_id: String::new(),
             source_category: String::new(),
             source_categories,
@@ -548,6 +601,7 @@ impl Desktop {
             search_results: None,
             episode_group: 0,
             history_episode_source: None,
+            history_marker: None,
         }
     }
     fn send(&mut self, a: Action) {
@@ -569,8 +623,8 @@ impl Desktop {
     }
     fn navigation(&mut self, ui: &mut Ui<'_>, state: &Value) {
         ui.column().style(d::rail()).children(|ui| {
-            ui.row().gap(8).px(8).py(16).drag_window().children(|ui| {
-                ui.icon(IconName::PlaySquare).size(22).text_color(d::ACCENT);
+            ui.row().gap(10).px(8).py(16).items_center().drag_window().children(|ui| {
+                ui.image(d::logo()).w(26).h(26);
                 ui.text("rife").text_size(18).font_semibold();
             });
             ui.sidebar_label("媒体空间");
@@ -595,6 +649,8 @@ impl Desktop {
                 }
                 .into();
                 self.query.clear();
+                self.submitted_query.clear();
+                self.restore_offset = Some(0.);
                 self.source_page = 1;
                 self.catalog_generation.fetch_add(1, Ordering::Relaxed);
                 self.feed_layout_len = usize::MAX;
@@ -709,42 +765,36 @@ impl Desktop {
     fn queue_width(window_width: f32) -> i32 {
         if window_width >= 1120. { 280 } else { 184 }
     }
+    fn clear_menu(ui: &mut Ui<'_>, label: &str) {
+        let trigger = ui.button(label).ghost().small().icon(IconName::Trash)
+            .icon_only().tooltip("清空播放列表").response();
+        ui.dropdown_menu(&trigger).children(|ui| {
+            if ui.menu_item("清空播放列表").icon(IconName::Trash).danger().clicked() {
+                ui.open_dialog("clear-playlist");
+            }
+        });
+    }
     fn queue(&mut self, ui: &mut Ui<'_>, state: &Value) {
         let queue_width = Self::queue_width(ui.window_size().0);
         let style = cpui::Style::column()
             .w(queue_width)
             .h((ui.window_size().1 - 49.).max(1.))
             .bg(d::SIDE)
-            .p(16)
-            .gap(12);
+            .p(10)
+            .gap(10);
         ui.column().style(style).children(|ui| {
             let items = state["items"].as_array().map(Vec::as_slice).unwrap_or(&[]);
-            ui.row().w_fill().gap(8).children(|ui| {
-                ui.icon(IconName::List).size(14).text_color(d::SECONDARY);
+            ui.row().w_fill().gap(4).items_center().children(|ui| {
+                if queue_width >= 240 {
+                    ui.icon(IconName::List).size(14).text_color(d::SECONDARY);
+                }
                 ui.text("播放队列").text_size(12).font_semibold();
                 ui.text(items.len()).text_sm().muted();
                 ui.spacer();
                 if d::icon_button(ui, IconName::Plus, "添加媒体") {
                     ui.open_dialog("add-media");
                 }
-                let more = ui
-                    .button("队列操作")
-                    .ghost()
-                    .small()
-                    .icon(IconName::More)
-                    .icon_only()
-                    .tooltip("队列操作")
-                    .response();
-                ui.dropdown_menu(&more).children(|ui| {
-                    if ui
-                        .menu_item("清空播放列表")
-                        .icon(IconName::Trash)
-                        .danger()
-                        .clicked()
-                    {
-                        ui.open_dialog("clear-playlist");
-                    }
-                });
+                Self::clear_menu(ui, "队列操作");
             });
             ui.separator();
             match state["next_preload"]["phase"].as_str() {
@@ -771,138 +821,119 @@ impl Desktop {
                 _ => {}
             }
             if items.is_empty() {
-                ui.column().py(24).gap(8).children(|ui| {
+                ui.column().w_fill().py(28).gap(10).items_center().children(|ui| {
+                    ui.icon(IconName::Film).size(28).text_color(d::QUIET);
                     ui.text("队列暂时为空").text_sm().muted();
-                    ui.text("添加媒体后会显示在这里。")
-                        .text_sm()
-                        .text_color(d::QUIET);
+                    if ui.button("添加文件或链接").small().icon(IconName::Plus).clicked() {
+                        ui.open_dialog("add-media");
+                    }
                 });
+                return;
             }
-            let list = ui.list(items.len()).row_height(72).h_fill();
-            list.show(|ui, index| {
+            let current_id = state["current_id"].as_str();
+            let mut locate = false;
+            if current_id.is_some() && items.len() > 1 {
+                locate = ui.button("定位当前项").small().w_fill()
+                    .tooltip("滚动到当前媒体，不切换播放").clicked();
+            }
+            let list = ui.list(items.len()).row_height(58).h_fill().show(|ui, index| {
                 let item = &items[index];
                 let id = item["id"].as_str().unwrap_or("");
-                let current = state["current_id"] == id;
-                ui.row()
-                    .w_fill()
-                    .px(8)
-                    .py(8)
-                    .gap(8)
+                let current = current_id == Some(id);
+                let (label, series) = queue_title(item);
+                let title = item["title"].as_str().unwrap_or(label);
+                ui.row().w_fill().h(54).px(4).gap(4).items_center()
                     .bg(if current { d::SELECTED } else { d::SIDE })
-                    .rounded(4)
+                    .hover(|s| s.bg(if current { d::SELECTED } else { d::PANEL }))
+                    .rounded(8)
                     .children(|ui| {
                         ui.text(format_args!("{:02}", index + 1))
-                            .text_sm()
-                            .text_color(if current { d::ACCENT } else { d::QUIET })
-                            .w(18);
-                        ui.column().w_fill().gap(8).children(|ui| {
-                            if ui
-                                .button(item["title"].as_str().unwrap_or("未命名媒体"))
-                                .ghost()
-                                .small()
-                                .w_fill()
-                                .w(queue_width - 100)
-                                .tooltip(item["title"].as_str().unwrap_or("点击名称播放"))
-                                .clicked()
+                            .text_sm().text_color(if current { d::ACCENT } else { d::QUIET })
+                            .w(26);
+                        ui.column().w(queue_width - 92).gap(1).items_center().children(|ui| {
+                            // CPUI button labels do not ellipsize; reserve space for the remove button.
+                            let limit = if queue_width < 240 { 6 } else { 14 };
+                            let shortened;
+                            let caption = if let Some((end, _)) = label.char_indices().nth(limit) {
+                                shortened = format!("{}…", &label[..end]);
+                                shortened.as_str()
+                            } else {
+                                label
+                            };
+                            if ui.button(caption).ghost().small().w_fill()
+                                .aria_label(title).tooltip(title).clicked()
                             {
                                 self.send(Action::Play(Some(id.into()), 0));
                             }
-                            ui.text(if current {
-                                "当前媒体"
-                            } else {
-                                "队列媒体"
-                            })
-                            .text_sm()
-                            .text_color(if current {
-                                d::ACCENT
-                            } else {
-                                d::QUIET
-                            });
+                            if current {
+                                ui.text("当前媒体").text_sm().text_color(d::ACCENT);
+                            } else if let Some(series) = series {
+                                ui.text(series).text_sm().muted().truncate();
+                            }
                         });
                         if d::icon_button(ui, IconName::Trash, "删除队列媒体") {
                             self.send(Action::Remove(id.into()));
                         }
                     });
             });
+            if locate && let Some(index) = items.iter().position(|row| row["id"].as_str() == current_id) {
+                ui.scroll_to_row(&list, index);
+            }
         });
     }
     fn title(&self, ui: &mut Ui<'_>, eyebrow: &str, title: &str, description: &str) {
-        ui.text(eyebrow).text_sm().text_color(d::QUIET);
+        ui.text(eyebrow).text_sm().font_semibold().text_color(d::ACCENT);
         ui.title(title).font_semibold();
         if !description.is_empty() {
             ui.text(description).muted().line_height(20);
         }
     }
     fn playlist(&mut self, ui: &mut Ui<'_>, state: &Value) {
-        self.title(
-            ui,
-            "播放 / 当前媒体",
-            "播放设置",
-            state["current"]["title"]
-                .as_str()
-                .unwrap_or("在播放队列右上角添加媒体，然后选择 MPV 或 APP 播放。"),
-        );
-        ui.row().gap(8).py(8).children(|ui| {
-            d::tag(
-                ui,
-                if self.settings.output == "mobile" {
-                    "手机 APP"
-                } else {
-                    "本地 MPV"
-                },
-                d::ACCENT,
-            );
-            ui.text(format_args!(
-                "{} / {}",
-                d::clock(state["position"].as_f64().unwrap_or(0.)),
-                d::clock(state["duration"].as_f64().unwrap_or(0.))
-            ))
-            .text_sm()
-            .muted();
-        });
-        ui.row().gap(8).children(|ui| {
+        ui.row().w_fill().items_center().gap(8).children(|ui| {
+            ui.title("播放设置").font_semibold();
             ui.spacer();
-            let more = ui
-                .button("列表操作")
-                .ghost()
-                .small()
-                .icon(IconName::More)
-                .icon_only()
-                .tooltip("列表操作")
-                .response();
-            ui.dropdown_menu(&more).children(|ui| {
-                if ui
-                    .menu_item("清空播放列表")
-                    .icon(IconName::Trash)
-                    .danger()
-                    .clicked()
-                {
-                    ui.open_dialog("clear-playlist");
+            ui.text("自动保存").text_sm().muted();
+            Self::clear_menu(ui, "列表操作");
+        });
+        let item = &state["current"];
+        let output = if self.settings.output == "mobile" { "手机 APP" } else { "本地 MPV" };
+        ui.row().w_fill().items_center().gap(14).bg(d::PANEL).rounded(12).p(14).children(|ui| {
+            if item.is_object() {
+                self.poster(ui, item, 56, 78);
+            } else {
+                ui.icon(IconName::Film).size(26).text_color(d::ACCENT);
+            }
+            ui.column().w_fill().gap(6).children(|ui| {
+                ui.row().w_fill().gap(10).items_center().children(|ui| {
+                    ui.text(output).text_sm().text_color(d::ACCENT);
+                    let duration = state["duration"].as_f64().unwrap_or(0.);
+                    if duration > 0. {
+                        let position = state["position"].as_f64().unwrap_or(0.);
+                        ui.text(format!("{} / {}", d::clock(position), d::clock(duration))).text_sm().muted();
+                    }
+                });
+                if item.is_object() {
+                    let (title, series) = queue_title(item);
+                    ui.heading(title).font_semibold().truncate();
+                    if let Some(series) = series {
+                        ui.text(series).muted().truncate();
+                    }
+                } else {
+                    ui.text("在右侧添加媒体，或从片库选择作品").muted();
                 }
             });
         });
     }
     fn catalog(&mut self, ui: &mut Ui<'_>) {
         let browsing_episodes = self.episode_work.is_some();
-        self.title(
-            ui,
-            if browsing_episodes {
-                "发现 / 分集"
-            } else {
-                "发现 / 平台目录"
-            },
-            match self.tab {
+        if !browsing_episodes {
+            let title = match self.tab {
                 4 => "红果短剧",
                 5 => "青空动漫",
-                3 => "历史记录",
                 _ => "在线搜索",
-            },
-            if browsing_episodes {
-                "点击集数立即播放，播完自动播放下一集。"
-            } else {
-                "搜索作品、查看分集并添加到播放队列。"
-            },
-        );
+            };
+            self.title(ui, "发现 / 平台目录", title, "选择作品查看分集，选集后自动加入播放队列。");
+        }
         if browsing_episodes {
             if ui
                 .button(if self.tab == 3 {
@@ -913,19 +944,50 @@ impl Desktop {
                 .small()
                 .ghost()
                 .icon(IconName::ChevronLeft)
+                .tooltip("返回 · Esc")
                 .clicked()
+                || (ui.key_pressed(cpui::Key::Escape)
+                    && !ui.is_dialog_open("clear-playlist")
+                    && !ui.is_dialog_open("add-media"))
             {
                 self.catalog_generation.fetch_add(1, Ordering::Relaxed);
                 self.episode_work = None;
                 self.feed_layout_len = usize::MAX;
                 self.episode_group = 0;
                 if let Some(search) = self.search_results.take() {
-                    *self.results.lock().unwrap() = Arc::new(search);
+                    *self.results.lock().unwrap() = search;
                 }
+                self.restore_offset = Some(self.catalog_offset);
+                ui.request_repaint();
+                return;
             }
             if let Some(work) = &self.episode_work {
-                ui.text(work["title"].as_str().unwrap_or("分集列表"))
-                    .font_semibold();
+                ui.row().w_fill().bg(d::PANEL).rounded(10).p(12).gap(14).items_center().children(|ui| {
+                    let compact = ui.window_size().0 < 1000.;
+                    let (w, h) = if compact { (78, 110) } else { (102, 144) };
+                    self.poster(ui, work, w, h);
+                    ui.column().w_fill().gap(6).children(|ui| {
+                        ui.row().gap(10).items_center().children(|ui| {
+                            ui.icon(IconName::Film).size(16).text_color(d::ACCENT);
+                            ui.text("作品详情").text_sm().text_color(d::ACCENT);
+                            if let Some(score) = catalog_score(work) {
+                                ui.text(format!("{score} 分")).font_semibold().text_color(d::WARNING);
+                            }
+                        });
+                        ui.text(work["title"].as_str().unwrap_or("分集列表"))
+                            .text_size(if compact { 17 } else { 21 }).font_semibold().truncate();
+                        if let Some(intro) = ["summary", "description", "intro", "brief"]
+                            .iter().filter_map(|key| work[*key].as_str()).map(str::trim)
+                            .find(|text| !text.is_empty())
+                        {
+                            ui.text(intro).muted().truncate();
+                        }
+                        let summary = self.history_marker.as_ref()
+                            .filter(|_| self.tab == 3)
+                            .map_or("按顺序连续播放", |(_, label)| label.as_str());
+                        ui.text(summary).text_sm().text_color(d::ACCENT);
+                    });
+                });
             }
         }
         if self.tab == 1 && !browsing_episodes {
@@ -942,25 +1004,50 @@ impl Desktop {
                 let before = self.provider.clone();
                 ui.select(&mut self.provider, &options).w(140).small();
                 if self.provider != before {
+                    self.recent_searches = crate::model::read_json(
+                        &self._controller.root.join("user-data/recent-searches.json"),
+                    ).and_then(|v| v[&self.provider].as_array().cloned())
+                        .unwrap_or_default().into_iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned)).take(8).collect();
+                    self.submitted_query.clear();
+                    self.restore_offset = Some(0.);
                     self.source_page = 1;
                     self.catalog_generation.fetch_add(1, Ordering::Relaxed);
                     self.feed_layout_len = usize::MAX;
                     self.search_results = None;
                     *self.results.lock().unwrap() = Arc::new(json!({"items":[]}));
                 }
-                let enter = ui
-                    .text_input(&mut self.query)
-                    .placeholder("搜索番剧、电影或电视剧…")
-                    .w_fill()
-                    .submitted();
-                if ui
-                    .button("搜索")
-                    .primary()
-                    .small()
-                    .icon(IconName::Search)
-                    .clicked()
-                    || enter
-                {
+                let (enter, _) = ui.row().w_fill().gap(10).items_center()
+                    .p(6).rounded(10).bg(d::PANEL).children_with_response(|ui| {
+                        ui.icon(IconName::Search).size(18).text_color(d::ACCENT);
+                        let enter = ui.text_input(&mut self.query)
+                            .placeholder("搜索片名、演员或关键词…").w_fill().submitted();
+                        if !self.query.is_empty() && ui.button("清除").ghost().small().clicked() {
+                            self.query.clear();
+                        }
+                        let empty = self.query.trim().is_empty();
+                        let clicked = ui.button("搜索").primary().disabled(empty)
+                            .icon(IconName::Search).clicked();
+                        (enter || clicked, ())
+                    }).0;
+                let empty = self.query.trim().is_empty();
+                if enter && !empty {
+                    self.query = self.query.trim().to_owned();
+                    self.submitted_query.clone_from(&self.query);
+                    self.recent_searches.retain(|s| s != &self.submitted_query);
+                    self.recent_searches.insert(0, self.submitted_query.clone());
+                    self.recent_searches.truncate(8);
+                    let root = self._controller.root.clone();
+                    let provider = self.provider.clone();
+                    let searches = self.recent_searches.clone();
+                    std::thread::spawn(move || {
+                        let path = root.join("user-data/recent-searches.json");
+                        let mut recent = crate::model::read_json(&path).unwrap_or(json!({}));
+                        recent[&provider] = json!(searches);
+                        let _ = crate::model::atomic_json(&path, &recent);
+                    });
+                    self.restore_offset = Some(0.);
+                    *self.results.lock().unwrap() = Arc::new(json!({"items":[]}));
                     self.episode_work = None;
                     self.source_page = 1;
                     self.catalog_generation.fetch_add(1, Ordering::Relaxed);
@@ -972,6 +1059,22 @@ impl Desktop {
                     ));
                 }
             });
+            if !self.recent_searches.is_empty() && self.submitted_query.is_empty() {
+                ui.row().w_fill().gap(6).items_center().children(|ui| {
+                    ui.text("最近搜索").text_sm().muted();
+                    let terms = self.recent_searches.clone();
+                    for term in terms.into_iter().take(5) {
+                        if ui.button(&term).small().ghost().tooltip(&term).clicked() {
+                            self.query.clone_from(&term);
+                            self.submitted_query.clone_from(&term);
+                            self.restore_offset = Some(0.);
+                            let generation = self.catalog_generation.fetch_add(1, Ordering::Relaxed) + 1;
+                            *self.results.lock().unwrap() = Arc::new(json!({"items":[]}));
+                            self.send(Action::Search(self.provider.clone(), term, generation));
+                        }
+                    }
+                });
+            }
         }
         if [4, 5].contains(&self.tab) && !browsing_episodes {
             let data = self.source_categories.lock().unwrap()[&self.provider].clone();
@@ -996,8 +1099,9 @@ impl Desktop {
                     .iter()
                     .map(|(id, name)| (id.clone(), name.as_str()))
                     .collect();
+                let filter_width = if ui.window_size().0 < 900. { 150 } else { 220 };
                 ui.select(&mut self.source_category, &choices)
-                    .w(220)
+                    .w(filter_width)
                     .small();
                 if self.source_category != before {
                     self.query.clear();
@@ -1044,36 +1148,67 @@ impl Desktop {
         }
         ui.separator();
         let result = self.results.lock().unwrap().clone();
-        let items = result["items"].as_array().cloned().unwrap_or_default();
+        let items = result["items"].as_array().map(Vec::as_slice).unwrap_or(&[]);
         if browsing_episodes {
             self.render_seasons(ui, &result);
-            self.render_episode_lanes(ui, &items);
+            self.render_episode_lanes(ui, items);
             return;
         }
-        self.search_results = Some((*result).clone());
-        ui.row().w_fill().children(|ui| {
-            ui.text(format_args!("{} 个结果", items.len()))
-                .text_sm()
-                .muted();
-        });
-        if self.card_rects.len() > items.len() + 256 {
-            let ids: HashSet<_> = items
-                .iter()
-                .filter_map(|i| {
-                    i["id"]
-                        .as_str()
-                        .or(i["url"].as_str())
-                        .or(i["title"].as_str())
-                })
-                .collect();
-            self.card_rects.retain(|id, _| ids.contains(id.as_str()));
+
+        if result["search_failed"] == true {
+            ui.column().w_fill().py(28).gap(12).rounded(10).bg(d::PANEL).items_center().children(|ui| {
+                ui.text("搜索未完成，请检查网络或切换平台").muted();
+                if ui.button("重试搜索").icon(IconName::Refresh).small().clicked() {
+                    self.query.clone_from(&self.submitted_query);
+                    *self.results.lock().unwrap() = Arc::new(json!({"items":[]}));
+                    let generation = self.catalog_generation.fetch_add(1, Ordering::Relaxed) + 1;
+                    self.send(Action::Search(self.provider.clone(), self.submitted_query.clone(), generation));
+                }
+            });
+            return;
         }
+        if items.is_empty() && result["load_error"].is_null() {
+            let (icon, message) = if self.busy > 0 {
+                (IconName::Film, "正在加载作品…")
+            } else if self.tab == 1 && result["_loaded_page"].is_null() {
+                (IconName::Search, "选择平台，输入片名后按 Enter 搜索")
+            } else if self.tab == 1 {
+                (IconName::Search, "没有找到相关作品，试试更短的片名或其他平台")
+            } else {
+                (IconName::Film, "暂无作品，试试切换分类或刷新内容")
+            };
+            ui.column().w_fill().py(36).gap(12).rounded(10).bg(d::PANEL).items_center().children(|ui| {
+                ui.icon(icon).size(28).text_color(d::ACCENT);
+                ui.text(message).muted();
+            });
+            return;
+        }
+        ui.row().w_fill().gap(8).items_center().children(|ui| {
+            ui.text(if self.tab == 1 { "搜索结果" } else { "为你精选" }).font_semibold();
+            ui.text(format_args!("{} 部", items.len())).text_sm().muted();
+            ui.spacer();
+            if self.tab == 1 && !self.submitted_query.is_empty() {
+                ui.text(format!("“{}”", self.submitted_query)).text_sm().text_color(d::ACCENT);
+            }
+        });
         let width = ui.window_size().0;
         let content =
             width - 192. - Self::queue_width(width) as f32 - if width >= 1120. { 80. } else { 48. };
         let poster_height = (((content - 48.) / 4.).max(64.) * 1.4).min(300.) as i32;
+        // Fixed caption + row gap. Keep spare rows for the header and fast wheel input.
+        let stride = poster_height + 50;
+        let rows = items.len().div_ceil(4);
+        let row = (self.page_offset / stride as f32) as usize;
+        let start = row.saturating_sub(6).min(rows.saturating_sub(6));
+        let end = (row + (ui.window_size().1 / stride as f32).ceil() as usize + 4).min(rows);
+        let mut prefetch = Vec::new();
+        let mut next_rects = std::collections::HashMap::with_capacity(4 * (end - start));
+        if start > 0 {
+            ui.column().h(start as i32 * stride - 16).children(|_| {});
+        }
         ui.grid_cols(4).gap(16).w_fill().children(|ui| {
-            for (index, item) in items.iter().enumerate() {
+            for index in start * 4..(end * 4).min(items.len()) {
+                let item = &items[index];
                 let identity = item["id"]
                     .as_str()
                     .or(item["url"].as_str())
@@ -1095,15 +1230,28 @@ impl Desktop {
                 let (_, card) = ui
                     .column()
                     .w(((content - 48.) / 4.).max(1.))
+                    .h(stride - 16)
+                    .rounded(10)
+                    .bg(d::SIDE)
+                    .hover(|s| s.bg(d::SELECTED))
                     .gap(8)
                     .children_with_response(|ui| {
                         ui.stack()
                             .w_fill()
                             .h(poster_height)
-                            .rounded(6)
+                            .rounded(10)
                             .children(|ui| {
                                 if let Some(bitmap) =
-                                    if visible { self.covers.get(item) } else { None }
+                                    if visible {
+                                        if self.card_rects.get(&identity).is_some_and(|r| {
+                                            r.y + r.h < 49. || r.y > ui.window_size().1
+                                        }) {
+                                            prefetch.push(item);
+                                            None
+                                        } else {
+                                            self.covers.get(item)
+                                        }
+                                    } else { None }
                                 {
                                     ui.image(&bitmap)
                                         .w(cpui::Sizing::Percent(1.0))
@@ -1142,10 +1290,15 @@ impl Desktop {
                                         });
                                 }
                                 if let Some(score) = rating {
+                                    let badge = cpui::Style::row().absolute().right(5)
+                                        .bg(d::BG.alpha(0.84)).rounded(6).px(5).py(3);
+                                    let badge = if content < 520. {
+                                        badge.top(5)
+                                    } else {
+                                        badge.bottom(6)
+                                    };
                                     ui.row()
-                                        .style(
-                                            cpui::Style::row().absolute().right(6).bottom(6).py(3),
-                                        )
+                                        .style(badge)
                                         .children(|ui| {
                                             ui.text(score)
                                                 .font_semibold()
@@ -1153,14 +1306,17 @@ impl Desktop {
                                         });
                                 }
                             });
-                        ui.text(item["title"].as_str().unwrap_or("未命名作品"))
-                            .font_semibold()
-                            .truncate();
+                        ui.row().w_fill().px(6).pb(8).children(|ui| {
+                            ui.text(item["title"].as_str().unwrap_or("未命名作品"))
+                                .font_semibold()
+                                .truncate();
+                        });
                     });
                 let rect = card.rect();
-                if self.card_rects.insert(identity, rect) != Some(rect) {
+                if self.card_rects.get(&identity) != Some(&rect) {
                     ui.request_repaint();
                 }
+                next_rects.insert(identity, rect);
                 if card.hovered() {
                     ui.set_cursor(cpui::CursorIcon::Pointer);
                 }
@@ -1169,6 +1325,14 @@ impl Desktop {
                 }
             }
         });
+        // Submit margin requests after all on-screen posters have had a turn.
+        for item in prefetch {
+            self.covers.get(item);
+        }
+        self.card_rects = next_rects;
+        if end < rows {
+            ui.column().h((rows - end) as i32 * stride - 16).children(|_| {});
+        }
         if crate::sources::supported(&self.provider) {
             if let Some(error) = result["load_error"].as_str() {
                 ui.text(error).text_sm().text_color(d::ERROR);
@@ -1195,16 +1359,17 @@ impl Desktop {
     }
     fn select_catalog_item(&mut self, item: &Value) {
         self.history_episode_source = None;
+        self.history_marker = None;
         self.catalog_generation.fetch_add(1, Ordering::Relaxed);
         self.season_id = item["id"].as_str().unwrap_or("").into();
         if item["url"].is_string() {
-            self.search_results = Some((*self.results.lock().unwrap()).as_ref().clone());
+            self.search_results = Some(self.results.lock().unwrap().clone());
             self.open_episode_list(item.clone(), json!({"items":[item.clone()]}));
         } else if item["episodes"].is_array() {
-            self.search_results = Some((*self.results.lock().unwrap()).as_ref().clone());
+            self.search_results = Some(self.results.lock().unwrap().clone());
             self.open_episode_list(item.clone(), json!({"items":item["episodes"]}));
         } else if let Some(id) = item["id"].as_str() {
-            self.search_results = Some((*self.results.lock().unwrap()).as_ref().clone());
+            self.search_results = Some(self.results.lock().unwrap().clone());
             self.episode_work = Some(item.clone());
             self.episode_group = 0;
             *self.results.lock().unwrap() = Arc::new(json!({"items":[]}));
@@ -1231,7 +1396,7 @@ impl Desktop {
         };
         self.send(Action::SourcePage(
             self.provider.clone(),
-            self.query.clone(),
+            self.submitted_query.clone(),
             page,
             category,
             self.catalog_generation.load(Ordering::Relaxed),
@@ -1301,9 +1466,18 @@ impl Desktop {
         *self.results.lock().unwrap() = Arc::new(episodes);
     }
     fn render_episode_lanes(&mut self, ui: &mut Ui<'_>, episodes: &[Value]) {
-        ui.text(format!("共 {} 集 · 点击集数开始连续播放", episodes.len()))
-            .text_sm()
-            .muted();
+        if episodes.is_empty() && self.busy > 0 {
+            ui.text("正在加载分集…").text_sm().text_color(d::ACCENT);
+            return;
+        }
+        ui.row().w_fill().items_center().gap(10).children(|ui| {
+            ui.heading("选集").font_semibold();
+            if !episodes.is_empty() {
+                ui.text(format!("共 {} 集", episodes.len())).text_sm().muted();
+            }
+            ui.spacer();
+            ui.text("Esc 返回").text_sm().muted();
+        });
         if episodes.is_empty() {
             ui.text("暂未获取到分集").text_sm().muted();
             return;
@@ -1316,8 +1490,35 @@ impl Desktop {
                 self.episode_group = index / 50;
             }
         }
+        let marked = self.history_marker.as_ref()
+            .filter(|(url, _)| self.tab == 3 && !url.is_empty())
+            .and_then(|(url, _)| episodes.iter().position(|e| e["url"] == url.as_str()));
+        if let Some(index) = marked {
+            ui.row().gap(10).items_center().children(|ui| {
+                ui.text(format!("上次观看 · 第 {} 集", index + 1)).text_color(d::ACCENT);
+                if self.episode_group != index / 50 && ui.button("定位上次观看").small().clicked() {
+                    self.episode_group = index / 50;
+                }
+            });
+        }
         let groups = episodes.len().div_ceil(50);
-        ui.row().w_fill().gap(6).py(8).children(|ui| {
+        self.episode_group = self.episode_group.min(groups - 1);
+        if groups > 4 {
+            let labels: Vec<_> = (0..groups).map(|i| {
+                format!("第 {}–{} 集", i * 50 + 1, ((i + 1) * 50).min(episodes.len()))
+            }).collect();
+            let choices: Vec<_> = labels.iter().enumerate().map(|(i, s)| (i, s.as_str())).collect();
+            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                if ui.button("上一组").small().disabled(self.episode_group == 0).clicked() {
+                    self.episode_group -= 1;
+                }
+                ui.select(&mut self.episode_group, &choices).w(156).small();
+                if ui.button("下一组").small().disabled(self.episode_group + 1 == groups).clicked() {
+                    self.episode_group += 1;
+                }
+            });
+        } else if groups > 1 {
+            ui.row().w_fill().gap(6).children(|ui| {
             for group in 0..groups {
                 let first = group * 50 + 1;
                 let last = (first + 49).min(episodes.len());
@@ -1332,12 +1533,14 @@ impl Desktop {
                     self.episode_group = group;
                 }
             }
-        });
-        let first = self.episode_group.min(groups.saturating_sub(1)) * 50;
+            });
+        }
+        let first = self.episode_group * 50;
         let current = self.view.lock().unwrap()["current"]["source"]
             .as_str()
             .map(str::to_owned);
-        ui.grid_cols(10).gap(8).children(|ui| {
+        let columns = if ui.window_size().0 < 1000. { 5 } else { 10 };
+        ui.grid_cols(columns).gap(8).w_fill().children(|ui| {
             for (offset, episode) in episodes[first..(first + 50).min(episodes.len())]
                 .iter()
                 .enumerate()
@@ -1351,14 +1554,15 @@ impl Desktop {
                     .unwrap_or_else(|| format!("第{}集", index + 1));
                 let button = ui
                     .button(format!("{:02}", index + 1))
-                    .small()
                     .w_fill()
                     .tooltip(label)
                     .disabled(source.is_none());
                 let button = if source.is_some() && source == current.as_deref() {
                     button.primary()
+                } else if marked == Some(index) {
+                    button.outline()
                 } else {
-                    button.ghost()
+                    button
                 };
                 if button.clicked() {
                     self.send(Action::PlayEpisodes(episodes.to_vec(), index));
@@ -1451,6 +1655,7 @@ impl Desktop {
         }
         self.search_results = None;
         self.history_episode_source = Some(source.to_owned());
+        self.history_marker = Some((source.to_owned(), watch_progress(item)));
     }
     fn history(&mut self, ui: &mut Ui<'_>) {
         self.title(
@@ -1477,6 +1682,14 @@ impl Desktop {
         ui.separator();
         let data = self.history_results.lock().unwrap().clone();
         if let Some(items) = data["items"].as_array() {
+            if items.is_empty() {
+                ui.column().w_fill().py(36).gap(10).bg(d::PANEL).rounded(10).items_center().children(|ui| {
+                    ui.icon(IconName::Film).size(28).text_color(d::ACCENT);
+                    ui.text("暂无播放记录").font_semibold();
+                    ui.text("播放后可在这里查看进度和选集").text_sm().muted();
+                });
+                return;
+            }
             for (number, category, label) in [
                 (1, "platform", "平台视频"),
                 (2, "local", "本地视频"),
@@ -1486,7 +1699,11 @@ impl Desktop {
                 if self.history_filter != 0 && self.history_filter != number {
                     continue;
                 }
-                let count = items.iter().filter(|i| i["category"] == category).count();
+                let rows: Vec<_> = items.iter().filter(|i| i["category"] == category).collect();
+                let count = rows.len();
+                if count == 0 && self.history_filter == 0 && !items.is_empty() {
+                    continue;
+                }
                 ui.row().gap(8).py(8).children(|ui| {
                     ui.text(label).font_medium();
                     ui.text(count).text_sm().muted();
@@ -1495,7 +1712,6 @@ impl Desktop {
                     ui.text("暂无播放记录").text_sm().muted();
                     continue;
                 }
-                let rows: Vec<_> = items.iter().filter(|i| i["category"] == category).collect();
                 ui.list(count)
                     .row_height(104)
                     .h((count.min(6) * 104) as f32)
@@ -1506,20 +1722,24 @@ impl Desktop {
                         let (_, row) =
                             ui.row()
                                 .w_fill()
-                                .gap(16)
-                                .py(8)
+                                .gap(14)
+                                .p(8)
+                                .rounded(10)
+                                .bg(d::SIDE)
+                                .hover(|s| s.bg(d::PANEL))
                                 .children_with_response(|ui| {
                                     self.poster(ui, item, 60, 80);
                                     ui.column().w_fill().gap(8).children(|ui| {
                                         ui.text(item["title"].as_str().unwrap_or(""))
                                             .font_medium()
                                             .truncate();
-                                        ui.text(format!(
-                                            "上次看到 {}",
-                                            d::clock(item["position"].as_f64().unwrap_or(0.))
-                                        ))
-                                        .text_sm()
-                                        .muted();
+                                        let label = watch_progress(item);
+                                        ui.text(label).text_sm().text_color(if item["completed"] == true {
+                                            d::SUCCESS
+                                        } else {
+                                            d::SECONDARY
+                                        });
+
                                         ui.row().gap(8).children(|ui| {
                                             open = ui
                                                 .button("查看选集")
@@ -1590,37 +1810,50 @@ impl Desktop {
         }
     }
     fn playback_options(&mut self, ui: &mut Ui<'_>) {
-        d::section(ui, "播放偏好", "设置片头、片尾和当前影片的弹幕。");
-        ui.row().gap(16).children(|ui| {
-            ui.switch(&mut self.settings.skip_intro, "跳过片头");
-            Self::skip_duration(ui, &mut self.settings.intro, &mut self.intro_time, "片头");
-        });
-        ui.row().gap(16).children(|ui| {
-            ui.switch(&mut self.settings.skip_outro, "跳过片尾");
-            Self::skip_duration(ui, &mut self.settings.outro, &mut self.outro_time, "片尾");
-        });
-
-        ui.separator();
-        d::section(ui, "弹幕", "设置原生播放器中的弹幕呈现。");
-        let mut enabled = self.danmaku["enabled"].as_bool().unwrap_or(true);
-        ui.switch(&mut enabled, "启用弹幕");
-        self.danmaku["enabled"] = json!(enabled);
-        for (key, label, lo, hi) in [
-            ("fontSize", "字号", 12., 36.),
-            ("opacity", "不透明度 %", 10., 100.),
-            ("area", "显示区域 %", 25., 100.),
-            ("speed", "速度", 0.1, 2.),
-            ("delay", "延迟秒", -120., 120.),
-        ] {
-            let mut value = self.danmaku[key].as_f64().unwrap_or(lo);
-            ui.row().gap(16).children(|ui| {
-                ui.text(label).w(112).muted();
-                ui.number_input(&mut value, lo..=hi)
-                    .w(136)
-                    .aria_label(label);
+        ui.column().w_fill().p(16).gap(12).rounded(12).bg(d::SIDE).children(|ui| {
+            ui.row().w_fill().items_center().children(|ui| {
+                ui.heading("播放偏好").font_semibold();
+                ui.spacer();
+                ui.text("分钟 : 秒").text_sm().muted();
             });
-            self.danmaku[key] = json!(value);
-        }
+            ui.row().w_fill().items_center().gap(8).children(|ui| {
+                ui.switch(&mut self.settings.skip_intro, "跳过片头");
+                ui.spacer();
+                Self::skip_duration(ui, &mut self.settings.intro, &mut self.intro_time, "片头");
+            });
+            ui.row().w_fill().items_center().gap(8).children(|ui| {
+                ui.switch(&mut self.settings.skip_outro, "跳过片尾");
+                ui.spacer();
+                Self::skip_duration(ui, &mut self.settings.outro, &mut self.outro_time, "片尾");
+            });
+        });
+        ui.column().w_fill().p(16).gap(10).rounded(12).bg(d::SIDE).children(|ui| {
+            let mut enabled = self.danmaku["enabled"].as_bool().unwrap_or(true);
+            ui.row().w_fill().items_center().children(|ui| {
+                ui.heading("弹幕").font_semibold();
+                ui.spacer();
+                ui.switch(&mut enabled, "启用弹幕");
+            });
+            self.danmaku["enabled"] = json!(enabled);
+            for (key, label, lo, hi) in [
+                ("fontSize", "字号", 12., 36.),
+                ("opacity", "不透明度 %", 10., 100.),
+                ("area", "显示区域 %", 25., 100.),
+                ("speed", "速度", 0.1, 2.),
+                ("delay", "延迟秒", -120., 120.),
+            ] {
+                let mut value = self.danmaku[key].as_f64().unwrap_or(lo);
+                ui.row().w_fill().items_center().children(|ui| {
+                    ui.text(label).muted();
+                    ui.spacer();
+                    ui.number_input(&mut value, lo..=hi).w(112).aria_label(label);
+                });
+                // Keep integer settings intact until the user edits them.
+                if self.danmaku[key].as_f64() != Some(value) {
+                    self.danmaku[key] = json!(value);
+                }
+            }
+        });
     }
     fn settings(&mut self, ui: &mut Ui<'_>) {
         ui.title("设置").font_semibold();
@@ -1759,7 +1992,8 @@ impl App for Desktop {
                             .h(viewport_height)
                             .gap(0)
                             .children(|ui| {
-                                let (_, page_viewport) = ui.key("page-viewport", |ui| {
+                                let page = ("page-viewport", self.tab, self.episode_work.is_some());
+                                let (_, page_viewport) = ui.key(page, |ui| {
                                     ui.scroll()
                                         .w(page_width)
                                         .h(viewport_height)
@@ -1773,7 +2007,6 @@ impl App for Desktop {
                                             match self.tab {
                                                 0 => {
                                                     self.playlist(ui, &state);
-                                                    ui.separator();
                                                     self.playback_options(ui);
                                                 }
                                                 1 | 4 | 5 => self.catalog(ui),
@@ -1785,11 +2018,27 @@ impl App for Desktop {
                                             }
                                         })
                                 });
+                                let offset = ui.scroll_offset(&page_viewport);
+                                if page.2 != self.episode_work.is_some() {
+                                    if !page.2 {
+                                        self.catalog_offset = offset;
+                                        self.restore_offset = Some(0.);
+                                    }
+                                    ui.request_repaint();
+                                } else if let Some(saved) = self.restore_offset.take() {
+                                    ui.set_scroll_offset(&page_viewport, saved);
+                                    ui.request_repaint();
+                                }
+                                if self.page_offset != offset {
+                                    self.page_offset = offset;
+                                    ui.request_repaint();
+                                }
                                 self.maybe_load_more(ui, &page_viewport);
                                 ui.key("persistent-queue", |ui| self.queue(ui, &state));
                             });
                     });
             });
+        self.covers.finish_frame();
         if self.settings != before_settings {
             self.send(Action::Save(self.settings.clone()));
         }
@@ -1840,16 +2089,22 @@ impl App for Desktop {
                 ui.close_dialog("add-media");
             }
         }
-        if ui
-            .alert_dialog("clear-playlist", "清空播放列表？")
-            .description("这会移除队列条目，保留媒体文件与播放记录。")
-            .confirm("清空列表")
-            .cancel("取消")
-            .danger()
-            .confirmed()
-        {
-            self.send(Action::Clear);
-        }
+        ui.dialog("clear-playlist").title("清空播放列表？").children(|ui| {
+            let count = state["items"].as_array().map_or(0, Vec::len);
+            ui.text(format!("将移除队列中的 {count} 项，保留媒体文件和播放记录。"));
+            ui.row().w_fill().gap(10).children(|ui| {
+                ui.spacer();
+                if ui.button("取消").outline().clicked() {
+                    ui.close_dialog("clear-playlist");
+                }
+                if ui.button("清空列表").icon(IconName::Trash).danger()
+                    .disabled(count == 0).clicked()
+                {
+                    ui.close_dialog("clear-playlist");
+                    self.send(Action::Clear);
+                }
+            });
+        });
     }
 }
 pub fn run(c: Arc<Controller>, port: u16) -> anyhow::Result<()> {
@@ -1903,6 +2158,12 @@ pub fn render_catalog_preview(
         *app.history_results.lock().unwrap() = Arc::new(data);
     } else {
         *app.results.lock().unwrap() = Arc::new(data);
+    }
+    if matches!(tab, 1 | 4 | 5) && std::env::var_os("RIFE_PREVIEW_DETAIL").is_some() {
+        let data = app.results.lock().unwrap().clone();
+        if data["items"][0]["episodes"].is_array() {
+            app.select_catalog_item(&data["items"][0]);
+        }
     }
     let scale = std::env::var("RIFE_PREVIEW_SCALE")
         .ok()
@@ -2052,6 +2313,12 @@ mod ui_tests {
                 ctx.frame(&mut target, &mut app);
                 ctx.frame(&mut target, &mut app);
                 assert_eq!(app.episode_group, 1);
+                click(&mut ctx, &mut target, &mut app, "1-50");
+                ctx.frame(&mut target, &mut app);
+                assert_eq!(app.episode_group, 0);
+                click(&mut ctx, &mut target, &mut app, "定位上次观看");
+                assert_eq!(app.episode_group, 1);
+                assert!(rx.try_recv().is_err());
                 click(&mut ctx, &mut target, &mut app, "返回历史记录");
                 assert!(app.episode_work.is_none());
                 assert_eq!(app.tab, 3);
@@ -2405,6 +2672,72 @@ mod ui_tests {
         fs_cleanup(&root);
     }
     #[test]
+    fn long_catalog_scroll_and_select() {
+        let root = std::env::temp_dir().join(format!("rife-scroll-{}", uuid::Uuid::new_v4()));
+        let mut app = Desktop::new(Arc::new(Controller::open(root.clone()).unwrap()), 10000);
+        app.tab = 1;
+        let rows: Vec<_> = (0..4000).map(|i| json!({
+            "id": i.to_string(), "title":format!("影片{i}"), "episodes":[]
+        })).collect();
+        *app.results.lock().unwrap() = Arc::new(json!({"items":rows}));
+        let mut ctx = Context::new(d::theme());
+        let mut target = Offscreen::with_fonts(1240., 800., 1., &d::fonts()).unwrap();
+        for _ in 0..3 { ctx.frame(&mut target, &mut app); }
+        ctx.input.pointer = Some((360., 450.));
+        for _ in 0..16 {
+            ctx.input.scroll = 400.;
+            ctx.frame(&mut target, &mut app);
+        }
+        for _ in 0..4 { ctx.frame(&mut target, &mut app); }
+        println!("offset={} cards={}", app.page_offset, app.card_rects.len());
+        assert!(app.page_offset > 2000. && app.card_rects.len() <= 64);
+        let (id, rect) = app.card_rects.iter().find(|(_, r)| r.y > 60. && r.y < 450.).unwrap();
+        let id = id.clone();
+        let saved = app.page_offset;
+        assert!(id.parse::<usize>().unwrap() > 20);
+        ctx.input.pointer = Some((rect.x + 20., rect.y + 50.));
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        ctx.frame(&mut target, &mut app);
+        ctx.input.released = true;
+        ctx.input.down = false;
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.episode_work.as_ref().unwrap()["id"], id);
+        for _ in 0..3 { ctx.frame(&mut target, &mut app); }
+        ctx.input.keys.push(Key::Escape);
+        for _ in 0..5 { ctx.frame(&mut target, &mut app); }
+        assert!((app.page_offset - saved).abs() < 1., "return offset {} vs {saved}", app.page_offset);
+        assert!(app.card_rects.contains_key(&id));
+        drop(app);
+        fs_cleanup(&root);
+    }
+    #[test]
+    fn watch_progress_handles_legacy_and_finished_records() {
+        assert_eq!(watch_progress(&json!({"position":42})), "上次看到 00:00:42");
+        assert_eq!(watch_progress(&json!({"position":42,"duration":0})), "上次看到 00:00:42");
+        assert_eq!(watch_progress(&json!({"position":30,"duration":120})), "上次看到 00:00:30 / 00:02:00 · 25%");
+        assert_eq!(watch_progress(&json!({"position":0,"completed":true})), "本集已看完");
+    }
+    #[test]
+    fn escape_restores_catalog_snapshot() {
+        let root = std::env::temp_dir().join(format!("rife-esc-{}", uuid::Uuid::new_v4()));
+        let mut app = Desktop::new(Arc::new(Controller::open(root.clone()).unwrap()), 10000);
+        app.tab = 1;
+        let data = Arc::new(json!({"items":[{"title":"预览", "episodes":[]}]}));
+        *app.results.lock().unwrap() = data.clone();
+        app.select_catalog_item(&data["items"][0]);
+        assert!(app.episode_work.is_some());
+        let mut ctx = Context::new(d::theme());
+        let mut target = Offscreen::with_fonts(800., 600., 1., &d::fonts()).unwrap();
+        ctx.frame(&mut target, &mut app);
+        ctx.input.keys.push(Key::Escape);
+        ctx.frame(&mut target, &mut app);
+        assert!(app.episode_work.is_none());
+        assert!(Arc::ptr_eq(&data, &app.results.lock().unwrap()));
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
+    #[test]
     fn catalog_card_interaction_and_width() {
         use sha2::{Digest, Sha256};
         let root = std::env::temp_dir().join(format!("rife-card-{}", uuid::Uuid::new_v4()));
@@ -2533,6 +2866,103 @@ mod ui_tests {
         if require {
             assert!(failures.is_empty(), "card regressions: {failures:?}");
         }
+    }
+    #[test]
+    fn clear_queue_icons_and_confirmation() {
+        let root = std::env::temp_dir().join(format!("rife-clear-{}", uuid::Uuid::new_v4()));
+        let mut app = Desktop::new(Arc::new(Controller::open(root.clone()).unwrap()), 10000);
+        let (tx, events) = mpsc::channel();
+        app.tx = tx;
+        let mut snapshot = app._controller.snapshot();
+        snapshot["items"] = json!([{"id":"one","title":"A"},{"id":"two","title":"B"}]);
+        *app.view.lock().unwrap() = Arc::new(snapshot);
+        let mut ctx = Context::new(d::theme());
+        let mut target = Offscreen::with_fonts(800., 600., 1., &d::fonts()).unwrap();
+        for _ in 0..3 { ctx.frame(&mut target, &mut app); }
+        let pixels = target.snapshot();
+        let labels = ["列表操作", "队列操作"];
+        let icon_visible: Vec<_> = labels.iter().map(|label| {
+            let (x, y) = point(&ctx, label);
+            (y as usize - 7..y as usize + 7).flat_map(|r| {
+                (x as usize - 7..x as usize + 7).map(move |c| r * 800 + c)
+            }).filter(|&i| (pixels.pixels[i] & 255) > 120).count() > 8
+        }).collect();
+        drop(pixels);
+        for (index, label) in labels.into_iter().enumerate() {
+            assert!(icon_visible[index], "{label} has no visible icon");
+            click(&mut ctx, &mut target, &mut app, label);
+            click(&mut ctx, &mut target, &mut app, "清空播放列表");
+            ctx.frame(&mut target, &mut app);
+            assert!(events.try_recv().is_err());
+            if label == "列表操作" {
+                ctx.input.keys.push(Key::Escape);
+                ctx.frame(&mut target, &mut app);
+                assert!(events.try_recv().is_err());
+            } else {
+                click(&mut ctx, &mut target, &mut app, "清空列表");
+                assert!(matches!(events.try_recv(), Ok(Action::Clear)));
+                assert!(events.try_recv().is_err());
+            }
+            ctx.frame(&mut target, &mut app);
+        }
+        drop(app);
+        fs_cleanup(&root);
+    }
+    #[test]
+    fn search_retry_and_paging_use_submitted_text() {
+        let root = std::env::temp_dir().join(format!("rife-query-{}", uuid::Uuid::new_v4()));
+        let mut app = Desktop::new(Arc::new(Controller::open(root.clone()).unwrap()), 10000);
+        let (tx, events) = mpsc::channel();
+        app.tx = tx;
+        app.tab = 1;
+        app.provider = "hongguo".into();
+        app.query = "  夏天  ".into();
+        let mut ctx = Context::new(d::theme());
+        let mut target = Offscreen::with_fonts(800., 600., 1., &d::fonts()).unwrap();
+        for _ in 0..3 { ctx.frame(&mut target, &mut app); }
+        click(&mut ctx, &mut target, &mut app, "搜索");
+        assert!(matches!(events.try_recv(), Ok(Action::Search(_, q, _)) if q == "夏天"));
+        *app.results.lock().unwrap() = Arc::new(json!({"items":[],"search_failed":true}));
+        app.busy = 0;
+        for _ in 0..2 { ctx.frame(&mut target, &mut app); }
+        click(&mut ctx, &mut target, &mut app, "重试搜索");
+        assert!(matches!(events.try_recv(), Ok(Action::Search(_, q, _)) if q == "夏天"));
+        app.query = "新草稿".into();
+        *app.results.lock().unwrap() = Arc::new(json!({"_loaded_page":1}));
+        app.load_next_page();
+        assert!(matches!(events.try_recv(), Ok(Action::SourcePage(_, q, 2, _, _)) if q == "夏天"));
+        drop(app);
+        fs_cleanup(&root);
+    }
+    #[test]
+    fn queue_locate_keeps_playback_and_targets_correct_episode() {
+        let root = std::env::temp_dir().join(format!("rife-locate-{}", uuid::Uuid::new_v4()));
+        let mut app = Desktop::new(Arc::new(Controller::open(root.clone()).unwrap()), 10000);
+        let (tx, events) = mpsc::channel();
+        app.tx = tx;
+        let series = "海边的夏天：沿着海岸线一路向北";
+        let items: Vec<_> = (1..=120).map(|i| json!({
+            "id":format!("item{i}"), "title":format!("{series} - 第 {i} 集"),
+            "online_work":{"title":series}
+        })).collect();
+        let mut snapshot = app._controller.snapshot();
+        snapshot["items"] = json!(items);
+        snapshot["current_id"] = json!("item117");
+        snapshot["current"] = snapshot["items"][116].clone();
+        *app.view.lock().unwrap() = Arc::new(snapshot);
+        let mut ctx = Context::new(d::theme());
+        let mut target = Offscreen::with_fonts(800., 600., 1., &d::fonts()).unwrap();
+        for _ in 0..3 { ctx.frame(&mut target, &mut app); }
+        assert!(events.try_recv().is_err(), "unexpected event before locate");
+        let title = format!("{series} - 第 117 集");
+        assert!(!ctx.accessibility().nodes.iter().any(|(_, n)| n.label() == Some(&title)));
+        click(&mut ctx, &mut target, &mut app, "定位当前项");
+        for _ in 0..3 { ctx.frame(&mut target, &mut app); }
+        assert!(events.try_recv().is_err(), "locate triggered a playback action");
+        click(&mut ctx, &mut target, &mut app, &title);
+        assert!(matches!(events.try_recv().unwrap(), Action::Play(Some(id), 0) if id == "item117"));
+        drop(app);
+        fs_cleanup(&root);
     }
     #[test]
     fn queue_sidebar_scroll_probe() {

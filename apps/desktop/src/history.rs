@@ -82,7 +82,7 @@ pub fn history(root: &Path) -> Result<Value> {
             .and_then(|i| i.online_work.as_ref())
             .unwrap_or(&v["online_work"]);
         let cover = crate::artwork::cover(&json!({"online_work":work,"cover":v["cover"]}));
-        let row = json!({"id":key,"title":title,"series":series,"episode":title.strip_prefix(series).unwrap_or(""),"position":position,"completed":v["completed"]==true,"category":category,"source":source,"item_id":item.map(|i|&i.id),"session_id":v["session_id"],"online_work":work,"cover":cover});
+        let row = json!({"id":key,"title":title,"series":series,"episode":title.strip_prefix(series).unwrap_or(""),"position":position,"duration":v["duration"],"completed":v["completed"]==true,"category":category,"source":source,"item_id":item.map(|i|&i.id),"session_id":v["session_id"],"online_work":work,"cover":cover});
         if groups.get(&key).is_none_or(|(t, _)| *t < modified) {
             groups.insert(key, (modified, row));
         }
@@ -124,7 +124,7 @@ mod tests {
             let state = c.snapshot();
             let item = state["items"].as_array().unwrap().last().unwrap();
             let id = item["id"].as_str().unwrap().to_owned();
-            atomic_json(&progress_path(&root,&id),&json!({"position":42.0,"title":item["title"],"official_url":source,"online_work":item["online_work"],"session_id":id})).unwrap();
+            atomic_json(&progress_path(&root,&id),&json!({"position":42.0,"duration":120.0,"title":item["title"],"official_url":source,"online_work":item["online_work"],"session_id":id})).unwrap();
             ids.push(id);
         }
         let result = history(&root).unwrap();
@@ -135,7 +135,7 @@ mod tests {
                     .as_array()
                     .unwrap()
                     .iter()
-                    .any(|i| i["category"] == provider && i["position"] == 42.0)
+                    .any(|i| i["category"] == provider && i["position"] == 42.0 && i["duration"] == 120.0)
             );
         }
         for id in ids {

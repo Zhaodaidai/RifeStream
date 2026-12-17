@@ -57,6 +57,8 @@ local function save_progress(position, completed)
     if not progress_path or position == nil or (position == last_saved and not completed) then return end
     metadata.session_id = session
     metadata.position = position
+    local duration = mp.get_property_number('duration')
+    if duration and duration > 0 and duration < math.huge then metadata.duration = duration end
     metadata.completed = completed == true
     if write_json(progress_path, metadata) then
         last_saved = position

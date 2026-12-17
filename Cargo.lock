@@ -2512,6 +2512,7 @@ dependencies = [
  "bytes",
  "cpui",
  "flate2",
+ "image-webp",
  "md5",
  "png",
  "quick-xml 0.38.4",
@@ -2525,6 +2526,7 @@ dependencies = [
  "uuid",
  "windows",
  "windows-numerics",
+ "zune-jpeg",
 ]
 
 [[package]]

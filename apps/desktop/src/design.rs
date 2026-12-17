@@ -1,18 +1,18 @@
-//! Linear-inspired tokens and native CPUI component composition (pinned CPUI 0.1.4).
+//! Cinema tokens and native CPUI component composition (pinned CPUI 0.1.4).
 use cpui::{Color, FontSet, FontSpec, IconName, Options, Style, Theme, Ui};
-pub const BG: Color = Color::hex(0x101114);
-pub const SIDE: Color = Color::hex(0x17181d);
-pub const PANEL: Color = Color::hex(0x191a20);
-pub const HOVER: Color = Color::hex(0x25262e);
-pub const SELECTED: Color = Color::hex(0x292a35);
-pub const TEXT: Color = Color::hex(0xe8e8ed);
-pub const SECONDARY: Color = Color::hex(0x92939e);
-pub const QUIET: Color = Color::hex(0x666875);
-pub const ACCENT: Color = Color::hex(0x8585ff);
+pub const BG: Color = Color::hex(0x0a101a);
+pub const SIDE: Color = Color::hex(0x101927);
+pub const PANEL: Color = Color::hex(0x172438);
+pub const HOVER: Color = Color::hex(0x20344a);
+pub const SELECTED: Color = Color::hex(0x1c4050);
+pub const TEXT: Color = Color::hex(0xf1f6ff);
+pub const SECONDARY: Color = Color::hex(0xa6b7cb);
+pub const QUIET: Color = Color::hex(0x8197b1);
+pub const ACCENT: Color = Color::hex(0x55dfce);
 pub const SUCCESS: Color = Color::hex(0x3ebf91);
 pub const WARNING: Color = Color::hex(0xe5b567);
 pub const ERROR: Color = Color::hex(0xe56b76);
-pub const LINE: Color = Color::hex(0x292a31);
+pub const LINE: Color = Color::hex(0x243449);
 pub fn theme() -> Theme {
     Theme {
         background: BG,
@@ -23,8 +23,8 @@ pub fn theme() -> Theme {
         border: LINE,
         border_strong: QUIET,
         accent: ACCENT,
-        accent_hover: Color::hex(0x9393ff),
-        accent_active: Color::hex(0x7777ec),
+        accent_hover: Color::hex(0x83f1e2),
+        accent_active: Color::hex(0x39c3b6),
         accent_foreground: BG,
         secondary: SELECTED,
         secondary_foreground: TEXT,
@@ -45,10 +45,10 @@ pub fn theme() -> Theme {
         font_size: 13.,
         font_size_sm: 11.,
         font_size_heading: 15.,
-        font_size_title: 20.,
+        font_size_title: 23.,
         radius_sm: 4.,
-        radius: 5.,
-        radius_lg: 6.,
+        radius: 7.,
+        radius_lg: 10.,
         control_height_sm: 26.,
         control_height: 30.,
         control_height_lg: 34.,
@@ -66,8 +66,13 @@ pub fn fonts() -> FontSet {
     ];
     fonts
 }
+pub fn logo() -> &'static cpui::Bitmap {
+    static ICON: std::sync::OnceLock<cpui::Bitmap> = std::sync::OnceLock::new();
+    ICON.get_or_init(|| cpui::Bitmap::from_png(include_bytes!("../assets/rife.png")).unwrap())
+}
 pub fn options() -> Options {
     Options::new("rife")
+        .icon(logo().clone())
         .decorations(false)
         .size(1240, 820)
         .min_size(800, 600)
