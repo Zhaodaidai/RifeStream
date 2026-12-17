@@ -60,6 +60,15 @@ fn watch_progress(item: &Value) -> String {
         None => label,
     }
 }
+fn remember_search(recent: &mut Value, provider: &str, term: &str) -> Vec<String> {
+    let mut values = recent[provider].as_array().into_iter().flatten()
+        .filter_map(|v| v.as_str().map(str::to_owned))
+        .filter(|value| value != term).collect::<Vec<_>>();
+    values.insert(0, term.to_owned());
+    values.truncate(8);
+    recent[provider] = json!(values);
+    values
+}
 fn catalog_score(item: &Value) -> Option<String> {
     let score = item["score"]
         .as_f64()
@@ -306,6 +315,7 @@ struct Desktop {
     query: String,
     submitted_query: String,
     recent_searches: Vec<String>,
+    hovered_card: Option<String>,
     catalog_offset: f32,
     restore_offset: Option<f32>,
     source_page: u64,
@@ -574,6 +584,7 @@ impl Desktop {
             query: String::new(),
             submitted_query: String::new(),
             recent_searches,
+            hovered_card: None,
             catalog_offset: 0.,
             restore_offset: None,
             source_page: 1,
@@ -1002,7 +1013,8 @@ impl Desktop {
                     ("sorani".into(), "青空动漫"),
                 ];
                 let before = self.provider.clone();
-                ui.select(&mut self.provider, &options).w(140).small();
+                let provider_width = if ui.window_size().0 < 900. { 112 } else { 148 };
+                ui.select(&mut self.provider, &options).w(provider_width).small();
                 if self.provider != before {
                     self.recent_searches = crate::model::read_json(
                         &self._controller.root.join("user-data/recent-searches.json"),
@@ -1026,17 +1038,21 @@ impl Desktop {
                             self.query.clear();
                         }
                         let empty = self.query.trim().is_empty();
-                        let clicked = ui.button("搜索").primary().disabled(empty)
-                            .icon(IconName::Search).clicked();
+                        let clicked = if ui.window_size().0 < 900. {
+                            ui.button("搜索").primary().disabled(empty)
+                                .icon(IconName::Search).icon_only().tooltip("搜索").clicked()
+                        } else {
+                            ui.button("搜索").primary().disabled(empty)
+                                .icon(IconName::Search).clicked()
+                        };
                         (enter || clicked, ())
                     }).0;
                 let empty = self.query.trim().is_empty();
                 if enter && !empty {
                     self.query = self.query.trim().to_owned();
                     self.submitted_query.clone_from(&self.query);
-                    self.recent_searches.retain(|s| s != &self.submitted_query);
-                    self.recent_searches.insert(0, self.submitted_query.clone());
-                    self.recent_searches.truncate(8);
+                    let mut latest = json!({"searches":self.recent_searches});
+                    self.recent_searches = remember_search(&mut latest, "searches", &self.submitted_query);
                     let root = self._controller.root.clone();
                     let provider = self.provider.clone();
                     let searches = self.recent_searches.clone();
@@ -1063,7 +1079,7 @@ impl Desktop {
                 ui.row().w_fill().gap(6).items_center().children(|ui| {
                     ui.text("最近搜索").text_sm().muted();
                     let terms = self.recent_searches.clone();
-                    for term in terms.into_iter().take(5) {
+                    for term in terms.into_iter().take(if ui.window_size().0 < 900. { 3 } else { 5 }) {
                         if ui.button(&term).small().ghost().tooltip(&term).clicked() {
                             self.query.clone_from(&term);
                             self.submitted_query.clone_from(&term);
@@ -1203,6 +1219,7 @@ impl Desktop {
         let end = (row + (ui.window_size().1 / stride as f32).ceil() as usize + 4).min(rows);
         let mut prefetch = Vec::new();
         let mut next_rects = std::collections::HashMap::with_capacity(4 * (end - start));
+        let mut hovered_card: Option<String> = None;
         if start > 0 {
             ui.column().h(start as i32 * stride - 16).children(|_| {});
         }
@@ -1305,6 +1322,15 @@ impl Desktop {
                                                 .text_color(cpui::Color::hex(0xf5c451));
                                         });
                                 }
+                                if self.hovered_card.as_deref() == Some(identity.as_str()) {
+                                    ui.column().style(
+                                        cpui::Style::column().absolute().left(0).right(0).top(0).bottom(0)
+                                            .bg(d::BG.alpha(0.38)).rounded(10)
+                                            .items_center().justify_center()
+                                    ).children(|ui| {
+                                        ui.icon(IconName::PlaySquare).size(34).text_color(d::TEXT);
+                                    });
+                                }
                             });
                         ui.row().w_fill().px(6).pb(8).children(|ui| {
                             ui.text(item["title"].as_str().unwrap_or("未命名作品"))
@@ -1316,9 +1342,10 @@ impl Desktop {
                 if self.card_rects.get(&identity) != Some(&rect) {
                     ui.request_repaint();
                 }
-                next_rects.insert(identity, rect);
+                next_rects.insert(identity.clone(), rect);
                 if card.hovered() {
                     ui.set_cursor(cpui::CursorIcon::Pointer);
+                    hovered_card = Some(identity.clone());
                 }
                 if card.clicked() {
                     self.select_catalog_item(item);
@@ -1330,6 +1357,10 @@ impl Desktop {
             self.covers.get(item);
         }
         self.card_rects = next_rects;
+        if self.hovered_card != hovered_card {
+            self.hovered_card = hovered_card;
+            ui.request_repaint();
+        }
         if end < rows {
             ui.column().h((rows - end) as i32 * stride - 16).children(|_| {});
         }
@@ -2708,6 +2739,70 @@ mod ui_tests {
         for _ in 0..5 { ctx.frame(&mut target, &mut app); }
         assert!((app.page_offset - saved).abs() < 1., "return offset {} vs {saved}", app.page_offset);
         assert!(app.card_rects.contains_key(&id));
+        drop(app);
+        fs_cleanup(&root);
+    }
+    #[test]
+    fn recent_searches_are_scoped_deduped_and_bounded() {
+        let root = std::env::temp_dir().join(format!("rife-search-history-{}", uuid::Uuid::new_v4()));
+        let path = root.join("user-data/recent-searches.json");
+        let mut data = json!({"bilibili":["旧词"],"sorani":["动漫"]});
+        let mut values: Vec<String> = data["bilibili"].as_array().unwrap().iter()
+            .filter_map(|v| v.as_str().map(str::to_owned)).collect();
+        for term in ["海边", "星际", "海边", "月光", "归途", "飞船", "山海", "蓝色", "远方"] {
+            values.retain(|s| s != term);
+            values.insert(0, term.into());
+            values.truncate(8);
+        }
+        data["bilibili"] = json!(values);
+        crate::model::atomic_json(&path, &data).unwrap();
+        let saved = crate::model::read_json(&path).unwrap();
+        assert_eq!(saved["bilibili"].as_array().unwrap().len(), 8);
+        assert_eq!(saved["bilibili"][0], "远方");
+        assert_eq!(saved["bilibili"][6], "海边");
+        assert_eq!(saved["sorani"][0], "动漫");
+        fs_cleanup(&root);
+    }
+    #[test]
+    fn recent_search_chip_runs_without_manual_resubmission() {
+        let root = std::env::temp_dir().join(format!("rife-chip-{}", uuid::Uuid::new_v4()));
+        crate::model::atomic_json(&root.join("user-data/recent-searches.json"),
+            &json!({"bilibili":["星海旅人"],"sorani":["青空"]})).unwrap();
+        let mut app = Desktop::new(Arc::new(Controller::open(root.clone()).unwrap()), 10000);
+        let (tx, actions) = mpsc::channel();
+        app.tx = tx;
+        app.tab = 1;
+        app.provider = "bilibili".into();
+        app.recent_searches = vec!["星海旅人".into()];
+        let mut ctx = Context::new(d::theme());
+        let mut target = Offscreen::with_fonts(800., 600., 1., &d::fonts()).unwrap();
+        for _ in 0..3 { ctx.frame(&mut target, &mut app); }
+        click(&mut ctx, &mut target, &mut app, "星海旅人");
+        assert!(matches!(actions.try_recv(), Ok(Action::Search(provider, term, _))
+            if provider == "bilibili" && term == "星海旅人"));
+        assert_eq!(app.submitted_query, "星海旅人");
+        assert_eq!(crate::model::read_json(&root.join("user-data/recent-searches.json")).unwrap()["sorani"][0], "青空");
+        drop(app);
+        fs_cleanup(&root);
+    }
+    #[test]
+    fn poster_hover_shows_detail_affordance_without_reflow() {
+        let root = std::env::temp_dir().join(format!("rife-hover-{}", uuid::Uuid::new_v4()));
+        let mut app = Desktop::new(Arc::new(Controller::open(root.clone()).unwrap()), 10000);
+        app.tab = 1;
+        *app.results.lock().unwrap() = Arc::new(json!({"items":[{
+            "id":"movie-1", "title":"海边的夏天", "episodes":12, "score":8.7
+        }]}));
+        let mut ctx = Context::new(d::theme());
+        let mut target = Offscreen::with_fonts(1240., 900., 1., &d::fonts()).unwrap();
+        for _ in 0..3 { ctx.frame(&mut target, &mut app); }
+        let poster = app.card_rects["movie-1"];
+        ctx.input.pointer = Some((poster.x + 30., poster.y + 60.));
+        ctx.frame(&mut target, &mut app);
+        ctx.frame(&mut target, &mut app);
+        let nodes = ctx.accessibility().nodes;
+        assert!(nodes.iter().any(|(_, node)| node.value() == Some("海边的夏天")));
+        assert_eq!(app.hovered_card.as_deref(), Some("movie-1"));
         drop(app);
         fs_cleanup(&root);
     }
