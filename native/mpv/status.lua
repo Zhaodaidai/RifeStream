@@ -9,24 +9,6 @@ local last_saved
 local last_status
 local confirmed_position
 local seek_pending = false
-local sample_performance = os.getenv('RIFE_PERFORMANCE_SAMPLE') == '1'
-local startup_ready = os.getenv('RIFE_STARTUP_READY')
-local startup_events = {}
-local startup_origin = startup_ready and mp.get_time() or nil
-
-local function startup_mark(name)
-    if not startup_ready then return end
-    for _, event in ipairs(startup_events) do
-        if event.name == name then return end
-    end
-    startup_events[#startup_events + 1] = {
-        name = name,
-        elapsed_ms = (mp.get_time() - startup_origin) * 1000,
-    }
-end
-
-startup_mark('script_loaded')
-
 mp.enable_messages('error')
 mp.register_event('log-message', function(event)
     if (event.prefix and event.prefix:find('rife-cuda', 1, true)) or
@@ -80,21 +62,15 @@ local function update()
         end
     end
     local position = confirmed_position or last_saved or 0
+    local paused = mp.get_property_bool('pause', false)
     local value = {
         session_id = session,
         position = position,
         duration = mp.get_property_number('duration'),
-        paused = mp.get_property_bool('pause', false),
+        paused = paused,
         seeking = seeking,
         buffering = buffering,
         hwdec = mp.get_property('hwdec-current'),
-        performance = sample_performance and {
-            decoder_drops = mp.get_property_number('decoder-frame-drop-count'),
-            output_drops = mp.get_property_number('frame-drop-count'),
-            avsync = mp.get_property_number('avsync'),
-            output_fps = mp.get_property_number('estimated-vf-fps'),
-            mistimed = mp.get_property_number('mistimed-frame-count'),
-        } or nil,
         danmaku = mp.get_property_native('user-data/rife-danmaku'),
     }
     -- Exclude the wall clock from identity: a paused, unchanged player writes nothing.
@@ -126,7 +102,6 @@ mp.register_event('start-file', function()
     last_saved = nil
     last_status = nil
     timer:kill()
-    startup_mark('start_file')
 end)
 mp.register_event('seek', function()
     seek_pending = true
@@ -138,18 +113,10 @@ mp.observe_property('seeking', 'bool', function(_, value)
     update()
 end)
 mp.observe_property('paused-for-cache', 'bool', update)
-mp.register_event('video-reconfig', function() startup_mark('video_reconfig') end)
 mp.register_event('file-loaded', function()
-    startup_mark('file_loaded')
     update()
 end)
 mp.register_event('playback-restart', function()
-    if startup_ready then
-        startup_mark('playback_restart')
-        if write_json(startup_ready, {event = 'playback-restart', milestones = startup_events}) then
-            startup_ready = nil
-        end
-    end
     playing = true
     seek_pending = false
     update()
@@ -163,7 +130,9 @@ mp.register_event('end-file', function(event)
     timer:kill()
     last_saved = nil
 end)
-mp.observe_property('pause', 'bool', function() update(); sync_timer() end)
+mp.observe_property('pause', 'bool', function()
+    update(); sync_timer()
+end)
 mp.observe_property('user-data/rife-danmaku', 'native', update)
 mp.register_event('shutdown', function()
     if playing then save_progress(confirmed_position) end

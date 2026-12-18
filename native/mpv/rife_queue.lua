@@ -67,6 +67,12 @@ mp.add_hook('on_load', 50, function()
     active_command = command
     pending = nil
     local ok, err = pcall(function()
+            -- CLI audio-file appends to the process-wide list. Replace it per
+            -- episode, including an empty list for media with embedded audio.
+            local audio = command.media.audio
+            local files = type(audio) == 'string' and audio ~= '' and {audio} or {}
+            assert(mp.set_property_native('file-local-options/audio-files', files))
+            assert(mp.set_property_native('file-local-options/http-header-fields', command.media.headers or {}))
             local item = command.item
             active_session = command.session
             for name, value in pairs({
@@ -99,19 +105,21 @@ mp.add_hook('on_load', 50, function()
 end)
 local function apply(command)
     pending = command
-    local function escape(value) return tostring(value or ''):gsub('\\', '\\\\'):gsub(',', '\\,') end
+    -- MPV loadfile parses comma-separated options. Quote values by byte length.
+    local function escape(value)
+        local text = tostring(value or '')
+        return '%' .. #text .. '%' .. text
+    end
     local options = {'start=' .. tostring(command.start),
-        'http-proxy=' .. escape(command.media.http_proxy or ''),
-        'http-header-fields=' .. escape(table.concat(command.media.headers or {}, ','))}
-    if command.media.audio then options[#options+1] = 'audio-file=' .. escape(command.media.audio) end
-    if command.length > 0 then options[#options+1] = 'length=' .. tostring(command.length) end
+        'http-proxy=' .. escape(command.media.http_proxy),
+        'length=' .. (command.length > 0 and tostring(command.length) or 'none')}
     -- Explicitly reset the previous file's format when switching DASH -> other media.
     options[#options+1] = 'demuxer-lavf-format=' .. (command.input_format or '')
     if command.input_format == 'dash' then
         options[#options+1] = 'demuxer-lavf-o-append=' .. escape('protocol_whitelist=file,http,https,tcp,tls,crypto')
     end
     if command.media.video:find('%.m3u8') then options[#options+1] = 'demuxer-lavf-o-append=' .. escape('http_persistent=0,allowed_extensions=ALL,extension_picky=0') end
-    local ok, err = pcall(mp.commandv, 'loadfile', command.media.video, 'replace', '-1', table.concat(options, ','))
+    local ok, err = mp.commandv('loadfile', command.media.video, 'replace', '-1', table.concat(options, ','))
     if not ok then pending = nil; mp.msg.error('RIFE queue loadfile failed: ' .. tostring(err)) end
 end
 

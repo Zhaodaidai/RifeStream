@@ -10,7 +10,6 @@ os.getenv = function(name)
     if name=='RIFE_NATIVE_SESSION' then return 'session-a' end
     if name=='RIFE_PROGRESS' then return 'history' end
     if name=='RIFE_PROGRESS_METADATA' then return '{}' end
-    if name=='RIFE_STARTUP_READY' or name=='RIFE_PERFORMANCE_SAMPLE' then return nil end
     return getenv(name)
 end
 io.open = function(path, mode)
@@ -46,6 +45,7 @@ local ok, err=pcall(function()
     local pause_duplicates=writes.status-paused_status
     messages['rife-set-context'](real_utils.format_json({status='status',session='session-b',progress='history',metadata={}}))
     events['playback-restart']()
+    assert(pause_duplicates==0 and idle_history==1 and writes.history==4)
     local result={paused_ticks=20,initial_status_writes=idle_status,initial_history_writes=idle_history,repeated_pause_status_writes=pause_duplicates,context_rebind=true}
     print('NATIVE_PROGRESS_PROBE='..real_utils.format_json(result))
 end)

@@ -61,9 +61,6 @@ pub struct Renderer {
     fill: ID2D1SolidColorBrush,
     font_key: u32,
     phases: u8,
-    rasterizations: u64,
-    cache_hits: u64,
-    vector_fallbacks: u64,
     cache_bytes: usize,
     tick: u64,
     size: (u32, u32),
@@ -158,9 +155,6 @@ impl Renderer {
                 fill,
                 font_key: 0,
                 phases: 4,
-                rasterizations: 0,
-                cache_hits: 0,
-                vector_fallbacks: 0,
                 cache_bytes: 0,
                 tick: 0,
                 size: (1, 1),
@@ -216,18 +210,6 @@ impl Renderer {
         self.cache_bytes = 0;
         self.font_key = 0;
         self.phases = 4;
-    }
-    pub fn cache_count(&self) -> usize {
-        self.cache.len()
-    }
-    pub fn cache_stats(&self) -> (usize, u64, u64, u64, u8) {
-        (
-            self.cache_bytes,
-            self.rasterizations,
-            self.cache_hits,
-            self.vector_fallbacks,
-            self.phases,
-        )
     }
     fn layout(&mut self, index: usize, entry: &Entry, font: f32) -> Result<()> {
         if let Some(layout) = self.layouts.get_mut(&index) {
@@ -320,7 +302,6 @@ impl Renderer {
         let key = (index, phase);
         if let Some(label) = self.cache.get_mut(&key) {
             label.touched = self.tick;
-            self.cache_hits += 1;
             return Ok(());
         }
         let Some(text) = self.layouts.get(&index) else {
@@ -376,7 +357,6 @@ impl Renderer {
             self.context.EndDraw(None, None)?;
             self.context.SetTarget(self.target.as_ref().unwrap());
             self.cache_bytes += bytes;
-            self.rasterizations += 1;
             self.cache.insert(
                 key,
                 Label {
@@ -561,7 +541,6 @@ impl Renderer {
                     );
                 } else {
                     // Under extreme load, reuse the shaped layout directly instead of cycling GPU allocations.
-                    self.vector_fallbacks += 1;
                     // Keep global opacity identical to the cached texture path, including overlapping outline passes.
                     if opacity < 1. {
                         self.context.PushLayer(

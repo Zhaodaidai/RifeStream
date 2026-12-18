@@ -838,10 +838,12 @@ impl Controller {
         let mut phase = s.phase.clone();
         let mut position = s.start;
         let mut paused = false;
+        let mut hwdec = Value::Null;
         if let Some(id) = &s.session {
             if !mobile && let Some(v) = self.local_playback_status(&s) {
                 position = v["position"].as_f64().unwrap_or(position);
                 paused = v["paused"].as_bool().unwrap_or(false);
+                hwdec = v["hwdec"].clone();
             }
             if mobile
                 && phase == "preparing"
@@ -885,7 +887,7 @@ impl Controller {
             phase = if mobile { "ready" } else { "stopped" }.into();
         }
         let next_preload = self.preload.lock().unwrap().status();
-        json!({"next_preload":next_preload,"items":s.playlist.items,"current_id":s.playlist.current_id,"current":s.playlist.current(),"settings":s.playlist.settings,"streaming":active,"session_id":s.session,"playback_id":s.playlist.play_generation,"active_output":s.active_output,"start":s.start,"duration":s.duration,"position":position,"paused":paused,"last_error":s.error,"phase":phase,"mobile_url":media,"mobile_tracks":tracks,"danmaku_settings":crate::danmaku::settings(&self.root)})
+        json!({"next_preload":next_preload,"items":s.playlist.items,"current_id":s.playlist.current_id,"current":s.playlist.current(),"settings":s.playlist.settings,"streaming":active,"session_id":s.session,"playback_id":s.playlist.play_generation,"active_output":s.active_output,"start":s.start,"duration":s.duration,"position":position,"paused":paused,"last_error":s.error,"phase":phase,"mobile_url":media,"mobile_tracks":tracks,"danmaku_settings":crate::danmaku::settings(&self.root),"hwdec":hwdec})
     }
     pub fn rife_payload(&self) -> Value {
         let s = self.snapshot();
@@ -903,6 +905,7 @@ impl Controller {
             "phase",
             "position",
             "paused",
+            "hwdec",
             "next_preload",
         ] {
             out.insert(key.into(), s[key].clone());
@@ -1428,11 +1431,12 @@ mod progress_tests {
         let path = root.join(format!("var/mpv-{id}.json"));
         atomic_json(
             &path,
-            &json!({"session_id":id,"position":12.,"paused":true}),
+            &json!({"session_id":id,"position":12.,"paused":true,"hwdec":"nvdec"}),
         )
         .unwrap();
         for _ in 0..10 {
             assert_eq!(c.snapshot()["position"], 12.);
+            assert_eq!(c.snapshot()["hwdec"], "nvdec");
         }
         assert!(c.native_status.lock().unwrap().is_some());
         std::thread::sleep(Duration::from_millis(5));

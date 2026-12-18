@@ -54,6 +54,7 @@ struct Surface {
     CUdeviceptr memory = 0;
     size_t pitch = 0;
     aji_frame frame{};
+    uint64_t source_id = UINT64_MAX;
     void prepare(const aji_frame &source, int w, int h) {
         if (!memory) checked(cuMemAllocPitch(&memory, &pitch, w * (source.format == AJI_FMT_P010 ? 2 : 1), h * 3 / 2, 16));
         frame = source; frame.width = w; frame.height = h;
@@ -139,12 +140,22 @@ struct Backend {
         checked(cuEventRecord(decoded, decode_stream)); checked(cuStreamWaitEvent(stream, decoded, 0));
         aji_frame inputs[2] = {view(r.frames[0]), view(r.frames[1])};
         const aji_frame output = view(r.output);
-        for (int i = 0; i < 2; ++i) {
-            if (inputs[i].width != width || inputs[i].height != height) {
-                scaled[i].prepare(inputs[i], width, height);
-                if (aji.aji_resize_frame(session, &inputs[i], &scaled[i].frame, stream) < 0)
-                    throw std::runtime_error("RIFE GPU resize: " + last_error());
-                inputs[i] = scaled[i].frame;
+        // The filter assigns consecutive frame IDs and skips two on reset.
+        // Alternating slots retain B when [A,B] advances to [B,C]. Never
+        // retain a decoder pointer: only the owned, resized pixels survive.
+        if (inputs[0].width != width || inputs[0].height != height) {
+            const int needed = r.fraction == 0 ? 1 : 2;
+            for (int i = 0; i < needed; ++i) {
+                const uint64_t id = r.sequence + i;
+                auto &slot = scaled[id & 1];
+                slot.prepare(inputs[i], width, height);
+                if (slot.source_id != id) {
+                    slot.source_id = UINT64_MAX;
+                    if (aji.aji_resize_frame(session, &inputs[i], &slot.frame, stream) < 0)
+                        throw std::runtime_error("RIFE GPU resize: " + last_error());
+                    slot.source_id = id;
+                }
+                inputs[i] = slot.frame;
             }
         }
         int status = AJI_SCENE;

@@ -541,13 +541,21 @@ pub fn start(
         "--hwdec=nvdec".into(),
         "--deinterlace=no".into(),
         "--hwdec-software-fallback=no".into(),
-        "--hwdec-extra-frames=16".into(),
+        // Local RIFE holds a pair. Keep the larger reserve for NVENC and
+        // allow the old setting for drivers that need more decoder surfaces.
+        if mobile || std::env::var("RIFE_MPV_EXTRA_FRAMES").as_deref() == Ok("16") {
+            "--hwdec-extra-frames=16".into()
+        } else {
+            "--hwdec-extra-frames=8".into()
+        },
         "--vf=@rife:rife-cuda".into(),
         "--cuda-decode-device=0".into(),
         format!("--start={start}"),
         format!("--force-media-title={}", item.title),
     ];
     if !mobile {
+        // status.lua supplies playback progress; avoid terminal updates in mpv.log.
+        args.push("--quiet".into());
         // An interrupted HTTP range followed by a transient 5xx must retry the
         // same byte offset, rather than make an uncached seek look like EOF.
         args.extend(
@@ -729,9 +737,15 @@ pub fn start(
     }
     args.extend(["--".into(), media.video.clone()]);
     let log = fs::File::create(directory.join("mpv.log"))?;
-    let player = match command(native.join("mpv.exe"))
+    let mut player_command = command(native.join("mpv.exe"));
+    if !mobile {
+        player_command.env_remove("RIFE_FRAME_SINK");
+    }
+    let player = match player_command
         .args(&args)
         .envs(&env)
+        // Test-only readbacks and extra sinks must never leak into desktop playback.
+        .env_remove("RIFE_OUTPUT_AUDIT")
         .env_remove("RIFE_MODEL")
         .stdout(log.try_clone()?)
         .stderr(log)

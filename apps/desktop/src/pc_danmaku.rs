@@ -19,7 +19,7 @@ use windows::{
         Foundation::*,
         Graphics::{
             Dwm::DwmFlush,
-            Gdi::{ClientToScreen, ValidateRect},
+            Gdi::{BeginPaint, ClientToScreen, EndPaint, PAINTSTRUCT},
         },
         System::{Com::*, LibraryLoader::GetModuleHandleW},
         UI::{Accessibility::*, HiDpi::*, WindowsAndMessaging::*},
@@ -110,6 +110,7 @@ impl Scene {
 struct ActiveWindow {
     from: f64,
     until: f64,
+    #[cfg(test)]
     scans: u64,
     rolling: bool,
 }
@@ -119,7 +120,10 @@ impl ActiveWindow {
             return;
         }
         scene.active(time, indices);
-        self.scans += 1;
+        #[cfg(test)]
+        {
+            self.scans += 1;
+        }
         self.from = time;
         let source = time - scene.settings.delay;
         let next = scene.entries.partition_point(|e| e.time <= source);
@@ -197,6 +201,7 @@ impl Clock {
 #[derive(Default)]
 struct Shared {
     clock: Clock,
+    needs_frame_clock: bool,
     context: Arc<Value>,
     dimensions: Arc<Value>,
     closed: bool,
@@ -323,6 +328,10 @@ fn observe(mut file: File, shared: Arc<Mutex<Shared>>) -> Result<()> {
                 "osd-dimensions" => s.dimensions = Arc::new(v["data"].clone()),
                 _ => s.clock.update(name, &v["data"]),
             }
+            // Context, seek, resize and pause events still wake the window immediately.
+            if name == "time-pos" && !s.needs_frame_clock {
+                continue;
+            }
             drop(s);
             wake();
         }
@@ -343,7 +352,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
     unsafe {
         match msg {
             WM_PAINT => {
-                let _ = ValidateRect(Some(hwnd), None);
+                let mut paint = PAINTSTRUCT::default();
+                let _ = BeginPaint(hwnd, &mut paint);
+                let _ = EndPaint(hwnd, &paint);
                 LRESULT(0)
             }
             WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
@@ -513,7 +524,7 @@ fn run_inner(pid: u32, writer: &Writer, report: &std::path::Path, args: &[String
     let shared = Arc::new(Mutex::new(Shared::default()));
     let pipe = args.windows(2).find(|p| p[0] == "--ipc").unwrap()[1].clone();
     observe(connect(&pipe)?, shared.clone())?;
-    let mut renderer = gpu::Renderer::new(hwnd)?;
+    let mut renderer: Option<gpu::Renderer> = None;
     let hooks = unsafe {
         [
             SetWinEventHook(
@@ -547,15 +558,11 @@ fn run_inner(pid: u32, writer: &Writer, report: &std::path::Path, args: &[String
     let mut indices = Vec::new();
     let mut previous = Vec::new();
     let mut active_window = ActiveWindow::default();
-    let mut last_report = Instant::now() - Duration::from_secs(2);
-    let mut frames = 0u64;
-    let mut samples = 0u64;
-    let started = Instant::now();
     let mut dirty = true;
     let mut shown = false;
+    let mut drawable = false;
     let mut last_moving = false;
     let mut last_time = f64::NAN;
-    let mut session = String::new();
     let mut message = MSG::default();
     let mut captures = 0;
     let mut scene_retry_at: Option<Instant> = None;
@@ -594,11 +601,10 @@ fn run_inner(pid: u32, writer: &Writer, report: &std::path::Path, args: &[String
         if closed || !unsafe { IsWindow(Some(owner)).as_bool() } {
             break;
         }
-        samples += 1;
         let context_changed = !Arc::ptr_eq(&context, &next_context);
         if context_changed || scene_retry_at.is_some_and(|at| Instant::now() >= at) {
             context = next_context;
-            session = context["session"].as_str().unwrap_or("").into();
+            let session = context["session"].as_str().unwrap_or("");
             scene = match if session.is_empty() {
                 Ok(Scene::default())
             } else {
@@ -617,7 +623,12 @@ fn run_inner(pid: u32, writer: &Writer, report: &std::path::Path, args: &[String
                     Scene::default()
                 }
             };
-            renderer.invalidate_cache();
+            drawable = scene.settings.enabled && scene.settings.opacity > 0. && !scene.entries.is_empty();
+            // A pending scene still needs clock events to drive the retry deadline.
+            shared.lock().unwrap().needs_frame_clock = drawable || scene_retry_at.is_some();
+            if let Some(renderer) = &mut renderer {
+                renderer.invalidate_cache();
+            }
             previous.clear();
             active_window = ActiveWindow::default();
             dirty = true;
@@ -638,7 +649,6 @@ fn run_inner(pid: u32, writer: &Writer, report: &std::path::Path, args: &[String
                     SWP_NOACTIVATE | SWP_NOZORDER,
                 )?;
             }
-            renderer.resize(width, height)?;
             last_rect = r;
             dirty = true;
         }
@@ -649,8 +659,7 @@ fn run_inner(pid: u32, writer: &Writer, report: &std::path::Path, args: &[String
         }
         let visible = unsafe { IsWindowVisible(owner).as_bool() && !IsIconic(owner).as_bool() }
             && !clock.idle
-            && scene.settings.enabled
-            && scene.settings.opacity > 0.;
+            && drawable;
         let visibility_changed = visible != shown;
         if visibility_changed {
             unsafe {
@@ -669,35 +678,25 @@ fn run_inner(pid: u32, writer: &Writer, report: &std::path::Path, args: &[String
         last_time = time;
         active_window.update(&scene, time, &mut indices);
         let moving = shown && clock.moving() && active_window.rolling;
-        if shown && (dirty || previous != indices || moving) {
+        let changed = previous != indices;
+        if shown && (dirty || changed || moving) {
             let capture_path = capture
                 .as_deref()
                 .filter(|_| captures == 0 && !indices.is_empty());
+            // Keep the IPC bridge alive without allocating a D3D device for empty scenes.
+            let renderer = match &mut renderer {
+                Some(r) => r,
+                slot @ None => slot.insert(gpu::Renderer::new(hwnd)?),
+            };
+            renderer.resize(width, height)?;
             renderer.draw(&scene, &indices, time, viewport, capture_path)?;
             if capture_path.is_some() {
                 captures += 1;
             }
-            frames += 1;
-            previous.clone_from(&indices);
+            if changed {
+                previous.clone_from(&indices);
+            }
             dirty = false;
-        }
-        if last_report.elapsed() >= Duration::from_secs(1)
-            || clock_changed
-            || context_changed
-            || visibility_changed
-            || stationary_changed
-        {
-            let (cache_bytes, rasterizations, cache_hits, vector_fallbacks, cached_phases) =
-                renderer.cache_stats();
-            let stats = json!({"cache_bytes":cache_bytes,"rasterizations":rasterizations,"cache_hits":cache_hits,"vector_fallbacks":vector_fallbacks,"subpixel_phases":cached_phases,"renderer":"dcomp-d2d","state":"ready","session":session,"frames":frames,"samples":samples,
-                "active":indices.len(),"selection_scans":active_window.scans,"paused":!clock.moving(),"visible":shown,"position":time,"cache":renderer.cache_count(),
-                "elapsed":started.elapsed().as_secs_f64(),"hwnd":hwnd.0 as usize,"owner":owner.0 as usize});
-            crate::model::atomic_json(report, &stats)?;
-            send(
-                writer,
-                json!(["set_property", "user-data/rife-danmaku", stats]),
-            )?;
-            last_report = Instant::now();
         }
         if moving {
             unsafe {
@@ -719,6 +718,7 @@ fn run_inner(pid: u32, writer: &Writer, report: &std::path::Path, args: &[String
             }
         }
     }
+    drop(renderer);
     unsafe {
         for hook in hooks {
             let _ = UnhookWinEvent(hook);

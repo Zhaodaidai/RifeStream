@@ -852,30 +852,16 @@ impl Desktop {
                 let id = item["id"].as_str().unwrap_or("");
                 let current = current_id == Some(id);
                 let (label, series) = queue_title(item);
-                let title = item["title"].as_str().unwrap_or(label);
-                ui.row().w_fill().h(54).px(4).gap(4).items_center()
+                let (_, row_response) = ui.row().w_fill().h(54).px(4).gap(4).items_center()
                     .bg(if current { d::SELECTED } else { d::SIDE })
                     .hover(|s| s.bg(if current { d::SELECTED } else { d::PANEL }))
                     .rounded(8)
-                    .children(|ui| {
+                    .children_with_response(|ui| {
                         ui.text(format_args!("{:02}", index + 1))
                             .text_sm().text_color(if current { d::ACCENT } else { d::QUIET })
                             .w(26);
                         ui.column().w(queue_width - 92).gap(1).items_center().children(|ui| {
-                            // CPUI button labels do not ellipsize; reserve space for the remove button.
-                            let limit = if queue_width < 240 { 6 } else { 14 };
-                            let shortened;
-                            let caption = if let Some((end, _)) = label.char_indices().nth(limit) {
-                                shortened = format!("{}…", &label[..end]);
-                                shortened.as_str()
-                            } else {
-                                label
-                            };
-                            if ui.button(caption).ghost().small().w_fill()
-                                .aria_label(title).tooltip(title).clicked()
-                            {
-                                self.send(Action::Play(Some(id.into()), 0));
-                            }
+                            ui.text(label).w_fill().truncate();
                             if current {
                                 ui.text("当前媒体").text_sm().text_color(d::ACCENT);
                             } else if let Some(series) = series {
@@ -886,6 +872,9 @@ impl Desktop {
                             self.send(Action::Remove(id.into()));
                         }
                     });
+                if row_response.clicked() {
+                    self.send(Action::Play(Some(id.into()), 0));
+                }
             });
             if locate && let Some(index) = items.iter().position(|row| row["id"].as_str() == current_id) {
                 ui.scroll_to_row(&list, index);
@@ -1699,7 +1688,6 @@ impl Desktop {
             ui.segmented(&mut self.history_filter)
                 .small()
                 .children(|g| {
-                    g.item(0, "全部");
                     g.item(1, "平台视频");
                     g.item(2, "本地视频");
                     g.item(3, "红果短剧");
@@ -1727,12 +1715,12 @@ impl Desktop {
                 (3, "hongguo", "红果短剧"),
                 (4, "sorani", "青空动漫"),
             ] {
-                if self.history_filter != 0 && self.history_filter != number {
+                if self.history_filter != number {
                     continue;
                 }
                 let rows: Vec<_> = items.iter().filter(|i| i["category"] == category).collect();
                 let count = rows.len();
-                if count == 0 && self.history_filter == 0 && !items.is_empty() {
+                if count == 0 && !items.is_empty() {
                     continue;
                 }
                 ui.row().gap(8).py(8).children(|ui| {
@@ -1823,7 +1811,7 @@ impl Desktop {
     fn skip_duration(ui: &mut Ui<'_>, duration: &mut f64, text: &mut String, label: &str) {
         let response = ui
             .text_input(text)
-            .w(112)
+            .w(76)
             .placeholder("00:00")
             .aria_label(format!("{label}时间（分:秒）"))
             .response();
@@ -1842,19 +1830,11 @@ impl Desktop {
     }
     fn playback_options(&mut self, ui: &mut Ui<'_>) {
         ui.column().w_fill().p(16).gap(12).rounded(12).bg(d::SIDE).children(|ui| {
-            ui.row().w_fill().items_center().children(|ui| {
-                ui.heading("播放偏好").font_semibold();
-                ui.spacer();
-                ui.text("分钟 : 秒").text_sm().muted();
-            });
             ui.row().w_fill().items_center().gap(8).children(|ui| {
                 ui.switch(&mut self.settings.skip_intro, "跳过片头");
-                ui.spacer();
                 Self::skip_duration(ui, &mut self.settings.intro, &mut self.intro_time, "片头");
-            });
-            ui.row().w_fill().items_center().gap(8).children(|ui| {
-                ui.switch(&mut self.settings.skip_outro, "跳过片尾");
                 ui.spacer();
+                ui.switch(&mut self.settings.skip_outro, "跳过片尾");
                 Self::skip_duration(ui, &mut self.settings.outro, &mut self.outro_time, "片尾");
             });
         });
@@ -2269,6 +2249,16 @@ mod ui_tests {
         ctx.frame(target, app);
         (ctx.input.released, ctx.input.down) = (true, false);
         ctx.frame(target, app)
+    }
+    fn click_queue_text(ctx: &mut Context, target: &mut Offscreen, app: &mut Desktop, text: &str) {
+        let bounds = ctx.accessibility().nodes.iter()
+            .find(|(_, n)| n.value() == Some(text) && n.role() != cpui::accesskit::Role::Button)
+            .and_then(|(_, n)| n.bounds()).expect("visible queue text");
+        ctx.input.pointer = Some((((bounds.x0 + bounds.x1) / 2.) as f32, ((bounds.y0 + bounds.y1) / 2.) as f32));
+        (ctx.input.pressed, ctx.input.down) = (true, true);
+        ctx.frame(target, app);
+        (ctx.input.released, ctx.input.down) = (true, false);
+        ctx.frame(target, app);
     }
     fn flush(app: &mut Desktop) {
         let (tx, rx) = mpsc::channel();
@@ -3049,12 +3039,12 @@ mod ui_tests {
         let mut target = Offscreen::with_fonts(800., 600., 1., &d::fonts()).unwrap();
         for _ in 0..3 { ctx.frame(&mut target, &mut app); }
         assert!(events.try_recv().is_err(), "unexpected event before locate");
-        let title = format!("{series} - 第 117 集");
-        assert!(!ctx.accessibility().nodes.iter().any(|(_, n)| n.label() == Some(&title)));
+        let title = "第 117 集";
+        assert!(!ctx.accessibility().nodes.iter().any(|(_, n)| n.value() == Some(title)));
         click(&mut ctx, &mut target, &mut app, "定位当前项");
         for _ in 0..3 { ctx.frame(&mut target, &mut app); }
         assert!(events.try_recv().is_err(), "locate triggered a playback action");
-        click(&mut ctx, &mut target, &mut app, &title);
+        click_queue_text(&mut ctx, &mut target, &mut app, title);
         assert!(matches!(events.try_recv().unwrap(), Action::Play(Some(id), 0) if id == "item117"));
         drop(app);
         fs_cleanup(&root);
@@ -3140,7 +3130,7 @@ mod ui_tests {
                     !ctx.accessibility()
                         .nodes
                         .iter()
-                        .any(|(_, n)| n.label() == Some("queue-1.mp4"))
+                        .any(|(_, n)| n.value() == Some("queue-1.mp4"))
                 );
                 let content_after = ctx
                     .accessibility()
@@ -3685,7 +3675,7 @@ mod ui_tests {
         );
         ctx.frame(&mut target, &mut app);
         ctx.frame(&mut target, &mut app);
-        click(&mut ctx, &mut target, &mut app, "队列点击验证");
+        click_queue_text(&mut ctx, &mut target, &mut app, "队列点击验证");
         assert!(
             matches!(actions.try_recv().unwrap(), Action::Play(Some(id), 0) if id == "queue-check")
         );

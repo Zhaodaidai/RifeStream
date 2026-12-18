@@ -67,6 +67,30 @@ fn key(v: &Value) -> Result<String> {
         .map(|i| chars.get(i).copied().context("B 站 WBI 签名长度异常"))
         .collect()
 }
+fn search_all(c: &Client, keyword: &str, cookie: &str) -> Result<Value> {
+    let v = get(c, &format!("/x/web-interface/search/all/v2?keyword={}", encode(keyword)), cookie)?;
+    if v["code"] != 0 {
+        bail!("B站备用搜索接口错误 {}：{}", v["code"], v["message"]);
+    }
+    let mut rows = Vec::new();
+    let mut seen = HashSet::new();
+    if let Some(groups) = v["data"]["result"].as_array() {
+        for group in groups {
+            if !matches!(group["result_type"].as_str().unwrap_or_default(), "media_bangumi" | "media_ft") { continue; }
+            if let Some(items) = group["data"].as_array() {
+                for item in items {
+                    let id = item["season_id"].as_u64().or_else(|| item["pgc_season_id"].as_u64())
+                        .map(|id| id.to_string())
+                        .or_else(|| item["season_id"].as_str().map(String::from)).unwrap_or_default();
+                    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) || !seen.insert(id.clone()) { continue; }
+                    let cover = item["cover"].as_str().or_else(|| item["cover_url"].as_str()).unwrap_or("");
+                    rows.push(json!({"id":id,"title":crate::online::strip_tags(item["title"].as_str().unwrap_or("")),"cover":crate::artwork::normalize(cover),"detail":item["index_show"],"provider":"bilibili"}));
+                }
+            }
+        }
+    }
+    Ok(json!({"items": rows}))
+}
 pub fn search(keyword: &str) -> Result<Value> {
     anyhow::ensure!(
         !keyword.trim().is_empty() && keyword.chars().count() <= 100,
@@ -100,7 +124,9 @@ pub fn search(keyword: &str) -> Result<Value> {
             bail!("B 站搜索接口错误 {}：{}", v["code"], v["message"]);
         }
         if v["data"]["v_voucher"].is_string() {
-            bail!("B 站搜索需要验证，请稍后重试（v_voucher）");
+            // WBI search may challenge unauthenticated clients. Fall back to
+            // Bilibili's public all-search response and keep only catalog cards.
+            return search_all(&c, keyword, &cookie);
         }
         if let Some(items) = v["data"]["result"].as_array() {
             for item in items {
