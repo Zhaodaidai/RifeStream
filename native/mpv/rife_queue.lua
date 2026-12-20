@@ -82,6 +82,7 @@ mp.add_hook('on_load', 50, function()
                 RIFE_NATIVE_HEIGHT=command.height,
                 RIFE_OUTPUT_WIDTH=command.output_width,
                 RIFE_OUTPUT_HEIGHT=command.output_height,
+                RIFE_FXFG=command.fxfg or 1,
                 RIFE_FACTOR_NUM=command.factor_num,
                 RIFE_FACTOR_DEN=command.factor_den,
                 RIFE_NATIVE_SESSION=command.session,
@@ -200,7 +201,62 @@ mp.observe_property('time-pos', 'number', function(_, position)
         seek_target = position
     end
 end)
+-- Prefer explicit script labels over container language (often just 'chi').
+local function contains_any(text, labels)
+    for _, label in ipairs(labels) do
+        if text:find(label, 1, true) then return true end
+    end
+    return false
+end
+local function subtitle_rank(track)
+    local filename = (track['external-filename'] or ''):match('[^/\\]+$') or ''
+    local title = (track.title or ''):lower()
+    local lang = (track.lang or ''):lower()
+    local function script(text)
+        local tags = ' ' .. text:gsub('_', '-') .. ' '
+        if contains_any(tags, {'简', '簡', 'simplified', 'hans', 'zh-cn', 'zh-sg', 'chs'})
+            or tags:find('%f[%a]sc%f[%A]') or tags:find('%f[%a]gb%f[%A]') then return 3 end
+        if contains_any(tags, {'繁', 'traditional', 'hant', 'zh-tw', 'zh-hk', 'cht'})
+            or tags:find('%f[%a]tc%f[%A]') then return 1 end
+    end
+    local label = title .. ' ' .. filename:lower()
+    local kind = script(title) or script(lang) or script(filename:lower())
+    if not kind then
+        if lang:match('^zh%f[%A]') or lang:match('^zho%f[%A]') or lang:match('^chi%f[%A]')
+            or contains_any(label, {'中文', '汉语', '漢語', '中字', 'chinese', '中日', '中英'}) then
+            kind = 2
+        else
+            return 0
+        end
+    end
+    local bilingual = contains_any(label, {'日', '英', '双语', '雙語', 'bilingual', 'english', 'japanese', 'jpn', 'eng'})
+        or label:find('%f[%a]en%f[%A]') or label:find('%f[%a]ja%f[%A]')
+    return kind * 10 - (bilingual and 1 or 0) - (track.forced and 2 or 0)
+end
+local function prefer_chinese_subtitles()
+    local current = mp.get_property_native('sid')
+    local secondary = mp.get_property_native('secondary-sid')
+    local best, rank = nil, 0
+    for _, track in ipairs(mp.get_property_native('track-list') or {}) do
+        if track.type == 'sub' and track.id ~= secondary then
+            local score = subtitle_rank(track)
+            if score > rank or (score == rank and score > 0 and track.id == current) then
+                best, rank = track.id, score
+            end
+        end
+    end
+    if best and best ~= current then mp.set_property_native('sid', best) end
+end
+
 mp.register_event('file-loaded', function()
+    -- Never override manual switches on seek, resume or track-list changes.
+    if not recovering then prefer_chinese_subtitles() end
+    -- Keyframe seeks can land video seconds before the external audio track.
+    -- Use file-local options so a muxed episode retains its normal seek policy.
+    local files = mp.get_property_native('audio-files')
+    if type(files) == 'table' and #files > 0 then
+        mp.set_property('file-local-options/hr-seek', 'yes')
+    end
     if recovering then
         mp.set_property_bool('pause', seek_paused == true)
     elseif active_command then

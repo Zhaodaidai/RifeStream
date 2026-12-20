@@ -1,0 +1,410 @@
+//! Small, session-owned byte windows for Bilibili DASH. No decoder or disk cache.
+use crate::pipeline::Media;
+use anyhow::{Context, Result, ensure};
+use axum::{
+    Router,
+    body::Body,
+    http::{HeaderMap, StatusCode, header},
+    response::Response,
+    routing::get,
+};
+use bytes::Bytes;
+use reqwest::Client;
+use std::{net::TcpListener, sync::Arc, time::Duration};
+use tokio::sync::oneshot;
+
+const HEAD: u64 = 128 * 1024;
+const VIDEO: u64 = 20 * 1024 * 1024;
+const AUDIO: u64 = 256 * 1024;
+
+// Top-level ISO BMFF sidx: byte offsets are relative to the end of the box.
+// Seek to the preceding random access point, independently for each track.
+fn segment(data: &[u8], seconds: f64) -> Option<u64> {
+    let mut boxes = data;
+    loop {
+        let size = u32::from_be_bytes(boxes.get(..4)?.try_into().ok()?) as usize;
+        let kind = boxes.get(4..8)?;
+        let body = boxes.get(8..size)?;
+        boxes = boxes.get(size..)?;
+        if kind != b"sidx" {
+            continue;
+        }
+        let mut b = body;
+        fn take<const N: usize>(b: &mut &[u8]) -> Option<[u8; N]> {
+            let (v, tail) = b.split_at_checked(N)?;
+            *b = tail;
+            v.try_into().ok()
+        }
+        let version = take::<4>(&mut b)?[0];
+        take::<4>(&mut b)?;
+        let scale = u32::from_be_bytes(take(&mut b)?);
+        if scale == 0 || !seconds.is_finite() || seconds < 0. {
+            return None;
+        }
+        let target = (seconds * scale as f64).floor() as u64;
+        let mut number = || match version {
+            0 => Some(u32::from_be_bytes(take(&mut b)?) as u64),
+            1 => Some(u64::from_be_bytes(take(&mut b)?)),
+            _ => None,
+        };
+        let mut pts = number()?;
+        let mut pos = number()?.checked_add((data.len() - boxes.len()) as u64)?;
+        take::<2>(&mut b)?;
+        let count = u16::from_be_bytes(take(&mut b)?);
+        let mut sync = None;
+        for _ in 0..count {
+            let len = u32::from_be_bytes(take(&mut b)?);
+            let duration = u32::from_be_bytes(take(&mut b)?);
+            let sap = u32::from_be_bytes(take(&mut b)?);
+            if len == 0 || len >> 31 != 0 || duration == 0 {
+                return None;
+            }
+            if sap >> 31 != 0 {
+                sync = Some(pos);
+            }
+            pts = pts.checked_add(duration as u64)?;
+            if target < pts {
+                return sync;
+            }
+            pos = pos.checked_add(len as u64)?;
+        }
+        return None;
+    }
+}
+
+struct Track {
+    url: String,
+    size: u64,
+    head: Bytes,
+    offset: u64,
+    data: Bytes,
+}
+
+async fn fetch(
+    c: &Client,
+    url: &str,
+    start: u64,
+    end: u64,
+    expected: Option<&Track>,
+) -> Result<(reqwest::Response, u64)> {
+    let req = c
+        .get(url)
+        .header(header::RANGE, format!("bytes={start}-{}", end - 1));
+    let r = req.send().await?;
+    ensure!(
+        r.status() == StatusCode::PARTIAL_CONTENT,
+        "range unavailable"
+    );
+    let range = r
+        .headers()
+        .get(header::CONTENT_RANGE)
+        .context("no range")?
+        .to_str()?;
+    let total = range
+        .rsplit_once('/')
+        .context("range size")?
+        .1
+        .parse::<u64>()?;
+    let stop = end.min(total);
+    ensure!(
+        start < stop
+            && range == format!("bytes {start}-{}/{total}", stop - 1)
+            && r.content_length() == Some(stop - start),
+        "inconsistent range"
+    );
+    if let Some(t) = expected {
+        ensure!(total == t.size, "track changed");
+    }
+    Ok((r, total))
+}
+
+impl Track {
+    async fn warm(c: &Client, url: &str, seconds: f64, budget: u64) -> Result<Self> {
+        let (r, size) = fetch(c, url, 0, HEAD, None).await?;
+        let head = r.bytes().await?;
+        let offset = segment(&head, seconds)
+            .context("no direct segment index")?
+            .max(head.len() as u64);
+        ensure!(offset < size, "bad offset");
+        let mut t = Self {
+            url: url.into(),
+            size,
+            head,
+            offset,
+            data: Bytes::new(),
+        };
+        let end = offset.saturating_add(budget).min(size);
+        let (r, _) = fetch(c, url, offset, end, Some(&t)).await?;
+        t.data = r.bytes().await?;
+        // Different CDN shards may give ranges of one signed URL different
+        // ETags. Check exact ranges/size and that sidx points to a fragment.
+        if offset > t.head.len() as u64 {
+            ensure!(
+                matches!(t.data.get(4..8), Some(b"moof" | b"styp")),
+                "fragment mismatch"
+            );
+        }
+        Ok(t)
+    }
+
+    // Return a cached slice, or the end of the gap before the next cached byte.
+    fn piece(&self, pos: u64, end: u64) -> Result<Bytes, u64> {
+        for (base, bytes) in [(0, &self.head), (self.offset, &self.data)] {
+            if pos < base {
+                return Err(base.min(end));
+            }
+            let limit = base + bytes.len() as u64;
+            if pos < limit {
+                return Ok(bytes.slice((pos - base) as usize..(limit.min(end) - base) as usize));
+            }
+        }
+        Err(end)
+    }
+}
+
+fn bounds(range: &str, size: u64) -> Option<(u64, u64)> {
+    let (a, b) = range.strip_prefix("bytes=")?.split_once('-')?;
+    let start = a.parse::<u64>().ok()?;
+    let end = if b.is_empty() {
+        size
+    } else {
+        b.parse::<u64>().ok()?.saturating_add(1).min(size)
+    };
+    (start < end).then_some((start, end))
+}
+
+fn serve(
+    track: Arc<Track>,
+    client: Client,
+    headers: HeaderMap,
+    mime: &'static str,
+) -> Result<Response, StatusCode> {
+    let size = track.size;
+    let mut response = Response::builder()
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::CONTENT_TYPE, mime);
+    let (start, end) = if let Some(h) = headers.get(header::RANGE) {
+        let (a, b) = h
+            .to_str()
+            .ok()
+            .and_then(|v| bounds(v, size))
+            .ok_or(StatusCode::RANGE_NOT_SATISFIABLE)?;
+        response = response
+            .status(StatusCode::PARTIAL_CONTENT)
+            .header(header::CONTENT_RANGE, format!("bytes {a}-{}/{size}", b - 1));
+        (a, b)
+    } else {
+        (0, size)
+    };
+    let stream = async_stream::stream! {
+        let mut pos = start;
+        while pos < end {
+            match track.piece(pos,end) {
+                Ok(bytes) => {
+                    // Bound each write so a demuxer seek can cancel a large response promptly.
+                    let part = bytes.slice(..bytes.len().min(128*1024));
+                    pos += part.len() as u64;
+                    yield Ok::<_,std::io::Error>(part);
+                }
+                Err(stop) => {
+                    // On open, FFmpeg reads the index and immediately seeks. Give
+                    // it a chance to close the first request before fetching the gap.
+                    if start == 0 && pos == track.head.len() as u64 && pos < track.offset {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                    let Ok((mut r, _)) = fetch(&client, &track.url, pos, stop, Some(&track)).await else {
+                        yield Err(std::io::Error::other("upstream range unavailable")); return;
+                    };
+                    while let Ok(Some(chunk)) = r.chunk().await {
+                        pos += chunk.len() as u64;
+                        yield Ok(chunk);
+                    }
+                    if pos != stop {
+                        yield Err(std::io::Error::other("short upstream range")); return;
+                    }
+                }
+            }
+        }
+    };
+    response
+        .header(header::CONTENT_LENGTH, end - start)
+        .body(Body::from_stream(stream))
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+pub struct Window {
+    tracks: [Track; 2],
+    client: Client,
+    pub start: f64,
+}
+
+fn cdn(url: &str) -> bool {
+    url::Url::parse(url).is_ok_and(|u| {
+        u.scheme() == "https"
+            && u.host_str().is_some_and(|h| h.ends_with(".bilivideo.com"))
+            && u.path().ends_with(".m4s")
+    })
+}
+
+impl Window {
+    pub fn bytes(&self) -> u64 {
+        self.tracks
+            .iter()
+            .map(|t| (t.head.len() + t.data.len()) as u64)
+            .sum()
+    }
+    pub fn prepare(media: &Media, start: f64, valid: impl Fn() -> bool) -> Option<Self> {
+        let audio = media.audio.as_deref()?;
+        if media.http_proxy.is_some() || !cdn(audio) || !cdn(&media.video) {
+            return None;
+        }
+        let mut headers = HeaderMap::new();
+        for line in &media.headers {
+            let (name, value) = line.split_once(':')?;
+            let name = header::HeaderName::from_bytes(name.trim().as_bytes()).ok()?;
+            if !matches!(name, header::USER_AGENT | header::ORIGIN | header::REFERER) {
+                return None;
+            }
+            headers.append(name, value.trim().parse().ok()?);
+        }
+        let client = Client::builder()
+            .default_headers(headers)
+            .no_gzip()
+            .no_deflate()
+            .pool_max_idle_per_host(0)
+            .connect_timeout(Duration::from_secs(6))
+            .read_timeout(Duration::from_secs(12))
+            .build()
+            .ok()?;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .ok()?;
+        let (video, audio) = rt.block_on(async {
+            let work = async {
+                tokio::try_join!(
+                    Track::warm(&client, &media.video, start, VIDEO),
+                    Track::warm(&client, audio, start, AUDIO)
+                )
+            };
+            let cancel = async {
+                while valid() {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+            };
+            tokio::select! {
+                result = tokio::time::timeout(Duration::from_secs(10), work) => result.ok()?.ok(),
+                _ = cancel => None,
+            }
+        })?;
+        Some(Self {
+            tracks: [video, audio],
+            client,
+            start,
+        })
+    }
+
+    // Created only when MPV consumes a prepared pair. Two fixed, random paths;
+    // no URL or request headers can be supplied by a local caller.
+    pub fn activate(self, media: &mut Media) -> Result<Lease> {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+        listener.set_nonblocking(true)?;
+        let addr = listener.local_addr()?;
+        let key = uuid::Uuid::new_v4().simple();
+        let mut app = Router::new();
+        let [video, audio] = self.tracks;
+        for (t, name, mime) in [(video, "v", "video/mp4"), (audio, "a", "audio/mp4")] {
+            let track = Arc::new(t);
+            let client = self.client.clone();
+            app = app.route(
+                &format!("/{key}/{name}.m4s"),
+                get(move |headers: HeaderMap| {
+                    let r = serve(track.clone(), client.clone(), headers, mime);
+                    async move { r }
+                }),
+            );
+        }
+        let (tx, rx) = oneshot::channel();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let listener = {
+            let _guard = rt.enter();
+            tokio::net::TcpListener::from_std(listener)?
+        };
+        std::thread::Builder::new()
+            .name("rife-track-window".into())
+            .spawn(move || {
+                rt.block_on(async {
+                    tokio::select! {
+                        _ = rx => (),
+                        _ = axum::serve(listener, app).into_future() => (),
+                    }
+                });
+            })?;
+        media.video = format!("http://{addr}/{key}/v.m4s");
+        media.audio = Some(format!("http://{addr}/{key}/a.m4s"));
+        Ok(Lease { _shutdown: tx })
+    }
+}
+// Dropping the sender exits the runtime, including streams still reading upstream.
+pub struct Lease {
+    _shutdown: oneshot::Sender<()>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn index_tracks_sap_and_rejects_truncation() {
+        for version in [0u8, 1] {
+            let mut b = vec![0, 0, 0, 8, b'f', b't', b'y', b'p'];
+            let len = 32 + 8 * version as u32 + 3 * 12;
+            b.extend(len.to_be_bytes());
+            b.extend(b"sidx");
+            b.extend([version, 0, 0, 0]);
+            b.extend(1u32.to_be_bytes());
+            b.extend(1000u32.to_be_bytes());
+            for v in [0u32, 100] {
+                if version == 1 {
+                    b.extend([0; 4]);
+                }
+                b.extend(v.to_be_bytes());
+            }
+            b.extend([0, 0, 0, 3]);
+            for sap in [0x90000000u32, 0, 0x90000000] {
+                b.extend(200u32.to_be_bytes());
+                b.extend(5000u32.to_be_bytes());
+                b.extend(sap.to_be_bytes());
+            }
+            let first = 8 + len as u64 + 100;
+            assert_eq!(segment(&b, 0.), Some(first));
+            assert_eq!(segment(&b, 9.9), Some(first));
+            assert_eq!(segment(&b, 10.), Some(first + 400));
+            assert_eq!(segment(&b, 15.), None);
+            for i in 0..b.len() {
+                assert_eq!(segment(&b[..i], 0.), None);
+            }
+        }
+    }
+    #[test]
+    fn range_ends_and_holes_are_exact() {
+        let t = Track {
+            url: String::new(),
+            size: 12,
+            head: Bytes::from_static(b"abc"),
+            offset: 6,
+            data: Bytes::from_static(b"ghij"),
+        };
+        assert_eq!(bounds("bytes=2-6", 12), Some((2, 7)));
+        assert_eq!(bounds("bytes=7-", 12), Some((7, 12)));
+        assert_eq!(bounds("bytes=8-5", 12), None);
+        assert_eq!(bounds("bytes=12-", 12), None);
+        assert_eq!(bounds("bytes=1-2,4-5", 12), None);
+        assert_eq!(t.piece(2, 7).unwrap(), "c");
+        assert_eq!(t.piece(3, 7).unwrap_err(), 6);
+        assert_eq!(t.piece(6, 7).unwrap(), "g");
+        assert_eq!(t.piece(7, 12).unwrap(), "hij");
+        assert_eq!(t.piece(10, 12).unwrap_err(), 12);
+    }
+}

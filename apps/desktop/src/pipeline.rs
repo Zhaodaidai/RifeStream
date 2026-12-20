@@ -89,6 +89,7 @@ pub fn check(root: &Path) -> Result<()> {
         "ffmpeg.exe",
         "ffprobe.exe",
         "rife_cuda.dll",
+        "frayxel_gpu.dll",
         "aji.dll",
         "aji_trt.dll",
         "nvinfer_11.dll",
@@ -130,6 +131,25 @@ pub struct Media {
     pub duration: Option<f64>,
     pub has_audio: bool,
     pub has_subtitles: bool,
+    #[serde(default)]
+    pub fx_sdr: bool,
+}
+impl Media {
+    fn factors(&self, settings: &Settings) -> Result<(u32, u32, u8, f64)> {
+        let (n, d) = ratio(self.fps, settings)?;
+        let fx = if settings.output == "mpv" && self.fx_sdr && n > d {
+            settings.fxfg
+        } else {
+            1
+        };
+        let target = self.fps * f64::from(n) * f64::from(fx) / f64::from(d);
+        Ok((n, d, fx, target))
+    }
+}
+fn fx_supported(s: &Value) -> bool {
+    matches!(s["pix_fmt"].as_str(), Some("yuv420p" | "yuvj420p" | "nv12" | "yuv420p10le" | "p010le"))
+        && !matches!(s["color_transfer"].as_str(), Some("smpte2084" | "arib-std-b67"))
+        && !matches!(s["color_space"].as_str(), Some("bt2020nc" | "bt2020c"))
 }
 fn rate(s: &str) -> f64 {
     let mut p = s.split('/');
@@ -212,6 +232,7 @@ pub fn probe(
                 height,
                 fps,
                 duration,
+                fx_sdr: fx_supported(s),
                 has_audio: streams.iter().any(|s| s["codec_type"] == "audio"),
                 has_subtitles: streams.iter().any(|s| s["codec_type"] == "subtitle"),
             });
@@ -463,8 +484,7 @@ pub fn start(
     let config = rife_config(root, &settings.model, session)?;
     let mobile = settings.output == "mobile";
     let native = root.join("runtime/mpv-native");
-    let (numerator, denominator) = ratio(media.fps, settings)?;
-    let target = media.fps * f64::from(numerator) / f64::from(denominator);
+    let (numerator, denominator, fxfg, target) = media.factors(settings)?;
     let length = if settings.skip_outro {
         media
             .duration
@@ -508,6 +528,7 @@ pub fn start(
         ("RIFE_NATIVE_HEIGHT", h.to_string()),
         ("RIFE_OUTPUT_WIDTH", ow.to_string()),
         ("RIFE_OUTPUT_HEIGHT", oh.to_string()),
+        ("RIFE_FXFG", fxfg.to_string()),
         ("RIFE_FACTOR_NUM", numerator.to_string()),
         ("RIFE_FACTOR_DEN", denominator.to_string()),
         ("RIFE_SCENE_MODE", "1".into()),
@@ -729,7 +750,7 @@ pub fn start(
             local_control.as_ref().unwrap(),
             &json!({
                 "revision":1,"session":session,"directory":directory,"item":item,"media":media,
-                "start":start,"length":length,"model_path":model,"config_path":config,"factor_num":numerator,"factor_den":denominator,
+                "start":start,"length":length,"model_path":model,"config_path":config,"fxfg":fxfg,"factor_num":numerator,"factor_den":denominator,
                 "width":w,"height":h,"output_width":ow,"output_height":oh,
                 "progress":crate::model::progress_path(root,&item.id),"target_fps":target,"root":root
             }),
@@ -945,6 +966,7 @@ pub fn reload_local(
     };
     let directory = root.join("var/mobile-ts").join(session);
     fs::create_dir_all(&directory)?;
+    let (numerator, denominator, fxfg, target) = media.factors(settings)?;
     let control = playback.local_control.as_ref().unwrap();
     let revision = read_json(control)
         .and_then(|v| v["revision"].as_u64())
@@ -954,9 +976,9 @@ pub fn reload_local(
         control,
         &json!({"revision":revision,"session":session,"directory":directory,
         "item":item,"media":media,"input_format":input_format(&media.video),"start":start,"length":length,"model_path":model,"config_path":config,
-        "factor_num":ratio(media.fps,settings)?.0,"factor_den":ratio(media.fps,settings)?.1,"width":w,"height":h,
+        "fxfg":fxfg,"factor_num":numerator,"factor_den":denominator,"width":w,"height":h,
         "output_width":ow,"output_height":oh,"progress":crate::model::progress_path(root,&item.id),
-        "target_fps":media.fps * f64::from(ratio(media.fps,settings)?.0) / f64::from(ratio(media.fps,settings)?.1),"root":root}),
+        "target_fps":target,"root":root}),
     )?;
     playback.subtitles = None;
     playback.session = session.into();
@@ -1026,7 +1048,29 @@ mod tests {
             duration: None,
             has_audio: true,
             has_subtitles: false,
+            fx_sdr: true,
         };
+        let settings = Settings { interpolation: "3x".into(), fxfg: 2, ..Settings::default() };
+        assert_eq!(m.factors(&settings).unwrap(), (3, 1, 2, 144.));
+        for fxfg in 1..=4 {
+            let mut mobile = Settings { output: "mobile".into(), fxfg, ..settings.clone() };
+            assert_eq!(m.factors(&mobile).unwrap(), (3, 1, 1, 72.));
+            mobile.output = "mpv".into();
+            assert_eq!(m.factors(&mobile).unwrap(), (3, 1, fxfg, 72. * f64::from(fxfg)));
+        }
+        let mut alternate = m.clone();
+        alternate.fps = 24000. / 1001.;
+        for fmt in ["yuv420p10le", "p010le", "nv12"] {
+            alternate.fx_sdr = fx_supported(&json!({"pix_fmt":fmt,"color_space":"bt709"}));
+            assert_eq!(alternate.factors(&settings).unwrap().2, 2);
+            assert!((alternate.factors(&settings).unwrap().3 - 144000. / 1001.).abs() < 1e-8);
+        }
+        alternate.fps = 24.;
+        alternate.fx_sdr = fx_supported(&json!({"pix_fmt":"yuv420p10le","color_transfer":"smpte2084"}));
+        assert_eq!(alternate.factors(&settings).unwrap(), (3, 1, 1, 72.));
+        alternate.fx_sdr = true;
+        alternate.fps = 60.;
+        assert_eq!(alternate.factors(&settings).unwrap(), (1, 1, 1, 60.));
         let a = mux_args(
             &m,
             391.266,

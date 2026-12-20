@@ -59,6 +59,8 @@ pub struct Renderer {
     visible: HashSet<usize>,
     outline: ID2D1SolidColorBrush,
     fill: ID2D1SolidColorBrush,
+    format: Option<IDWriteTextFormat>,
+    placements: Vec<(usize, f32, f32, u8)>,
     font_key: u32,
     phases: u8,
     cache_bytes: usize,
@@ -153,6 +155,8 @@ impl Renderer {
                 visible: HashSet::new(),
                 outline,
                 fill,
+                format: None,
+                placements: Vec::new(),
                 font_key: 0,
                 phases: 4,
                 cache_bytes: 0,
@@ -208,6 +212,7 @@ impl Renderer {
         self.cache.clear();
         self.layouts.clear();
         self.cache_bytes = 0;
+        self.format = None;
         self.font_key = 0;
         self.phases = 4;
     }
@@ -230,20 +235,26 @@ impl Renderer {
             }
         }
         unsafe {
-            let format = self.write.CreateTextFormat(
-                w!("Microsoft YaHei"),
-                None,
-                DWRITE_FONT_WEIGHT_NORMAL,
-                DWRITE_FONT_STYLE_NORMAL,
-                DWRITE_FONT_STRETCH_NORMAL,
-                font,
-                w!("zh-cn"),
-            )?;
-            format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+            let format = match &self.format {
+                Some(format) => format,
+                None => {
+                    let format = self.write.CreateTextFormat(
+                        w!("Microsoft YaHei"),
+                        None,
+                        DWRITE_FONT_WEIGHT_NORMAL,
+                        DWRITE_FONT_STYLE_NORMAL,
+                        DWRITE_FONT_STRETCH_NORMAL,
+                        font,
+                        w!("zh-cn"),
+                    )?;
+                    format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+                    self.format.insert(format)
+                }
+            };
             let text: Vec<u16> = entry.text.encode_utf16().collect();
             let layout = self
                 .write
-                .CreateTextLayout(&text, &format, 16384., font * 3.)?;
+                .CreateTextLayout(&text, format, 16384., font * 3.)?;
             let mut metrics = DWRITE_TEXT_METRICS::default();
             layout.GetMetrics(&mut metrics)?;
             self.layouts.insert(
@@ -444,20 +455,8 @@ impl Renderer {
         };
         pixel_phase(viewport.x + x, viewport.y + y, phases)
     }
-    pub fn draw(
-        &mut self,
-        scene: &Scene,
-        indices: &[usize],
-        time: f64,
-        viewport: Viewport,
-        capture: Option<&Path>,
-    ) -> Result<()> {
-        let font = (scene.settings.font_size * viewport.height / 720.).max(1.);
-        if self.font_key != font.to_bits() {
-            self.invalidate_cache();
-            self.font_key = font.to_bits();
-        }
-        self.tick += 1;
+    // Rebuild the working set at membership/size changes, not at display rate.
+    fn prepare_layouts(&mut self, scene: &Scene, indices: &[usize], font: f32) -> Result<()> {
         self.visible.clear();
         self.visible.extend(indices.iter().copied());
         for &i in indices {
@@ -484,9 +483,32 @@ impl Renderer {
             self.cache_bytes = 0;
             self.phases = desired;
         }
+        Ok(())
+    }
+
+    pub fn draw(
+        &mut self,
+        scene: &Scene,
+        indices: &[usize],
+        time: f64,
+        viewport: Viewport,
+        refresh_layouts: bool,
+        capture: Option<&Path>,
+    ) -> Result<()> {
+        let font = (scene.settings.font_size * viewport.height / 720.).max(1.);
+        let font_changed = self.font_key != font.to_bits();
+        if font_changed {
+            self.invalidate_cache();
+            self.font_key = font.to_bits();
+        }
+        self.tick += 1;
+        if refresh_layouts || font_changed {
+            self.prepare_layouts(scene, indices, font)?;
+        }
+        self.placements.clear();
         for &i in indices {
             if let Some(layout) = self.layouts.get(&i) {
-                let (_, _, phase) = Self::position(
+                let (x, y, phase) = Self::position(
                     &scene.entries[i],
                     layout.width,
                     scene,
@@ -494,6 +516,7 @@ impl Renderer {
                     viewport,
                     self.phases,
                 );
+                self.placements.push((i, x, y, phase));
                 self.bitmap(i, phase, scene.entries[i].color)?;
                 if !self.cache.contains_key(&(i, phase)) {
                     self.vector_commands(i, scene.entries[i].color)?;
@@ -513,18 +536,7 @@ impl Renderer {
                 },
                 D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
             );
-            for &i in indices {
-                let Some(layout) = self.layouts.get(&i) else {
-                    continue;
-                };
-                let (x, y, phase) = Self::position(
-                    &scene.entries[i],
-                    layout.width,
-                    scene,
-                    time,
-                    viewport,
-                    self.phases,
-                );
+            for &(i, x, y, phase) in &self.placements {
                 if let Some(label) = self.cache.get(&(i, phase)) {
                     self.context.DrawBitmap(
                         &label.bitmap,
@@ -540,6 +552,7 @@ impl Renderer {
                         None,
                     );
                 } else {
+                    let layout = &self.layouts[&i];
                     // Under extreme load, reuse the shaped layout directly instead of cycling GPU allocations.
                     // Keep global opacity identical to the cached texture path, including overlapping outline passes.
                     if opacity < 1. {

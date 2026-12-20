@@ -26,6 +26,25 @@ New-Item -ItemType Directory -Force -Path $Resources | Out-Null
 foreach ($Script in @('status.lua','rife_queue.lua','danmaku.lua','danmaku_native.lua')) {
     Copy-Item -LiteralPath (Join-Path "$ProjectRoot\native\mpv" $Script) -Destination (Join-Path $Resources $Script) -Force
 }
+# Preserve fast drag previews, but finish a split-track drag with an exact seek.
+$Timeline = Join-Path $Destination 'runtime/mpv-native/portable_config/scripts/uosc/elements/Timeline.lua'
+if (Test-Path -LiteralPath $Timeline) {
+    $Ui = [IO.File]::ReadAllText($Timeline)
+    if (-not $Ui.Contains('rife_exact_target')) {
+        $Seek = "mp.commandv('seek', self:get_time_at_x(cursor.x), fast and 'absolute+keyframes' or 'absolute+exact')"
+        $Resume = "mp.set_property_native('pause', self.pressed.pause)"
+        if ($Ui.Contains($Seek) -and $Ui.Contains($Resume)) {
+            $Remember = "if self.pressed then self.pressed.rife_exact_target = fast and self:get_time_at_x(cursor.x) or nil end"
+            $Finish = "if self.pressed.rife_exact_target and #(mp.get_property_native('audio-files') or {}) > 0 then mp.commandv('seek', self.pressed.rife_exact_target, 'absolute+exact') end"
+            $Ui = $Ui.Replace($Seek, "$Remember`n`t`t$Seek").Replace($Resume, "$Finish`n`t`t$Resume")
+            $BackupDir = Join-Path $env:LOCALAPPDATA 'rife/build/package-backups'
+            New-Item -ItemType Directory -Force -Path $BackupDir | Out-Null
+            $Backup = Join-Path $BackupDir ('Timeline-' + [guid]::NewGuid().ToString('N') + '.lua')
+            [IO.File]::WriteAllText("$Timeline.tmp", $Ui, [Text.UTF8Encoding]::new($false))
+            [IO.File]::Replace("$Timeline.tmp", $Timeline, $Backup)
+        } else { Write-Warning 'Unrecognized uosc Timeline.lua; skipping seek patch.' }
+    }
+}
 $Check = [Diagnostics.Process]::new()
 try {
     $Check.StartInfo = [Diagnostics.ProcessStartInfo]::new("$Destination\rife.exe", '--check')

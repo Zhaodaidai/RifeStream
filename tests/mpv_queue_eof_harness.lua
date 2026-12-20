@@ -16,6 +16,20 @@ local function drain()local q=timers;timers={};for _,t in ipairs(q)do if not t.k
 package.loaded.mp=fake
 local ok,err=pcall(function()
  dofile(real.get_opt('source'))
+ local function check_subs(tracks, expected)
+  props.sid, props['secondary-sid'], props['track-list'] = 1, 7, tracks
+  events['file-loaded']()
+  assert(props.sid==expected and props['secondary-sid']==7, 'subtitle preference failed: '..tostring(props.sid))
+  props.sid=false; events['playback-restart'](); assert(props.sid==false, 'manual subtitle off must persist')
+ end
+ check_subs({{type='sub',id=1,title='繁體中文'}, {type='sub',id=2,title='简日'},
+     {type='sub',id=3,title='简体中文'}, {type='sub',id=4,title='简英'}}, 3)
+ check_subs({{type='sub',id=1,lang='chi'}, {type='sub',id=2,title='簡英雙語'},
+     {type='sub',id=7,title='简体中文'}}, 2)
+ check_subs({{type='sub',id=1,lang='zh-TW'}, {type='sub',id=2,lang='zh-Hans'}}, 2)
+ check_subs({{type='sub',id=1,lang='eng'}, {type='sub',id=2,['external-filename']='show.CHS.ass'}}, 2)
+ check_subs({{type='sub',id=1,lang='eng'}, {type='audio',id=2,lang='zh-CN'}}, 1)
+ print('SUBTITLE_PREFERENCE_VERIFIED')
  assert(observers['eof-reached'],'keep-open EOF observer is missing')
  events['playback-restart']()
  observers['eof-reached']('eof-reached',true);drain();assert(nexts==1,'EOF must advance')

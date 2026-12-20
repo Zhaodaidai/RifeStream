@@ -1,6 +1,10 @@
 //! Display-paced Windows GPU overlay, owned by the existing MPV window.
 //! MPV keeps video, audio, subtitles and controls; the server owns danmaku data/settings.
+mod active;
+mod clock;
 mod gpu;
+use active::ActiveWindow;
+use clock::Clock;
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -102,99 +106,6 @@ impl Scene {
             if time < e.end {
                 indices.push(index);
             }
-        }
-    }
-}
-// Membership changes only at a birth/death boundary, not at every display tick.
-#[derive(Default)]
-struct ActiveWindow {
-    from: f64,
-    until: f64,
-    #[cfg(test)]
-    scans: u64,
-    rolling: bool,
-}
-impl ActiveWindow {
-    fn update(&mut self, scene: &Scene, time: f64, indices: &mut Vec<usize>) {
-        if time >= self.from && time < self.until {
-            return;
-        }
-        scene.active(time, indices);
-        #[cfg(test)]
-        {
-            self.scans += 1;
-        }
-        self.from = time;
-        let source = time - scene.settings.delay;
-        let next = scene.entries.partition_point(|e| e.time <= source);
-        self.until = scene
-            .entries
-            .get(next)
-            .map_or(f64::INFINITY, |e| e.time + scene.settings.delay);
-        self.rolling = false;
-        for &i in indices.iter() {
-            let e = &scene.entries[i];
-            self.until = self.until.min(e.end + scene.settings.delay);
-            self.rolling |= e.mode == 1;
-        }
-    }
-}
-#[derive(Clone)]
-struct Clock {
-    position: f64,
-    at: Instant,
-    paused: bool,
-    buffering: bool,
-    seeking: bool,
-    idle: bool,
-    speed: f64,
-}
-impl Default for Clock {
-    fn default() -> Self {
-        Self {
-            position: 0.,
-            at: Instant::now(),
-            paused: true,
-            buffering: false,
-            seeking: false,
-            idle: true,
-            speed: 1.,
-        }
-    }
-}
-impl Clock {
-    fn moving(&self) -> bool {
-        !self.paused && !self.buffering && !self.seeking && !self.idle
-    }
-    fn time(&self) -> f64 {
-        self.position
-            + if self.moving() {
-                self.at.elapsed().as_secs_f64() * self.speed
-            } else {
-                0.
-            }
-    }
-    fn update(&mut self, name: &str, data: &Value) {
-        let now = self.time();
-        self.at = Instant::now();
-        self.position = now;
-        match name {
-            "time-pos" => {
-                if let Some(p) = data.as_f64().filter(|v| v.is_finite()) {
-                    self.position = p;
-                }
-            }
-            "pause" => self.paused = data.as_bool().unwrap_or(true),
-            "paused-for-cache" => self.buffering = data.as_bool().unwrap_or(false),
-            "seeking" => self.seeking = data.as_bool().unwrap_or(false),
-            "idle-active" => self.idle = data.as_bool().unwrap_or(true),
-            "speed" => {
-                self.speed = data
-                    .as_f64()
-                    .filter(|s| s.is_finite() && *s > 0.)
-                    .unwrap_or(1.)
-            }
-            _ => {}
         }
     }
 }
@@ -555,8 +466,6 @@ fn run_inner(pid: u32, writer: &Writer, report: &std::path::Path, args: &[String
     let mut scene = Scene::default();
     let mut last_rect = RECT::default();
     let mut last_view = Viewport::default();
-    let mut indices = Vec::new();
-    let mut previous = Vec::new();
     let mut active_window = ActiveWindow::default();
     let mut dirty = true;
     let mut shown = false;
@@ -629,7 +538,6 @@ fn run_inner(pid: u32, writer: &Writer, report: &std::path::Path, args: &[String
             if let Some(renderer) = &mut renderer {
                 renderer.invalidate_cache();
             }
-            previous.clear();
             active_window = ActiveWindow::default();
             dirty = true;
         }
@@ -676,9 +584,9 @@ fn run_inner(pid: u32, writer: &Writer, report: &std::path::Path, args: &[String
         }
         last_moving = clock.moving();
         last_time = time;
-        active_window.update(&scene, time, &mut indices);
+        let changed = active_window.update(&scene, time);
+        let indices = &active_window.indices;
         let moving = shown && clock.moving() && active_window.rolling;
-        let changed = previous != indices;
         if shown && (dirty || changed || moving) {
             let capture_path = capture
                 .as_deref()
@@ -689,12 +597,9 @@ fn run_inner(pid: u32, writer: &Writer, report: &std::path::Path, args: &[String
                 slot @ None => slot.insert(gpu::Renderer::new(hwnd)?),
             };
             renderer.resize(width, height)?;
-            renderer.draw(&scene, &indices, time, viewport, capture_path)?;
+            renderer.draw(&scene, indices, time, viewport, dirty || changed, capture_path)?;
             if capture_path.is_some() {
                 captures += 1;
-            }
-            if changed {
-                previous.clone_from(&indices);
             }
             dirty = false;
         }
@@ -757,6 +662,7 @@ mod tests {
             duration: Some(30.0),
             has_audio: true,
             has_subtitles: false,
+            fx_sdr: true,
         };
         let mut args = crate::pipeline::mobile_audio_args(&media, 0.0, &session);
         args.insert(0, "--ao=null".into());
@@ -837,6 +743,7 @@ mod tests {
             duration: Some(30.0),
             has_audio: true,
             has_subtitles: false,
+            fx_sdr: true,
         };
         let mut args = crate::pipeline::mobile_audio_args(&media, 5.0, &session);
         args.retain(|arg| arg != "--pause=yes" && arg != "--audio-buffer=0.04");
@@ -859,53 +766,6 @@ mod tests {
         println!(
             "BASELINE immediate-unpaused position={position:.3} target=5.000 wait=200ms ao=null"
         );
-    }
-    #[test]
-    fn cached_membership_matches_full_scan_and_reuses_stable_intervals() {
-        let scene: Scene = serde_json::from_value(json!({"settings":{"delay":2},"entries":[
-            {"time":1.,"end":9.,"text":"中文","mode":1,"color":0,"width":48.,"y":0.},
-            {"time":4.,"end":6.,"text":"固定","mode":5,"color":0,"width":48.,"y":0.}]}))
-        .unwrap();
-        let mut window = ActiveWindow::default();
-        let (mut actual, mut expected) = (vec![], vec![]);
-        for i in 0..10000 {
-            let t = 3. + i as f64 / 10000.;
-            window.update(&scene, t, &mut actual);
-            scene.active(t, &mut expected);
-            assert_eq!(actual, expected);
-        }
-        assert_eq!(window.scans, 1);
-        for t in [6., 8., 11., 0., 3., 100., 4.] {
-            window.update(&scene, t, &mut actual);
-            scene.active(t, &mut expected);
-            assert_eq!(actual, expected);
-        }
-        println!(
-            "ACTIVE_WINDOW stable_frames=10000 full_scans_before=10000 cached_scans=1 boundaries_and_rewind=match"
-        );
-    }
-    #[test]
-    fn clock_pause_buffer_seek_and_speed() {
-        let mut c = Clock::default();
-        c.update("idle-active", &json!(false));
-        c.update("pause", &json!(false));
-        c.update("time-pos", &json!(100.));
-        c.at -= Duration::from_secs(2);
-        assert!((c.time() - 102.).abs() < 0.05);
-        c.update("pause", &json!(true));
-        let p = c.time();
-        c.at -= Duration::from_secs(10);
-        assert_eq!(c.time(), p);
-        c.update("time-pos", &json!(4.));
-        assert_eq!(c.time(), 4.);
-        c.update("pause", &json!(false));
-        c.update("speed", &json!(2.));
-        c.at -= Duration::from_secs(1);
-        assert!((c.time() - 6.).abs() < 0.05);
-        c.update("paused-for-cache", &json!(true));
-        let p = c.time();
-        c.at -= Duration::from_secs(5);
-        assert_eq!(c.time(), p);
     }
     #[test]
     fn viewport_follows_video_letterbox_and_dpi() {

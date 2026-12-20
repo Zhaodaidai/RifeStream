@@ -63,12 +63,22 @@ struct Surface {
         frame.stride[0] = frame.stride[1] = pitch;
     }
 };
+}
+#include "fx_bridge.h"
+namespace {
 struct Backend {
+    std::unique_ptr<FxBridge> fx;
+    std::filesystem::path fx_path;
+    int fx_n = 0;
     Aji aji;
     aji_ctx *session = nullptr;
     CUcontext context = nullptr;
     CUstream stream = nullptr, decode_stream = nullptr;
-    CUevent decoded = nullptr;
+    CUevent decoded = nullptr, anchor_ready = nullptr;
+    // The MPV thread owns FXFG. The lookahead worker exclusively owns
+    // the AJI session, resize slots and inference stream while running.
+    CUstream fx_stream = nullptr;
+    CUevent fx_decoded = nullptr;
     std::array<Surface, 2> scaled;
     int width = 0, height = 0;
     bool scene = true;
@@ -86,6 +96,8 @@ struct Backend {
         checked(cuStreamCreate(&stream, CU_STREAM_NON_BLOCKING));
         decode_stream = static_cast<CUstream>(c.decode_stream);
         checked(cuEventCreate(&decoded, CU_EVENT_DISABLE_TIMING));
+        checked(cuEventCreate(&anchor_ready, CU_EVENT_DISABLE_TIMING | CU_EVENT_BLOCKING_SYNC));
+        fx_path = std::filesystem::u8path(c.library).parent_path() / "frayxel_gpu.dll";
         aji.open(c.library); config = c.config;
         models = std::filesystem::u8path(c.model).parent_path().u8string();
         if (aji.aji_stream_policy_version_for_config(config.c_str()) < 1)
@@ -126,7 +138,7 @@ struct Backend {
             checked(cuMemcpy2DAsync(&c, stream));
         }
     }
-    void render(const rife_cuda_request &r) {
+    int render(const rife_cuda_request &r) {
         ContextScope scope(context);
         if (!(r.fraction >= 0 && r.fraction < 1) || r.sequence >= uint64_t(INT64_MAX - 2))
             throw std::runtime_error("Invalid RIFE interpolation time/identity");
@@ -163,14 +175,45 @@ struct Backend {
             &inputs[1], int64_t(r.sequence + 1), r.fraction, &output, stream, scene ? -1 : 0);
         if (status == AJI_SCENE) copy(inputs[0], output);
         else if (status < 0) throw std::runtime_error("Native CUDA RIFE inference: " + last_error());
-        // Preserve the existing completion contract for MPV and the independent NVENC consumer.
-        checked(cuStreamSynchronize(stream));
+        // Publish only completed anchors, including copies and resize work.
+        // On the lookahead path this fence blocks the worker, not MPV.
+        checked(cuEventRecord(anchor_ready, stream));
+        checked(cuEventSynchronize(anchor_ready));
+        return r.fraction != 0 && status == AJI_SCENE;
+    }
+    void generate(const rife_fx_pair &pair, bool continuous) {
+        ContextScope scope(context);
+        int n = pair.multiplier;
+        if (n < 2 || n > 4) throw std::runtime_error("Invalid FXFG multiplier");
+        auto check = [&](const rife_cuda_frame &f) {
+            validate(f);
+            if (f.width != width || f.height != height || f.bit_depth != pair.left.bit_depth ||
+                f.matrix != pair.left.matrix || f.full_range != pair.left.full_range)
+                throw std::runtime_error("FXFG needs matching NV12/P010 frames");
+        };
+        check(pair.left); check(pair.right);
+        for (int i=0;i<n-1;i++) check(pair.out[i]);
+        if (!fx || fx_n != n || fx->depth != pair.left.bit_depth || fx->matrix != pair.left.matrix || fx->full != pair.left.full_range) {
+            auto bridge = std::make_unique<FxBridge>();
+            bridge->init(fx_path, pair.left, n);
+            fx = std::move(bridge); fx_n = n;
+        }
+        if (!fx_stream) checked(cuStreamCreate(&fx_stream, CU_STREAM_NON_BLOCKING));
+        if (!fx_decoded) checked(cuEventCreate(&fx_decoded, CU_EVENT_DISABLE_TIMING));
+        checked(cuEventRecord(fx_decoded, decode_stream));
+        checked(cuStreamWaitEvent(fx_stream, fx_decoded, 0));
+        fx->run(pair, fx_stream, continuous);
     }
     ~Backend() {
         if (!context || cuCtxPushCurrent(context) != CUDA_SUCCESS) return;
         if (stream) cuStreamSynchronize(stream);
+        if (fx_stream) cuStreamSynchronize(fx_stream);
+        fx.reset();
+        if (fx_decoded) cuEventDestroy(fx_decoded);
+        if (fx_stream) cuStreamDestroy(fx_stream);
         if (session && aji.aji_destroy) aji.aji_destroy(&session);
         for (auto &s : scaled) if (s.memory) cuMemFree(s.memory);
+        if (anchor_ready) cuEventDestroy(anchor_ready);
         if (decoded) cuEventDestroy(decoded);
         if (stream) cuStreamDestroy(stream);
         CUcontext old = nullptr; cuCtxPopCurrent(&old);
@@ -187,7 +230,18 @@ extern "C" RIFE_EXPORT void *rife_cuda_create(const rife_cuda_config *config, ch
 extern "C" RIFE_EXPORT int rife_cuda_render(void *handle, const rife_cuda_request *request, char *error, int size) {
     try {
         if (!handle || !request) throw std::runtime_error("Missing RIFE session/request");
-        static_cast<Backend *>(handle)->render(*request); return 0;
+        return static_cast<Backend *>(handle)->render(*request);
     } catch (const std::exception &e) { error_text(error, size, e.what()); return -1; }
+}
+// Presence signals that render and fx_stream may overlap on one session.
+extern "C" RIFE_EXPORT int rife_cuda_parallel_fx() { return 1; }
+extern "C" RIFE_EXPORT int rife_cuda_fx_stream(void *handle, const rife_fx_pair *pair, int continuous, char *error, int size) {
+    try {
+        if (!handle || !pair) throw std::runtime_error("Missing FXFG request");
+        static_cast<Backend *>(handle)->generate(*pair, continuous != 0); return 0;
+    } catch (const std::exception &e) { error_text(error, size, e.what()); return -1; }
+}
+extern "C" RIFE_EXPORT int rife_cuda_fx(void *handle, const rife_fx_pair *pair, char *error, int size) {
+    return rife_cuda_fx_stream(handle, pair, 0, error, size);
 }
 extern "C" RIFE_EXPORT void rife_cuda_destroy(void *handle) { delete static_cast<Backend *>(handle); }

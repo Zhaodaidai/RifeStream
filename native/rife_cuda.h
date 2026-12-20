@@ -48,6 +48,17 @@ RIFE_EXPORT void *rife_cuda_create(const struct rife_cuda_config *, char *, int)
 RIFE_EXPORT int rife_cuda_render(void *, const struct rife_cuda_request *, char *, int);
 RIFE_EXPORT void rife_cuda_destroy(void *);
 
+// Render returns 1 for a scene cut. FXFG writes multiplier-1 NV12 or P010 frames.
+struct rife_fx_pair {
+    struct rife_cuda_frame left, right, out[3];
+    int multiplier;
+};
+RIFE_EXPORT int rife_cuda_fx(void *, const struct rife_fx_pair *, char *, int);
+// continuous=1 only when left is the previous successful submission's right.
+RIFE_EXPORT int rife_cuda_fx_stream(void *, const struct rife_fx_pair *, int continuous, char *, int);
+typedef int (*rife_cuda_fx_stream_fn)(void *, const struct rife_fx_pair *, int, char *, int);
+typedef int (*rife_cuda_fx_fn)(void *, const struct rife_fx_pair *, char *, int);
+
 typedef void *(*rife_cuda_create_fn)(const struct rife_cuda_config *, char *, int);
 typedef int (*rife_cuda_render_fn)(void *, const struct rife_cuda_request *, char *, int);
 typedef void (*rife_cuda_destroy_fn)(void *);

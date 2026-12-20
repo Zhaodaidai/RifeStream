@@ -1,0 +1,20 @@
+{
+  "version": "0.7.0-dev19", "abi": 65536,
+  "architecture": "x64", "backends": [ "D3D11" ], "configuration": "Release",
+  "sha256": {
+  "LICENSE" : "1f256ecad192880510e84ad60474eab7589218784b9a50bc7ceee34c2b91f1d5",
+  "bin/x64/frayxel_gpu.dll" : "018e966a8729fe1cc46ac7916ed881376cdc1e9b3e4b670be9aa8ac76b02e40d",
+  "docs/integration.md" : "8f8e123fe08f8a265e5520e781773ee694a541d1c446a1bc7239031223a8a29d",
+  "include/frayxel.h" : "7d63f01d6511d89b4daf07ce45320637a25916ce7bbb3943e4ef205fb7e0b17c",
+  "include/frayxel_rt.h" : "2815ff72a2d361ef32ff10988bc48df29ed198ba240b9679afe957bc56ca707e",
+  "include/frayxel_rt_d3d11.h" : "7e110986ef68e9761b26c4607b5e5f427f641a12cb4e59dcd5ca90136be2e07f",
+  "lib/cmake/Frayxel/FrayxelConfig.cmake" : "2a4cc835e4949d016dd30e25b4286b740b44a0ec2956dad623b90c9240ad4e97",
+  "lib/cmake/Frayxel/FrayxelConfigVersion.cmake" : "d8fa99659e2d5b8dde908eb036199b159cc160457986a498d99e52796c6a7f19",
+  "lib/cmake/Frayxel/FrayxelD3D11Targets-release.cmake" : "c7310d51737d5c6ccd0187c2a81dd0bf7dafd7175f118e220ff1ee45178aef0b",
+  "lib/cmake/Frayxel/FrayxelD3D11Targets.cmake" : "cb48e9ee69e6ab035b13ed87eaccf355b6c891154da77c29a04b9c2564524d2b",
+  "lib/x64/frayxel_gpu.lib" : "780eef648ab4df4010271999f1cf304cfc66e149382d8f1734d4612b7f4de025",
+  "models/motion.json" : "4ce11857b4ad32590dd545b908399bb71d8d4afac4078461c24f98286959ca50",
+  "samples/realtime_d3d11/CMakeLists.txt" : "b5ffda2e75ec43ae171f93a9ad3771620bcebddafbf61ac894e0aa813a8b46a0",
+  "samples/realtime_d3d11/main.cpp" : "52852677a51567ca4eb5b8497e028830fc2c6ef861636af84a753c489d898fa7"
+}
+}

@@ -50,6 +50,7 @@ struct NextPreload {
     revision: u64,
     job: Option<PreloadJob>,
     active: Option<crate::sources::Preloaded>,
+    relay: Option<crate::track_window::Lease>,
     hits: u64,
 }
 struct PreloadJob {
@@ -59,13 +60,33 @@ struct PreloadJob {
     ticket: Option<crate::sources::PreloadTicket>,
     ready: Option<PreparedNext>,
     loading: bool,
+    waiter: Option<std::sync::mpsc::Sender<()>>,
     retry_at: std::time::Instant,
     error: Option<String>,
 }
 struct PreparedNext {
     media: Media,
-    plan: crate::sources::Preloaded,
+    // Bilibili has signed direct tracks, not a source-helper lease.
+    plan: Option<crate::sources::Preloaded>,
+    window: Option<crate::track_window::Window>,
+    expires: std::time::Instant,
 }
+fn bili_episode(source: &str) -> bool {
+    source.strip_prefix("https://www.bilibili.com/bangumi/play/ep")
+        .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn track_ttl(video: &str, audio: Option<&str>, now: u64) -> Duration {
+    // Both tracks must still be usable. Leave a margin for MPV opening and seeking.
+    let seconds = std::iter::once(video).chain(audio).map(|track| {
+        url::Url::parse(track).ok()
+            .and_then(|u| u.query_pairs().find(|(k, _)| k == "deadline")
+                .and_then(|(_, v)| v.parse::<u64>().ok()))
+            .map_or(120, |deadline| deadline.saturating_sub(now.saturating_add(90)))
+    }).min().unwrap_or(0);
+    Duration::from_secs(seconds.min(3600))
+}
+
 fn preload_due(position: f64, duration: f64, paused: bool, buffering: bool) -> bool {
     position.is_finite()
         && duration.is_finite()
@@ -91,7 +112,7 @@ impl NextPreload {
             .as_mut()
             .filter(|job| job.item.id == item.id && job.item.source == item.source)
             .and_then(|job| job.ready.take())
-            .filter(|ready| std::time::Instant::now() < ready.plan.expires);
+            .filter(|ready| std::time::Instant::now() < ready.expires);
         self.clear_job();
         if ready.is_some() {
             self.hits += 1;
@@ -101,7 +122,15 @@ impl NextPreload {
     fn status(&self) -> Value {
         match &self.job {
             Some(job) => {
-                json!({"item_id":job.item.id,"title":job.item.title,"phase":if job.loading {"loading"} else if job.ready.as_ref().is_some_and(|r|std::time::Instant::now()<r.plan.expires){"ready"}else if job.error.is_some(){"failed"}else{"waiting"},"prefetched_bytes":job.ready.as_ref().map_or(0,|r|r.plan.prefetched_bytes),"reused":self.hits})
+                let ready = job.ready.as_ref().filter(|r| std::time::Instant::now() < r.expires);
+                let window = ready.and_then(|r| r.window.as_ref());
+                let bytes = window.map_or_else(
+                    || ready.and_then(|r| r.plan.as_ref()).map_or(0, |p| p.prefetched_bytes),
+                    |w| w.bytes(),
+                );
+                json!({"item_id":job.item.id,"title":job.item.title,
+                    "phase":if job.loading {"loading"} else if ready.is_some() {"ready"} else if job.error.is_some() {"failed"} else {"waiting"},
+                    "prefetched_bytes":bytes,"buffer_start":window.map(|w|w.start),"reused":self.hits})
             }
             None => json!({"phase":"idle","reused":self.hits}),
         }
@@ -243,12 +272,21 @@ impl Controller {
         let _guard = self.control.lock().unwrap();
         let (settings, output_changed) = {
             let mut s = self.state.lock().unwrap();
-            let previous = s.playlist.settings.output.clone();
+            let previous = s.playlist.settings.clone();
             s.playlist.settings = s.playlist.settings.patch(patch)?;
             self.persist(&s)?;
+            if previous.skip_intro != s.playlist.settings.skip_intro
+                || previous.intro != s.playlist.settings.intro
+                || previous.output != s.playlist.settings.output
+            {
+                let mut preload = self.preload.lock().unwrap();
+                if preload.job.as_ref().is_some_and(|j| bili_episode(&j.item.source)) {
+                    preload.clear_job();
+                }
+            }
             (
                 s.playlist.settings.clone(),
-                previous != s.playlist.settings.output,
+                previous.output != s.playlist.settings.output,
             )
         };
         if output_changed {
@@ -406,17 +444,20 @@ impl Controller {
     }
     fn play_item_locked(&self, item: Item, start: Option<f64>) -> Result<()> {
         let settings = self.state.lock().unwrap().playlist.settings.clone();
+        let start = self.item_start(&item, &settings, start);
+        self.start_locked(item, settings, start, None)
+    }
+    fn item_start(&self, item: &Item, settings: &Settings, start: Option<f64>) -> f64 {
         let saved = read_json(&crate::model::progress_path(&self.root, &item.id))
             .and_then(|v| v["position"].as_f64())
             .unwrap_or(0.);
-        let start = start
+        start
             .unwrap_or(saved.max(item.requested_start))
             .max(if settings.skip_intro {
                 settings.intro
             } else {
                 0.
-            });
-        self.start_locked(item, settings, start, None)
+            })
     }
     pub fn seek(&self, seconds: f64, session: Option<String>, playback: Option<u64>) -> Result<()> {
         if !seconds.is_finite() || seconds < 0. {
@@ -456,7 +497,7 @@ impl Controller {
     }
     fn poll_next_preload(self: &Arc<Self>) {
         let snapshot = self.snapshot();
-        let (owner, item, blocked) = {
+        let (owner, item, blocked, bili) = {
             let state = self.state.lock().unwrap();
             let candidate = state
                 .playlist
@@ -464,7 +505,9 @@ impl Controller {
                 .iter()
                 .position(|item| Some(&item.id) == state.playlist.current_id.as_ref())
                 .and_then(|index| state.playlist.items.get(index + 1))
-                .filter(|item| crate::sources::provider(&item.source).is_some())
+                .filter(|item| crate::sources::provider(&item.source).is_some()
+                    || (state.active_output == "mpv" && bili_episode(&item.source)
+                        && state.playlist.current().is_some_and(|i| bili_episode(&i.source))))
                 .cloned();
             let owner = state.session.clone();
             let mut blocked = snapshot["paused"] == true || snapshot["phase"] != "ready";
@@ -473,7 +516,8 @@ impl Controller {
                     .local_playback_status(&state)
                     .is_none_or(|v| v["buffering"] == true || v["seeking"] == true);
             }
-            (owner, candidate, blocked)
+            let bili = candidate.as_ref().is_some_and(|i| bili_episode(&i.source));
+            (owner, candidate, blocked, bili)
         };
         let mut preload = self.preload.lock().unwrap();
         let Some((owner, item)) = owner.zip(item) else {
@@ -485,15 +529,16 @@ impl Controller {
         }) {
             preload.clear_job();
         }
-        if blocked && preload.job.as_ref().is_some_and(|job| job.loading) {
+        if !bili && blocked && preload.job.as_ref().is_some_and(|job| job.loading) {
             preload.clear_job();
         }
-        if !preload_due(
-            snapshot["position"].as_f64().unwrap_or(0.),
-            snapshot["duration"].as_f64().unwrap_or(0.),
-            blocked,
-            false,
-        ) {
+        let position = snapshot["position"].as_f64().unwrap_or(0.);
+        let duration = snapshot["duration"].as_f64().unwrap_or(0.);
+        if bili {
+            // Start only after playback has actually advanced, even with skip-intro.
+            if blocked || position < snapshot["start"].as_f64().unwrap_or(0.) + 1.0
+                || position >= duration { return; }
+        } else if !preload_due(position, duration, blocked, false) {
             return;
         }
         if let Some(job) = preload.job.as_ref() {
@@ -501,7 +546,7 @@ impl Controller {
                 || job
                     .ready
                     .as_ref()
-                    .is_some_and(|r| std::time::Instant::now() < r.plan.expires)
+                    .is_some_and(|r| std::time::Instant::now() < r.expires)
                 || std::time::Instant::now() < job.retry_at
             {
                 return;
@@ -516,6 +561,7 @@ impl Controller {
             ticket: None,
             ready: None,
             loading: true,
+            waiter: None,
             retry_at: std::time::Instant::now(),
             error: None,
         });
@@ -539,6 +585,15 @@ impl Controller {
                 return;
             }
             let result = (|| -> Result<PreparedNext> {
+                if bili {
+                    let media = weak.upgrade().context("播放器已关闭")?.resolve_item(&item)?;
+                    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?.as_secs();
+                    let ttl = track_ttl(&media.video, media.audio.as_deref(), now);
+                    if ttl.is_zero() { bail!("下一集音视频地址即将过期"); }
+                    return Ok(PreparedNext {
+                        media, plan: None, window: None, expires: std::time::Instant::now() + ttl,
+                    });
+                }
                 let ticket = crate::sources::PreloadTicket::new(&root)?;
                 if let Some(c) = weak.upgrade() {
                     let mut state = c.preload.lock().unwrap();
@@ -565,8 +620,11 @@ impl Controller {
                 if !valid() {
                     bail!("预加载任务已取消");
                 }
-                Ok(PreparedNext { media, plan })
+                Ok(PreparedNext { media, window: None, expires: plan.expires, plan: Some(plan) })
             })();
+            // Publish direct URLs first. Switching during prefetch never has to
+            // wait for the media bytes, and invalidates the background worker.
+            let mut warm = None;
             if let Some(c) = weak.upgrade() {
                 let state = c.state.lock().unwrap();
                 let owns = state.session.as_deref() == Some(&owner)
@@ -580,16 +638,37 @@ impl Controller {
                 let mut preload = c.preload.lock().unwrap();
                 if owns && let Some(job) = preload.job.as_mut().filter(|j| j.revision == revision) {
                     job.loading = false;
+                    if let Some(waiter) = job.waiter.take() {
+                        let _ = waiter.send(());
+                    }
                     job.ticket = None;
                     match result {
                         Ok(ready) => {
+                            if bili {
+                                warm = Some((ready.media.clone(), state.playlist.settings.clone()));
+                            }
                             job.ready = Some(ready);
                             job.error = None;
                         }
                         Err(error) => {
-                            job.error = Some(format!("{error:#}"));
-                            job.retry_at = std::time::Instant::now() + Duration::from_secs(30);
+                            job.error = Some(if bili { "下一集解析失败".into() } else { format!("{error:#}") });
+                            job.retry_at = std::time::Instant::now() + Duration::from_secs(if bili { 300 } else { 30 });
                         }
+                    }
+                }
+            }
+            if let Some((media, settings)) = warm {
+                let Some(c) = weak.upgrade() else { return };
+                let start = c.item_start(&item, &settings, None);
+                drop(c);
+                if let Some(window) = crate::track_window::Window::prepare(&media, start, valid)
+                    && let Some(c) = weak.upgrade()
+                {
+                    let mut p = c.preload.lock().unwrap();
+                    if let Some(ready) = p.job.as_mut().filter(|j| j.revision == revision)
+                        .and_then(|j| j.ready.as_mut())
+                    {
+                        ready.window = Some(window);
                     }
                 }
             }
@@ -617,6 +696,19 @@ impl Controller {
         let mut prepared = if keep_active {
             None
         } else {
+            // If Next was pressed during the lookup, join it without holding
+            // state/preload locks. Bound the wait before the normal fallback.
+            let pending = self.preload.lock().unwrap().job.as_mut()
+                .filter(|j| j.loading && j.item.id == item.id && j.item.source == item.source
+                    && bili_episode(&item.source))
+                .map(|j| {
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    j.waiter = Some(tx);
+                    rx
+                });
+            if let Some(rx) = pending {
+                let _ = rx.recv_timeout(Duration::from_secs(4));
+            }
             self.preload.lock().unwrap().take(&item)
         };
         let generation = self.danmaku_generation.fetch_add(1, Ordering::Relaxed) + 1;
@@ -634,6 +726,7 @@ impl Controller {
             s.duration = None;
             self.persist(&s)?;
         }
+        let mut relay = None;
         let result = (|| -> Result<(Media, Option<Playback>)> {
             let media = match cached {
                 Some(m) => m,
@@ -642,14 +735,21 @@ impl Controller {
                     None => self.resolve_item(&item)?,
                 },
             };
+            // Store only original URLs in State for seeks and output handoff.
+            let mut input = media.clone();
             if settings.output == "mpv" {
+                if let Some(window) = prepared.as_mut().and_then(|r| r.window.take())
+                    && window.start == start
+                {
+                    relay = window.activate(&mut input).ok();
+                }
                 let mut running = self.running.lock().unwrap();
                 if let Some(process) = running.as_mut()
                     && process.local_control.is_some()
                     && process.player.try_wait()?.is_none()
                 {
                     pipeline::reload_local(
-                        &self.root, &item, &settings, &media, &session, start, process,
+                        &self.root, &item, &settings, &input, &session, start, process,
                     )?;
                     return Ok((media, None));
                 }
@@ -659,13 +759,17 @@ impl Controller {
                 pending = old.subtitles.take();
                 old.stop();
             }
-            let process = pipeline::start(&self.root, &item, &settings, &media, &session, start, pending)?;
+            let process = pipeline::start(&self.root, &item, &settings, &input, &session, start, pending)?;
             Ok((media, Some(process)))
         })();
         match result {
             Ok((media, process)) => {
-                if !keep_active {
-                    self.preload.lock().unwrap().active = prepared.take().map(|ready| ready.plan);
+                {
+                    let mut p = self.preload.lock().unwrap();
+                    p.relay = relay;
+                    if !keep_active {
+                        p.active = prepared.take().and_then(|ready| ready.plan);
+                    }
                 }
                 let mut s = self.state.lock().unwrap();
                 s.duration = media.duration;
@@ -756,6 +860,7 @@ impl Controller {
             let mut preload = self.preload.lock().unwrap();
             preload.clear_job();
             preload.active = None;
+            preload.relay = None;
         }
         self.danmaku_generation.fetch_add(1, Ordering::Relaxed);
         if let Some(mut p) = self.running.lock().unwrap().take() {
@@ -808,7 +913,9 @@ impl Controller {
             if let Some(mut p) = self.running.lock().unwrap().take() {
                 p.stop();
             }
-            self.preload.lock().unwrap().active = None;
+            let mut preload = self.preload.lock().unwrap();
+            preload.active = None;
+            preload.relay = None;
         }
         Ok(())
     }
@@ -1052,6 +1159,9 @@ impl Controller {
             if let Some(v) = self.local_playback_status(&s) {
                 s.start = v["position"].as_f64().unwrap_or(s.start);
             }
+            let mut preload = self.preload.lock().unwrap();
+            preload.clear_job();
+            preload.relay = None;
             // Release the closed player while retaining its last confirmed clock.
             s.session = None;
         }
@@ -1605,6 +1715,7 @@ mod output_handoff_tests {
             duration: Some(900.),
             has_audio: false,
             has_subtitles: false,
+            fx_sdr: true,
         };
         c.start_locked(item.clone(), Settings::default(), 10., Some(media))
             .unwrap();
@@ -1731,6 +1842,34 @@ mod episode_queue_tests {
 mod preload_tests {
     use super::*;
     #[test]
+    fn next_episode_start_uses_playback_rules() {
+        let root = std::env::temp_dir().join(format!("rife-next-start-{}", uuid::Uuid::new_v4()));
+        let c = Controller::open(root.clone()).unwrap();
+        let mut item = Item::new("https://www.bilibili.com/bangumi/play/ep3854822".into(), None).unwrap();
+        let mut settings = Settings::default();
+        assert_eq!(c.item_start(&item, &settings, None), 0.);
+        settings.intro = 179.;
+        settings.skip_intro = true;
+        assert_eq!(c.item_start(&item, &settings, None), 179.);
+        atomic_json(&crate::model::progress_path(&root, &item.id), &json!({"position":328.5})).unwrap();
+        assert_eq!(c.item_start(&item, &settings, None), 328.5);
+        item.requested_start = 410.;
+        assert_eq!(c.item_start(&item, &settings, None), 410.);
+        assert_eq!(c.item_start(&item, &settings, Some(200.)), 200.);
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn bili_preload_requires_episode_and_fresh_audio_and_video() {
+        assert!(bili_episode("https://www.bilibili.com/bangumi/play/ep3854822"));
+        assert!(!bili_episode("https://www.bilibili.com/bangumi/play/ep"));
+        assert!(!bili_episode("https://example.test/bangumi/play/ep123"));
+        let video = "https://cdn.test/v?deadline=8000";
+        assert_eq!(track_ttl(video, Some("https://cdn.test/a?deadline=1200"), 1000).as_secs(), 110);
+        assert!(track_ttl(video, Some("https://cdn.test/a?deadline=1080"), 1000).is_zero());
+        assert_eq!(track_ttl(video, None, 1000).as_secs(), 3600);
+        assert_eq!(track_ttl("https://cdn.test/v", None, 1000).as_secs(), 120);
+    }
+    #[test]
     fn next_episode_preload_trigger_and_cancel_guards() {
         assert!(!preload_due(1., 90., false, false));
         assert!(!preload_due(40., 120., false, false));
@@ -1749,6 +1888,7 @@ mod preload_tests {
             ticket: None,
             ready: None,
             loading: true,
+            waiter: None,
             retry_at: std::time::Instant::now(),
             error: None,
         });
@@ -1806,8 +1946,9 @@ mod preload_tests {
         let ready = c.preload.lock().unwrap().take(&next).unwrap();
         assert!(ready.media.fps > 0.);
         assert!(ready.media.width > 0);
-        assert_eq!(ready.media.video, ready.plan.video);
-        let url = ready.plan.video.clone();
+        let plan = ready.plan.unwrap();
+        assert_eq!(ready.media.video, plan.video);
+        let url = plan.video.clone();
         let response = reqwest::blocking::Client::new()
             .get(&url)
             .header("Range", "bytes=0-4095")
@@ -1817,7 +1958,7 @@ mod preload_tests {
         assert_eq!(response.bytes().unwrap().len(), 4096);
         let elapsed = t.elapsed().as_millis();
         assert_ne!(first.id, next.id);
-        c.preload.lock().unwrap().active = Some(ready.plan);
+        c.preload.lock().unwrap().active = Some(plan);
         c.stop().unwrap();
         assert!(c.preload.lock().unwrap().active.is_none());
         let deadline = std::time::Instant::now() + Duration::from_secs(5);

@@ -1,0 +1,5 @@
+Frayxel v0.7.0-dev19 D3D11 Windows x64, unmodified SDK DLL and headers.
+License: Mozilla Public License 2.0 (see LICENSE).
+Source: https://github.com/shiquc/Frayxel-Frame-Generation
+Package: packages/Frayxel-SDK-0.7.0-dev19-D3D11-win64.zip
+SHA256: 10f85bd6a788ce3172c2ee04fe52d1903dd056636e879170cd23b19a3709303e

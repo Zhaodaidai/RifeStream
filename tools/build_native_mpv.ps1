@@ -21,6 +21,11 @@ if ($LASTEXITCODE -ne 0) { throw 'Native RIFE adapter configure failed.' }
 & $Cmake --build "$BuildRoot\rife-aji-build" --parallel 2
 if ($LASTEXITCODE -ne 0) { throw 'Native RIFE adapter build failed.' }
 Copy-Item -LiteralPath "$BuildRoot\rife-aji-build\rife_cuda.dll" -Destination $Output -Force
+$Fx = Join-Path $Root 'native\vendor\frayxel'
+if ((Get-FileHash "$Fx\frayxel_gpu.dll").Hash -ne '018E966A8729FE1CC46AC7916ED881376CDC1E9B3E4B670BE9AA8AC76B02E40D') { throw 'Unexpected Frayxel SDK DLL.' }
+Copy-Item "$Fx\frayxel_gpu.dll" $Output -Force
+Copy-Item "$Fx\LICENSE" "$Output\Frayxel-LICENSE.txt" -Force
+Copy-Item "$Fx\SOURCE.txt" "$Output\Frayxel-SOURCE.txt" -Force
 foreach ($Name in @('aji.dll','aji_trt.dll','nvinfer_11.dll','cudart64_13.dll')) {
     if (-not (Test-Path "$Output\$Name")) { throw "Missing Frelio runtime: $Name; pass -FrelioRoot." }
 }

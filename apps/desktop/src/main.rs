@@ -17,6 +17,7 @@ mod pipeline;
 mod protocol;
 mod server;
 mod sources;
+mod track_window;
 
 use anyhow::Result;
 use std::{path::PathBuf, sync::Arc};

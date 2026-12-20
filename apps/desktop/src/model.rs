@@ -15,6 +15,7 @@ pub struct Settings {
     pub scale_1080p: bool,
     pub max_source_fps: u32,
     pub interpolation: String,
+    pub fxfg: u8,
     pub mobile_audio_output: String,
 }
 impl Default for Settings {
@@ -29,6 +30,7 @@ impl Default for Settings {
             scale_1080p: false,
             max_source_fps: 30,
             interpolation: "2.5x".into(),
+            fxfg: 1,
             mobile_audio_output: "app".into(),
         }
     }
@@ -49,6 +51,9 @@ impl Settings {
         }
         if !["2x", "2.5x", "3x", "3.5x", "4x"].contains(&self.interpolation.as_str()) {
             bail!("Choose 2x, 2.5x, 3x, 3.5x or 4x interpolation");
+        }
+        if !(1..=4).contains(&self.fxfg) {
+            bail!("FXFG must be off (1), 2, 3 or 4");
         }
         if !self.intro.is_finite() || !self.outro.is_finite() || self.intro < 0. || self.outro < 0.
         {
@@ -268,6 +273,8 @@ mod tests {
         let s = Settings::default();
         assert_eq!(s.max_source_fps, 30);
         assert_eq!(s.interpolation, "2.5x");
+        assert_eq!(s.fxfg, 1);
+        assert!(s.patch(serde_json::json!({"fxfg":5})).is_err());
         assert_eq!(s.model, "rife-v4.25");
         assert!(s.patch(serde_json::json!({"output":"both"})).is_err());
         assert_eq!(s.mobile_audio_output, "app");

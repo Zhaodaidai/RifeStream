@@ -1909,7 +1909,20 @@ impl Desktop {
                     g.item("rife-v4.22-lite".into(), "RIFE 4.22 Lite");
                 });
         });
-        ui.text("电脑与手机共用所选模型，下次播放或切集时生效。")
+        ui.row().w_fill().gap(16).children(|ui| {
+            ui.text("FXFG").w(100).muted();
+            ui.segmented(&mut self.settings.fxfg)
+                .small()
+                .w_fill()
+                .aria_label("FXFG 倍率")
+                .children(|g| {
+                    g.item(1, "关闭");
+                    g.item(2, "2×");
+                    g.item(3, "3×");
+                    g.item(4, "4×");
+                });
+        });
+        ui.text("FXFG 仅用于电脑播放。手机 APP 只使用 RIFE，下次播放或切集时生效。")
             .muted();
         ui.switch(&mut self.settings.scale_1080p, "输出限制到 1080p");
 
@@ -3609,6 +3622,22 @@ mod ui_tests {
                 app._controller.snapshot()["settings"]["interpolation"],
                 mode
             );
+        }
+        for (label, multiplier) in [("2×", 2), ("3×", 3), ("4×", 4), ("关闭", 1)] {
+            // Both rows share multiplier labels. Click the lower one.
+            let b = ctx.accessibility().nodes.iter()
+                .filter(|(_, n)| n.label() == Some(label))
+                .filter_map(|(_, n)| n.bounds())
+                .max_by(|a, b| a.y0.total_cmp(&b.y0)).unwrap();
+            ctx.input.pointer = Some((((b.x0 + b.x1) / 2.) as f32, ((b.y0 + b.y1) / 2.) as f32));
+            (ctx.input.pressed, ctx.input.down) = (true, true);
+            ctx.frame(&mut target, &mut app);
+            (ctx.input.released, ctx.input.down) = (true, false);
+            ctx.frame(&mut target, &mut app);
+            assert_eq!(app.settings.fxfg, multiplier);
+            assert_eq!(app.settings.interpolation, "3.5x");
+            flush(&mut app);
+            assert_eq!(app._controller.snapshot()["settings"]["fxfg"], multiplier);
         }
         println!("INTERPOLATION_UI 3x=true 3.5x=true persisted=true");
         click(&mut ctx, &mut target, &mut app, "4×");

@@ -1,57 +1,37 @@
--- Control-only bridge: GPU rendering and the high-resolution clock live outside Lua.
+-- The player can spend several seconds opening the stream before a window exists.
+-- Start the watchdog only once playback has loaded. A late GPU can take over.
 local mp = require 'mp'
-local utils = require 'mp.utils'
-local path = os.getenv('RIFE_DANMAKU')
-local context_key, current, override
-local timer
-local function read(filename)
-    local f = filename and io.open(filename, 'rb'); if not f then return nil end
-    local value = utils.parse_json(f:read('*a')); f:close(); return value
-end
-local function poll()
-    local control = read(path)
-    if not control then return end
-    current = control
-    local key = path .. ':' .. tostring(control.revision)
-    if key ~= context_key then
-        context_key = key
-        override = nil
-        mp.set_property_native('user-data/rife-danmaku-context', {
+local alive_key = 'user-data/rife-pc-danmaku-alive'
+local context_key = 'user-data/rife-danmaku-context'
+return function(set_osd)
+    local watchdog, failed
+    local function cancel()
+        if watchdog then watchdog:kill(); watchdog = nil end
+    end
+    local function fallback(reason)
+        cancel()
+        mp.msg.warn('PC GPU danmaku fallback: ' .. tostring(reason))
+        mp.set_property_native(context_key, nil)
+        set_osd(true)
+    end
+    mp.register_script_message('rife-native-failed', function(reason)
+        failed = true
+        fallback(reason)
+    end)
+    mp.observe_property(alive_key, 'bool', function(_, alive)
+        if alive and not failed then cancel(); set_osd(false) end
+    end)
+    mp.register_event('file-loaded', function()
+        cancel()
+        if failed or mp.get_property_native(alive_key) then return end
+        watchdog = mp.add_timeout(8, function()
+            if not mp.get_property_native(alive_key) then fallback('renderer did not start') end
+        end)
+    end)
+    mp.register_event('end-file', cancel)
+    return function(path, control)
+        mp.set_property_native(context_key, control and {
             path=path, session=control.session_id, revision=control.revision,
-        })
+        } or nil)
     end
 end
-local function fallback(reason)
-    if _G.RIFE_DANMAKU_FALLBACK then return end
-    if timer then timer:kill() end
-    mp.msg.warn('PC GPU danmaku fallback: ' .. tostring(reason))
-    _G.RIFE_DANMAKU_FALLBACK = true
-    mp.set_property_native('user-data/rife-danmaku-context', nil)
-    _G.RIFE_DANMAKU_PATH = path
-    dofile(os.getenv('RIFE_PC_DANMAKU_DIR') .. '/danmaku.lua')
-end
-mp.register_script_message('rife-native-failed', fallback)
-mp.register_script_message('rife-set-context', function(next_path)
-    path, current, context_key, override = next_path, nil, nil, nil
-    mp.set_property_native('user-data/rife-danmaku-context', nil)
-    poll()
-end)
-local function toggle()
-    if not current then return end
-    local enabled = override
-    if enabled == nil then enabled = current.settings.enabled ~= false end
-    override = not enabled
-    local file = io.open(path:gsub('%.json$', '.request.json'), 'wb')
-    if file then
-        file:write(utils.format_json({session_id=current.session_id, settings={enabled=override}}));file:close()
-    end
-    mp.osd_message(override and '弹幕：开' or '弹幕：关')
-end
-mp.add_key_binding('d', 'toggle-danmaku', toggle)
-mp.register_script_message('rife-danmaku-toggle', toggle)
-mp.register_event('file-loaded', poll)
-timer = mp.add_periodic_timer(.5, poll)
-mp.add_timeout(8, function()
-    if not mp.get_property_native('user-data/rife-pc-danmaku-alive') then fallback('renderer did not start') end
-end)
-poll()
