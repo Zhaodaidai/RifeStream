@@ -350,6 +350,7 @@ async fn media(
             "danmaku-data.json",
         ]
         .contains(&name.as_str())
+        && !crate::pipeline::CUE_FILES.contains(&name.as_str())
     {
         return missing();
     }

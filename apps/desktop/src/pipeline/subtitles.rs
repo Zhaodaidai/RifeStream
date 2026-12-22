@@ -26,15 +26,18 @@ fn progressive_subtitles_survive_seek() {
         let dir = root.join("var/mobile-ts").join(&id);
         fs::create_dir_all(&dir).unwrap();
         let mut job =
-            SubtitleJob::begin(&root, &dir, &media, start, cache.clone(), pending).unwrap();
-        let current = job.full.as_ref().unwrap().child.id();
-        assert_eq!(*pid.get_or_insert(current), current);
+            SubtitleJob::begin(&root, &dir, &media, start, cache.clone(), pending, &media).unwrap();
+
         let mut revision = 0;
         for name in ["preview.mks", "extended.mks", "source-subtitles.mks"] {
             while !dir.join(name).exists() {
                 assert!(timer.elapsed().as_secs() < 90, "timeout waiting for {name}");
                 std::thread::sleep(Duration::from_millis(100));
                 job.poll(&root, &dir);
+            }
+            if name == "preview.mks" {
+                let current = job.full.as_ref().unwrap().child.id();
+                assert_eq!(*pid.get_or_insert(current), current);
             }
             refresh_tracks(&root, &serde_json::json!({"session_id":id})).unwrap();
             let tracks = read_json(&dir.join("tracks.json")).unwrap();
@@ -50,8 +53,16 @@ fn progressive_subtitles_survive_seek() {
         pending = Some(job);
         if start == 600. {
             assert!(
-                SubtitleJob::begin(&root, &dir, &media, 0., cache.clone(), pending.take())
-                    .is_none()
+                SubtitleJob::begin(
+                    &root,
+                    &dir,
+                    &media,
+                    0.,
+                    cache.clone(),
+                    pending.take(),
+                    &media
+                )
+                .is_none()
             );
         }
         fs::remove_dir_all(dir).unwrap();
@@ -65,8 +76,12 @@ pub struct SubtitleJob {
     full: Option<Extraction>,
     window: Option<Extraction>,
     media: Media,
+    source: Media,
     start: f64,
     extended: bool,
+    snapshot_bytes: u64,
+    snapshot_until: f64,
+    snapshot_index: usize,
     retries: u8,
 }
 
@@ -116,18 +131,36 @@ impl Extraction {
                 format,
             ]);
         }
-        // Include cues that span the seek point. With -copyts the output cutoff
-        // is an absolute source timestamp, including on a resumed episode.
-        if let Some((start, _)) = window
-            && start > 12.0
-        {
-            cmd.arg("-ss").arg(format!("{:.3}", start - 12.0));
-        }
-        cmd.args(["-i", &media.video]);
+        // Bound the input read even during long gaps between subtitle packets.
+        // Keep original timestamps for the player's source-relative sub-delay.
         if let Some((start, length)) = window {
-            cmd.arg("-to").arg(format!("{:.3}", start + length));
+            // Seek near the current cue first; the longer pass also recovers long overlapping cues.
+            let overlap = if length <= 40.0 { 2.0 } else { 12.0 };
+            let from = (start - overlap).max(0.0);
+            if from > 0.0 {
+                cmd.arg("-ss").arg(format!("{from:.3}"));
+            }
+            cmd.arg("-t").arg(format!("{:.3}", start + length - from));
+        }
+        cmd.args(["-i", &media.video, "-map", "0:s"]);
+        // Font attachments can dwarf a preview. Keep them in the complete cache only.
+        if window.is_none() {
+            cmd.args(["-map", "0:t?"]);
         }
         let (temp, log) = if window.is_some() {
+            // Flush complete Matroska clusters so early cues can be served before EOF.
+            cmd.args([
+                "-live",
+                "1",
+                "-max_interleave_delta",
+                "100000",
+                "-cluster_size_limit",
+                "1",
+                "-cluster_time_limit",
+                "1",
+                "-flush_packets",
+                "1",
+            ]);
             (dir.join("preview.tmp.mks"), dir.join("preview.log"))
         } else {
             let cache = root.join("var/mobile-subtitles");
@@ -139,10 +172,6 @@ impl Extraction {
         };
         let child = cmd
             .args([
-                "-map",
-                "0:s",
-                "-map",
-                "0:t?",
                 "-c",
                 "copy",
                 "-vn",
@@ -182,6 +211,7 @@ impl SubtitleJob {
         start: f64,
         cache: PathBuf,
         pending: Option<Self>,
+        source: &Media,
     ) -> Option<Self> {
         let full = pending
             .filter(|job| job.cache == cache)
@@ -190,14 +220,18 @@ impl SubtitleJob {
             return None;
         }
         let window = Extraction::launch(root, dir, media, Some((start, 40.0))).ok();
-        let full = full.or_else(|| Extraction::launch(root, dir, media, None).ok());
+        // Start the full scan only after the first window finishes.
         Some(Self {
             cache,
             full,
             window,
             media: media.clone(),
+            source: source.clone(),
             start,
             extended: false,
+            snapshot_bytes: 0,
+            snapshot_until: start,
+            snapshot_index: 0,
             retries: 1,
         })
     }
@@ -208,15 +242,65 @@ impl SubtitleJob {
         fs::rename(temp, dir.join("source-subtitles.mks"))
     }
 
+    // Publish immutable files: libmpv can still be range-reading the previous URL.
+    fn publish_cues(&mut self, root: &Path, dir: &Path) {
+        let Some(job) = &self.window else { return };
+        let Some(n) = job.temp.metadata().ok().map(|m| m.len()) else {
+            return;
+        };
+        if n <= self.snapshot_bytes || n > 4 * 1024 * 1024 || self.snapshot_index >= super::CUE_FILES.len() {
+            return;
+        }
+        let temp = dir.join("cues.tmp.mks");
+        if fs::copy(&job.temp, &temp).is_err() {
+            return;
+        }
+        self.snapshot_bytes = n;
+        let output = command(root.join("runtime/mpv-native/ffprobe.exe"))
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "s:0",
+                "-show_entries",
+                "packet=pts_time,duration_time",
+                "-of",
+                "csv=p=0",
+            ])
+            .arg(&temp)
+            .output();
+        let Ok(output) = output else { return };
+        if !output.status.success() || !output.stderr.is_empty() {
+            return;
+        }
+        let until = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| {
+                let (pts, duration) = line.split_once(',')?;
+                Some(pts.parse::<f64>().ok()? + duration.parse::<f64>().unwrap_or(0.0))
+            })
+            .fold(0.0_f64, f64::max);
+        let step = if self.snapshot_until < self.start + 4.0 { 1.0 } else { 6.0 };
+        if until <= self.start || (self.snapshot_index > 0 && until < self.snapshot_until + step) {
+            return;
+        }
+        let path = dir.join(super::CUE_FILES[self.snapshot_index]);
+        if fs::rename(&temp, path).is_ok() {
+            self.snapshot_index += 1;
+            self.snapshot_until = until;
+        }
+    }
+
     pub fn poll(&mut self, root: &Path, dir: &Path) {
         match Extraction::finish(&mut self.full, root, &self.cache) {
             Some(true) if Self::publish(&self.cache, dir).is_ok() => {
                 self.window = None;
+                self.extended = true;
                 return;
             }
             Some(_) if self.retries > 0 => {
                 self.retries -= 1;
-                self.full = Extraction::launch(root, dir, &self.media, None).ok();
+                self.full = Extraction::launch(root, dir, &self.source, None).ok();
             }
             _ => {}
         }
@@ -225,13 +309,20 @@ impl SubtitleJob {
         } else {
             "preview.mks"
         };
-        if Extraction::finish(&mut self.window, root, &dir.join(name)).is_some()
-            && !self.extended
-            && self.media.duration.is_none_or(|d| d > self.start + 40.0)
-        {
+        Extraction::finish(&mut self.window, root, &dir.join(name));
+        if !self.extended {
+            self.publish_cues(root, dir);
+        }
+        if self.window.is_none() && !self.extended {
             self.extended = true;
-            self.window =
-                Extraction::launch(root, dir, &self.media, Some((self.start, 240.0))).ok();
+            let _ = fs::remove_file(dir.join("cues.tmp.mks"));
+            if self.full.is_none() {
+                self.full = Extraction::launch(root, dir, &self.source, None).ok();
+            }
+            if self.media.duration.is_none_or(|d| d > self.start + 40.0) {
+                self.window =
+                    Extraction::launch(root, dir, &self.media, Some((self.start, 240.0))).ok();
+            }
         }
     }
 }

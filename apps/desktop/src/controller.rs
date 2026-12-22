@@ -51,6 +51,7 @@ struct NextPreload {
     job: Option<PreloadJob>,
     active: Option<crate::sources::Preloaded>,
     relay: Option<crate::track_window::Lease>,
+    mkv: Option<crate::track_window::MkvRelay>,
     hits: u64,
 }
 struct PreloadJob {
@@ -484,9 +485,21 @@ impl Controller {
         self.start_locked(item, settings, start, media)
     }
     fn resolve_item(&self, item: &Item) -> Result<Media> {
+        self.resolve_for_output(item, false, &mut None)
+    }
+    fn resolve_for_output(&self, item: &Item, mobile: bool, mkv: &mut Option<crate::track_window::MkvRelay>) -> Result<Media> {
         let resolved = crate::online::resolve(&self.root, &item.source)?;
         let mut headers = resolved.headers;
         headers.extend(item.headers.clone());
+        if mobile && headers.is_empty() && item.http_proxy.is_none() && item.audio_input.is_none()
+            && resolved.audio.is_none()
+            && let Some(relay) = crate::track_window::MkvRelay::open(&resolved.video)
+            && let Ok(mut media) = pipeline::probe(&self.root, relay.local.clone(), None, vec![], None)
+        {
+            media.video = resolved.video;
+            *mkv = Some(relay);
+            return Ok(media);
+        }
         pipeline::probe(
             &self.root,
             resolved.video,
@@ -727,16 +740,25 @@ impl Controller {
             self.persist(&s)?;
         }
         let mut relay = None;
+        let mut mkv = None;
         let result = (|| -> Result<(Media, Option<Playback>)> {
             let media = match cached {
                 Some(m) => m,
                 None => match prepared.as_ref() {
                     Some(ready) => ready.media.clone(),
-                    None => self.resolve_item(&item)?,
+                    None => self.resolve_for_output(&item, settings.output == "mobile", &mut mkv)?,
                 },
             };
             // Store only original URLs in State for seeks and output handoff.
             let mut input = media.clone();
+            if settings.output == "mobile" {
+                if keep_active {
+                    mkv = self.preload.lock().unwrap().mkv.take().filter(|r| r.source == media.video);
+                }
+                if let Some(r) = &mkv {
+                    input.video = r.local.clone();
+                }
+            }
             if settings.output == "mpv" {
                 if let Some(window) = prepared.as_mut().and_then(|r| r.window.take())
                     && window.start == start
@@ -759,7 +781,7 @@ impl Controller {
                 pending = old.subtitles.take();
                 old.stop();
             }
-            let process = pipeline::start(&self.root, &item, &settings, &input, &session, start, pending)?;
+            let process = pipeline::start(&self.root, &item, &settings, &input, &session, start, pending, &media)?;
             Ok((media, Some(process)))
         })();
         match result {
@@ -767,6 +789,7 @@ impl Controller {
                 {
                     let mut p = self.preload.lock().unwrap();
                     p.relay = relay;
+                    p.mkv = mkv;
                     if !keep_active {
                         p.active = prepared.take().and_then(|ready| ready.plan);
                     }
@@ -861,6 +884,7 @@ impl Controller {
             preload.clear_job();
             preload.active = None;
             preload.relay = None;
+            preload.mkv = None;
         }
         self.danmaku_generation.fetch_add(1, Ordering::Relaxed);
         if let Some(mut p) = self.running.lock().unwrap().take() {
@@ -916,6 +940,7 @@ impl Controller {
             let mut preload = self.preload.lock().unwrap();
             preload.active = None;
             preload.relay = None;
+            preload.mkv = None;
         }
         Ok(())
     }
@@ -1162,6 +1187,7 @@ impl Controller {
             let mut preload = self.preload.lock().unwrap();
             preload.clear_job();
             preload.relay = None;
+            preload.mkv = None;
             // Release the closed player while retaining its last confirmed clock.
             s.session = None;
         }
@@ -1175,7 +1201,7 @@ impl Controller {
         .into();
         if !success {
             s.error = Some(format!(
-                "Native pipeline exited; see var/mobile-ts/{id}/mpv.log"
+                "播放管线异常退出，请查看 var/mobile-ts/{id}/mpv.log 和 ffmpeg.log"
             ));
         }
     }
@@ -1275,10 +1301,8 @@ impl Controller {
                             .map(|success| (success, p.local_control.is_some(), p.session.clone()))
                     })
                 };
-                if let Some(p) = c.running.lock().unwrap().as_mut()
-                    && let Some(job) = &mut p.subtitles
-                {
-                    job.poll(&c.root, &p.directory);
+                if ended.is_none() && let Some(p) = c.running.lock().unwrap().as_mut() {
+                    p.poll_mobile(&c.root);
                 }
                 if let Some((success, local_mpv, id)) = ended {
                     c.finish_playback(success, local_mpv, &id);

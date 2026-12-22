@@ -167,8 +167,25 @@ pub fn ass(rows: &[Comment], settings: &Value) -> (String, Vec<Value>) {
     let mut fixed_top = vec![0f64; lanes];
     let mut fixed_bottom = vec![0f64; lanes];
     let mut entries = Vec::new();
+    let rules: Vec<_> = settings["blockedWords"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    let words = aho_corasick::AhoCorasick::new(
+        rules.iter().filter(|w| !w.is_empty() && !w.starts_with("r=")).map(|w| w.to_lowercase()),
+    ).ok();
+    let patterns = compile_patterns(&rules).ok();
     for c in rows {
-        let clean = online::strip_tags(&c.text)
+        let plain = online::strip_tags(&c.text);
+        if !rules.is_empty()
+            && (words.as_ref().is_some_and(|set| set.is_match(&plain.to_lowercase()))
+                || patterns.as_ref().is_some_and(|set| set.is_match(&plain)))
+        {
+            continue;
+        }
+        let clean = plain
             .replace('\\', "＼")
             .replace('{', "｛")
             .replace('}', "｝")
@@ -226,9 +243,109 @@ pub fn ass(rows: &[Comment], settings: &Value) -> (String, Vec<Value>) {
     (text, entries)
 }
 
+pub fn compile_patterns(rules: &[&str]) -> Result<regex::RegexSet> {
+    let patterns = rules.iter().filter_map(|s| s.strip_prefix("r="));
+    if patterns.clone().any(|pattern| pattern.trim().is_empty()) {
+        bail!("正则表达式不能为空");
+    }
+    regex::RegexSet::new(patterns).context("正则表达式无效或过大")
+}
+
+fn read_blocked_words(path: &Path, incoming: &mut Vec<String>) -> Result<()> {
+    use std::io::Read;
+    let mut xml = String::new();
+    let file = fs::File::open(path).context("无法打开文件")?;
+    file.take(1024 * 1024 + 1).read_to_string(&mut xml).context("请使用 UTF-8 XML 文件")?;
+    if xml.len() > 1024 * 1024 {
+        bail!("文件超过 1 MiB");
+    }
+    let mut reader = Reader::from_str(xml.trim_start_matches('\u{feff}').trim());
+    reader.config_mut().expand_empty_elements = true;
+    let mut in_filters = false;
+    let mut finished = false;
+    loop {
+        match reader.read_event().context("XML 格式错误")? {
+            Event::Decl(_) if !in_filters && !finished => {}
+            Event::Comment(_) => {}
+            Event::Text(t) if t.decode()?.trim().is_empty() => {}
+            Event::Start(e) if !in_filters && !finished && e.name().as_ref() == b"filters" => {
+                in_filters = true;
+            }
+            Event::Start(e) if in_filters && e.name().as_ref() == b"item" => {
+                let enabled = match e.try_get_attribute("enabled")? {
+                    Some(attr) => matches!(attr.unescape_value()?.as_ref(), "true" | "1"),
+                    None => true,
+                };
+                let mut text = String::new();
+                loop {
+                    match reader.read_event().context("XML 词条格式错误")? {
+                        Event::Text(t) => text.push_str(&t.decode()?),
+                        Event::CData(t) => text.push_str(&t.decode()?),
+                        Event::GeneralRef(r) => {
+                            text.push_str(&quick_xml::escape::unescape(&format!("&{};", r.decode()?))?);
+                        }
+                        Event::Comment(_) => {}
+                        Event::End(_) => break,
+                        _ => bail!("无效的 XML 词条"),
+                    }
+                }
+                if enabled {
+                    let rule = text.trim();
+                    if rule.contains(['\r', '\n']) {
+                        bail!("屏蔽词不能包含换行");
+                    }
+                    if let Some(word) = rule.strip_prefix("t=") {
+                        let word = word.trim();
+                        if !word.is_empty() {
+                            incoming.push(word.to_owned());
+                        }
+                    } else if let Some(pattern) = rule.strip_prefix("r=") {
+                        let pattern = pattern.trim();
+                        let pattern = pattern.strip_prefix('/')
+                            .and_then(|s| s.strip_suffix('/')).unwrap_or(pattern);
+                        incoming.push(format!("r={pattern}"));
+                    }
+                }
+            }
+            Event::End(e) if e.name().as_ref() == b"filters" => {
+                in_filters = false;
+                finished = true;
+            }
+            Event::Eof if finished => break,
+            _ => bail!("请使用完整的 filters 格式 XML 屏蔽列表"),
+        }
+    }
+    Ok(())
+}
+
+// Commit only after every selected file and the combined regex set have passed validation.
+pub fn import_blocked_words(paths: &[std::path::PathBuf], draft: &mut String) -> Result<(usize, usize)> {
+    let mut incoming = Vec::new();
+    for path in paths {
+        read_blocked_words(path, &mut incoming)?;
+    }
+    if incoming.is_empty() {
+        bail!("没有启用的文本或正则规则");
+    }
+    let current = normalize_words(draft.lines());
+    let merged = normalize_words(current.iter().copied().chain(incoming.iter().map(String::as_str)));
+    compile_patterns(&merged)?;
+    let added = merged.len() - current.len();
+    *draft = merged.join("\n");
+    Ok((added, incoming.len() - added))
+}
+
+pub fn normalize_words<'a>(lines: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
+    let mut seen = std::collections::HashSet::new();
+    lines
+        .map(str::trim)
+        .filter(|word| !word.is_empty() && seen.insert(if word.starts_with("r=") { word.to_string() } else { word.to_lowercase() }))
+        .collect()
+}
+
 pub fn settings(root: &Path) -> Value {
     let mut base =
-        json!({"enabled":true,"opacity":100,"fontSize":24,"area":50,"speed":1.0,"delay":0.0});
+        json!({"enabled":true,"opacity":100,"fontSize":24,"area":50,"speed":1.0,"delay":0.0,"blockedWords":[]});
     if let Some(v) = read_json(&root.join("user-data/danmaku-settings.json"))
         && let Some(o) = v.as_object()
     {
@@ -241,6 +358,14 @@ pub fn settings(root: &Path) -> Value {
 pub fn save_settings(root: &Path, patch: Value) -> Result<Value> {
     let mut v = settings(root);
     for (k, val) in patch.as_object().context("Settings object required")? {
+        if k == "blockedWords" {
+            let words: Vec<String> = serde_json::from_value(val.clone())
+                .context("blockedWords must be an array of strings")?;
+            let rules = normalize_words(words.iter().flat_map(|s| s.lines()));
+            compile_patterns(&rules)?;
+            v[k] = json!(rules);
+            continue;
+        }
         if k == "enabled" {
             if !val.is_boolean() {
                 bail!("enabled must be boolean");
@@ -660,7 +785,10 @@ pub fn refresh_tracks(root: &Path, snapshot: &Value) -> Result<()> {
             }
         }
     } else if tracks["subtitle_state"] != "ready" {
-        for name in ["extended.mks", "preview.mks"] {
+        for name in ["extended.mks", "preview.mks"]
+            .into_iter()
+            .chain(pipeline::CUE_FILES.into_iter().rev())
+        {
             if dir.join(name).is_file() {
                 tracks["subtitle_url"] = json!(format!("/mobile-ts/{id}/{name}"));
                 tracks["subtitle_state"] = json!("preview");
@@ -677,6 +805,26 @@ pub fn refresh_tracks(root: &Path, snapshot: &Value) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn early_subtitles_advance_without_replacing_a_complete_window() {
+        let root = std::env::temp_dir().join(format!("rife-cues-{}", uuid::Uuid::new_v4()));
+        let dir = root.join("var/mobile-ts/testsession");
+        fs::create_dir_all(&dir).unwrap();
+        let state = json!({"session_id":"testsession", "active_output":"mobile"});
+        for (file, expected) in [
+            ("cues-0.mks", "cues-0.mks"),
+            ("cues-2.mks", "cues-2.mks"),
+            ("preview.mks", "preview.mks"),
+            ("cues-3.mks", "preview.mks"),
+            ("extended.mks", "extended.mks"),
+        ] {
+            fs::write(dir.join(file), b"published").unwrap();
+            refresh_tracks(&root, &state).unwrap();
+            let tracks = read_json(&dir.join("tracks.json")).unwrap();
+            assert_eq!(tracks["subtitle_url"], format!("/mobile-ts/testsession/{expected}"));
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     fn provider_failure_recovers_in_same_session_for_pc_and_app() {
         use std::{
@@ -757,6 +905,55 @@ mod tests {
             || false,
         );
         assert!(!root.exists());
+    }
+    #[test]
+    fn xml_import_merges_enabled_rules_and_preserves_draft_on_error() {
+        let path = std::env::temp_dir().join(format!("words-{}.xml", uuid::Uuid::new_v4()));
+        let mut draft = String::from("原词\nSpam");
+        fs::write(&path, r#"<filters>
+            <item enabled="true">t= spam </item><item enabled="false">t=停用</item>
+            <item>r=/正则/</item><item>r=正则</item><item>u=用户</item><item>t=A&amp;B</item>
+            <item><![CDATA[t=A&B]]></item><item>t=新词</item></filters>"#).unwrap();
+        assert_eq!(import_blocked_words(std::slice::from_ref(&path), &mut draft).unwrap(), (3, 3));
+        assert_eq!(import_blocked_words(std::slice::from_ref(&path), &mut draft).unwrap(), (0, 6));
+        for invalid in ["<filters><item>t=半条</item>", "<other/>", "<filters/>", "<filters><item>r=[</item></filters>"] {
+            fs::write(&path, invalid).unwrap();
+            assert!(import_blocked_words(std::slice::from_ref(&path), &mut draft).is_err());
+            assert_eq!(draft, "原词\nSpam\nr=正则\nA&B\n新词");
+        }
+        fs::remove_file(path).unwrap();
+    }
+    #[test]
+    fn blocked_words_refresh_and_restore_original_comments() {
+        let root = std::env::temp_dir().join(format!("rife-words-{}", uuid::Uuid::new_v4()));
+        let dir = root.join("var/mobile-ts/testsession");
+        fs::create_dir_all(&dir).unwrap();
+        let state = json!({"session_id":"testsession", "active_output":"pc"});
+        let data = dir.join("danmaku-data.json");
+        atomic_json(
+            &dir.join("danmaku-control.json"),
+            &json!({"revision":1,"settings":settings(&root),"count":3,"state":"ready"}),
+        )
+        .unwrap();
+        atomic_json(
+            &data,
+            &json!({"source_comments":[{"time":1,"text":"有剧透"},{"time":1,"text":"Spam!"},{"time":1,"text":"保留"}]}),
+        )
+        .unwrap();
+        save_settings(&root, json!({"blockedWords":[" r=[剧劇]透 ","spam","SPAM",""]})).unwrap();
+        assert!(save_settings(&root, json!({"blockedWords":[1]})).is_err());
+        assert_eq!(settings(&root)["blockedWords"], json!(["r=[剧劇]透", "spam"]));
+        refresh_tracks(&root, &state).unwrap();
+        let doc = read_json(&data).unwrap();
+        assert_eq!(doc["entries"].as_array().unwrap().len(), 1);
+        assert_eq!(doc["entries"][0]["text"], "保留");
+        assert_eq!(doc["entries"][0]["y"], 0.0);
+        let text = fs::read_to_string(dir.join("danmaku.ass")).unwrap();
+        assert!(text.contains("保留") && !text.contains("剧透") && !text.contains("Spam"));
+        save_settings(&root, json!({"blockedWords":[]})).unwrap();
+        refresh_tracks(&root, &state).unwrap();
+        assert_eq!(read_json(&data).unwrap()["entries"].as_array().unwrap().len(), 3);
+        fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn desktop_font_changes_refresh_ass_and_native_layout_in_place() {

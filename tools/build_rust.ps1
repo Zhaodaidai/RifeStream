@@ -13,5 +13,7 @@ try {
     if ($Release) { $BuildArgs += '--release'; $Profile = 'release' }
     & cargo @BuildArgs
     if ($LASTEXITCODE -ne 0) { throw 'Rust build failed' }
+    $probe = Start-Process -FilePath "$BuildRoot\$Profile\rife.exe" -ArgumentList '--help' -Wait -PassThru
+    if ($probe.ExitCode -ne 0) { throw "rife startup failed ($($probe.ExitCode)); package unchanged" }
     & "$PSScriptRoot\package_desktop.ps1" -Executable "$BuildRoot\$Profile\rife.exe"
 } finally { Pop-Location }

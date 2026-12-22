@@ -15,3 +15,8 @@ if (Test-Path "$RifeMsvc\VC\Tools\MSVC") {
     $env:LIB = "$RifeVc\lib\x64;$RifeMsvc\Windows Kits\10\Lib\$RifeSdk\ucrt\x64;$RifeMsvc\Windows Kits\10\Lib\$RifeSdk\um\x64"
     $env:INCLUDE = "$RifeVc\include;$RifeMsvc\Windows Kits\10\Include\$RifeSdk\ucrt;$RifeMsvc\Windows Kits\10\Include\$RifeSdk\shared;$RifeMsvc\Windows Kits\10\Include\$RifeSdk\um"
 }
+$RifeGnuBin = Join-Path $RifeToolchains 'msys64\ucrt64\bin'
+if ((Test-Path "$RifeGnuBin\gcc.exe") -and (Test-Path "$RifeGnuBin\windres.exe") -and
+    -not (Get-Command windres -ErrorAction SilentlyContinue)) {
+    $env:PATH = "$RifeGnuBin;$env:PATH"
+}

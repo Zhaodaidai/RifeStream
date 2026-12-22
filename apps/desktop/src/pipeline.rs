@@ -319,8 +319,20 @@ impl Drop for OwnedChild {
 }
 mod subtitles;
 pub use subtitles::SubtitleJob;
+pub const CUE_FILES: [&str; 7] = [
+    "cues-0.mks", "cues-1.mks", "cues-2.mks", "cues-3.mks",
+    "cues-4.mks", "cues-5.mks", "cues-6.mks",
+];
+
+// Keep paused server audio from competing with the encoder during startup.
+struct PendingAudio {
+    media: Media,
+    start: f64,
+}
 
 pub struct Playback {
+    pending_audio: Option<PendingAudio>,
+    audio_reader: Option<OwnedChild>,
     pub session: String,
     pub player: OwnedChild,
     pub mobile_audio: Option<OwnedChild>,
@@ -332,6 +344,24 @@ pub struct Playback {
     pub local_control: Option<PathBuf>,
 }
 impl Playback {
+    pub fn poll_mobile(&mut self, root: &Path) {
+        if let Some(job) = &mut self.subtitles {
+            job.poll(root, &self.directory);
+        }
+        if self.pending_audio.is_some()
+            && self.directory.join("stream.ts").metadata().is_ok_and(|m| m.len() >= 188 * 5)
+            && let Some(audio) = self.pending_audio.take()
+            && self.mobile_audio.is_none()
+        {
+            match start_mobile_audio(root, &audio.media, &self.session, audio.start, &self.directory) {
+                Ok(child) => self.mobile_audio = Some(child),
+                Err(error) => {
+                    let _ = fs::write(self.directory.join("server-audio-error.log"), error.to_string());
+                }
+            }
+        }
+    }
+
     pub fn stop(&mut self) {
         let _ = self.player.kill();
         let _ = self.player.wait();
@@ -339,6 +369,7 @@ impl Playback {
             let _ = audio.kill();
             let _ = audio.wait();
         }
+        self.audio_reader = None;
         if let Some(m) = &mut self.mux {
             let _ = m.kill();
             let _ = m.wait();
@@ -374,6 +405,23 @@ impl Drop for Playback {
     }
 }
 
+// FFmpeg stops draining input 0 while opening and seeking the phone's audio input.
+// Leave more time for the encoder write than for an individual remote audio read.
+fn mobile_video_sink(port: u16, app_audio: bool) -> String {
+    let timeout_us = if app_audio { 45_000_000 } else { 2_000_000 };
+    format!("tcp://127.0.0.1:{port}?timeout={timeout_us}")
+}
+
+fn split_audio_input(mux: &mut Vec<String>) -> Result<Vec<String>> {
+    let inputs: Vec<_> = mux.iter().enumerate().filter(|(_, v)| *v == "-i").map(|(i, _)| i).collect();
+    let [video, audio] = inputs.as_slice() else { bail!("Expected video and audio inputs") };
+    let mut reader = vec!["-hide_banner".into(), "-loglevel".into(), "error".into(), "-nostdin".into()];
+    let pipe = ["-f", "s16le", "-ar", "48000", "-ac", "2", "-i", "pipe:0"];
+    reader.extend(mux.splice(video + 2..audio + 2, pipe.map(String::from)));
+    reader.extend(["-map", "0:a:0", "-vn", "-ar", "48000", "-ac", "2", "-f", "s16le", "pipe:1"].map(String::from));
+    Ok(reader)
+}
+
 pub fn mux_args(
     media: &Media,
     start: f64,
@@ -400,6 +448,7 @@ pub fn mux_args(
     a.extend(["-i".into(), input.into()]);
     let audio = !server_audio && (media.audio.is_some() || media.has_audio);
     if audio {
+        a.extend(["-rw_timeout".into(), "15000000".into()]);
         if start > 0. {
             a.extend(["-ss".into(), start.to_string()]);
         }
@@ -477,6 +526,7 @@ pub fn start(
     session: &str,
     start: f64,
     pending: Option<SubtitleJob>,
+    source: &Media,
 ) -> Result<Playback> {
     let (ow, oh) = dimensions(media.width, media.height, settings.scale_1080p);
     let (w, h) = (ow.div_ceil(64) * 64, oh.div_ceil(64) * 64);
@@ -638,7 +688,8 @@ pub fn start(
         ));
     }
     let mut mux = None;
-    let mut subtitles = None;
+    let mut pending_audio = None;
+    let mut audio_reader = None;
     if mobile {
         args.retain(|s| !s.starts_with("--config-dir=") && !s.starts_with("--vo="));
         args.extend(
@@ -658,21 +709,36 @@ pub fn start(
         let listener = TcpListener::bind(("127.0.0.1", 0))?;
         let port = listener.local_addr()?.port();
         drop(listener);
-        let input = format!("tcp://127.0.0.1:{port}?listen=1&listen_timeout=15000");
+        let input = format!("tcp://127.0.0.1:{port}?listen=1&listen_timeout=45000");
         let log = fs::File::create(directory.join("ffmpeg.log"))?;
-        let mut child = command(native.join("ffmpeg.exe"))
-            .args(mux_args(
-                media,
-                start,
-                length,
-                &input,
-                &directory.join("stream.ts"),
-                settings.mobile_audio_output == "server",
-            ))
+        let mut mux_cmd = command(native.join("ffmpeg.exe"));
+        let mut mux_options = mux_args(
+            media, start, length, &input, &directory.join("stream.ts"),
+            settings.mobile_audio_output == "server",
+        );
+        // Open the remote audio input while MPV initializes NVDEC. A bounded OS
+        // pipe backpressures the reader until the muxer has probed input zero.
+        let audio_url = media.audio.as_ref().unwrap_or(&media.video);
+        if settings.mobile_audio_output == "app" && (media.has_audio || media.audio.is_some())
+            && (audio_url.starts_with("http://") || audio_url.starts_with("https://"))
+        {
+            let audio_args = split_audio_input(&mut mux_options)?;
+            let mut reader = OwnedChild(command(native.join("ffmpeg.exe"))
+                .args(audio_args)
+                .stdout(std::process::Stdio::piped())
+                .stderr(fs::File::create(directory.join("audio-reader.log"))?)
+                .spawn()?);
+            mux_cmd.stdin(reader.stdout.take().context("Missing audio pipe")?);
+            audio_reader = Some(reader);
+        }
+        let mut child = mux_cmd.args(mux_options)
             .stdout(log.try_clone()?)
             .stderr(log)
             .spawn()?;
-        thread::sleep(Duration::from_millis(400));
+        // Keep the listener head start for fast local files and server audio.
+        if audio_reader.is_none() {
+            thread::sleep(Duration::from_millis(400));
+        }
         if child.try_wait()?.is_some() {
             bail!("Mobile muxer exited before native player startup");
         }
@@ -681,7 +747,7 @@ pub fn start(
             ("RIFE_FRAME_SINK", "nvenc_ts".into()),
             (
                 "RIFE_MOBILE_OUTPUT",
-                format!("tcp://127.0.0.1:{port}?timeout=2000000"),
+                mobile_video_sink(port, settings.mobile_audio_output == "app" && (media.has_audio || media.audio.is_some())),
             ),
             (
                 "RIFE_MOBILE_TARGET_FPS",
@@ -703,12 +769,8 @@ pub fn start(
             &directory.join("tracks.json"),
             &json!({"session_id":session,"revision":1,"state":"loading","source_start":start,"duration":media.duration,"timestamp_base":1.4,"subtitle_url":null,"danmaku_url":null,"danmaku_delay":0.0}),
         )?;
-        if media.has_subtitles {
-            let cached = root.join("var/mobile-subtitles").join(format!(
-                "{:x}.mks",
-                Sha256::digest(serde_json::to_vec(&json!([media.video, media.headers]))?)
-            ));
-            subtitles = SubtitleJob::begin(root, &directory, media, start, cached, pending);
+        if settings.mobile_audio_output == "server" && (media.has_audio || media.audio.is_some()) {
+            pending_audio = Some(PendingAudio { media: media.clone(), start });
         }
     } else {
         args.push(format!(
@@ -781,21 +843,17 @@ pub fn start(
             return Err(err.into());
         }
     };
-    let mut danmaku = None;
-    let mobile_audio = if mobile
-        && settings.mobile_audio_output == "server"
-        && (media.has_audio || media.audio.is_some())
-    {
-        match start_mobile_audio(root, media, session, start, &directory) {
-            Ok(audio) => Some(audio),
-            Err(error) => {
-                let _ = fs::write(directory.join("server-audio-error.log"), error.to_string());
-                None
-            }
-        }
+    // Launch a small subtitle window alongside video startup, before the APP connects.
+    let subtitles = if mobile && media.has_subtitles {
+        let cached = root.join("var/mobile-subtitles").join(format!(
+            "{:x}.mks",
+            Sha256::digest(serde_json::to_vec(&json!([source.video, source.headers]))?)
+        ));
+        SubtitleJob::begin(root, &directory, media, start, cached, pending, source)
     } else {
         None
     };
+    let mut danmaku = None;
     if !mobile {
         let report = root.join(format!("var/pc-danmaku-{}.json", player.id()));
         let overlay_log = fs::File::create(directory.join("pc-danmaku.log"))?;
@@ -824,7 +882,9 @@ pub fn start(
     Ok(Playback {
         session: session.into(),
         player,
-        mobile_audio,
+        pending_audio,
+        audio_reader,
+        mobile_audio: None,
         mobile_audio_playing: false,
         mux,
         subtitles,
@@ -1083,7 +1143,17 @@ mod tests {
         assert!(a.contains(&"aac".into()));
         assert!(a.contains(&"mpegts".into()));
         assert!(!a.iter().any(|s| s.contains("hls")));
+        assert_eq!(a.iter().filter(|arg| *arg == "-rw_timeout").count(), 2);
+        assert_eq!(mobile_video_sink(1234, true), "tcp://127.0.0.1:1234?timeout=45000000");
+        assert_eq!(mobile_video_sink(1234, false), "tcp://127.0.0.1:1234?timeout=2000000");
         assert!(a.contains(&"391.266".into()));
+        let mut split = a.clone();
+        let reader = split_audio_input(&mut split).unwrap();
+        assert!(reader.windows(2).any(|s| s == ["-ss", "391.266"]));
+        assert!(reader.windows(2).any(|s| s == ["-i", &m.video]));
+        assert!(split.windows(2).any(|s| s == ["-i", "pipe:0"]));
+        assert!(!split.contains(&m.video));
+        assert!(!split.iter().any(|arg| arg == "-ss"));
         let dash = Media {
             video: "https://cdn.test/video.mpd?key=signed".into(),
             ..m.clone()
@@ -1119,6 +1189,7 @@ mod tests {
             true,
         );
         assert!(silent.contains(&"-an".into()));
+        assert!(split_audio_input(&mut silent.clone()).is_err());
         assert!(!silent.contains(&"-c:a".into()));
         assert_eq!(mobile_audio_pipe("abc"), r"\\.\pipe\rife-audio-abc");
         let server_audio = mobile_audio_args(&separate_audio, 42.5, "abc");

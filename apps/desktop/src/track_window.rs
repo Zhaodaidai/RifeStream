@@ -1,4 +1,4 @@
-//! Small, session-owned byte windows for Bilibili DASH. No decoder or disk cache.
+//! Session-owned byte windows for Bilibili DASH and remote Matroska.
 use crate::pipeline::Media;
 use anyhow::{Context, Result, ensure};
 use axum::{
@@ -178,6 +178,7 @@ fn serve(
     client: Client,
     headers: HeaderMap,
     mime: &'static str,
+    mkv: Option<(u64, Bytes)>,
 ) -> Result<Response, StatusCode> {
     let size = track.size;
     let mut response = Response::builder()
@@ -199,6 +200,22 @@ fn serve(
     let stream = async_stream::stream! {
         let mut pos = start;
         while pos < end {
+            if let Some((offset, first)) = &mkv {
+                if pos >= track.head.len() as u64 && pos < *offset {
+                    static ZERO: [u8; 65536] = [0; 65536];
+                    let n = (end.min(*offset) - pos).min(ZERO.len() as u64);
+                    pos += n;
+                    yield Ok::<_,std::io::Error>(Bytes::from_static(&ZERO[..n as usize]));
+                    continue;
+                }
+                if pos >= *offset && pos < *offset + first.len() as u64 {
+                    let stop = end.min(*offset + first.len() as u64);
+                    let bytes = first.slice((pos-*offset) as usize..(stop-*offset) as usize);
+                    pos = stop;
+                    yield Ok(bytes);
+                    continue;
+                }
+            }
             match track.piece(pos,end) {
                 Ok(bytes) => {
                     // Bound each write so a demuxer seek can cancel a large response promptly.
@@ -319,34 +336,167 @@ impl Window {
             app = app.route(
                 &format!("/{key}/{name}.m4s"),
                 get(move |headers: HeaderMap| {
-                    let r = serve(track.clone(), client.clone(), headers, mime);
+                    let r = serve(track.clone(), client.clone(), headers, mime, None);
                     async move { r }
                 }),
             );
         }
-        let (tx, rx) = oneshot::channel();
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-        let listener = {
-            let _guard = rt.enter();
-            tokio::net::TcpListener::from_std(listener)?
-        };
-        std::thread::Builder::new()
-            .name("rife-track-window".into())
-            .spawn(move || {
-                rt.block_on(async {
-                    tokio::select! {
-                        _ = rx => (),
-                        _ = axum::serve(listener, app).into_future() => (),
-                    }
-                });
-            })?;
+        let lease = run_relay(listener, app)?;
         media.video = format!("http://{addr}/{key}/v.m4s");
         media.audio = Some(format!("http://{addr}/{key}/a.m4s"));
-        Ok(Lease { _shutdown: tx })
+        Ok(lease)
     }
 }
+fn run_relay(listener: TcpListener, app: Router) -> Result<Lease> {
+    let (tx, rx) = oneshot::channel();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let listener = {
+        let _guard = rt.enter();
+        tokio::net::TcpListener::from_std(listener)?
+    };
+    std::thread::Builder::new()
+        .name("rife-track-window".into())
+        .spawn(move || {
+            rt.block_on(async {
+                tokio::select! {
+                    _ = rx => (),
+                    _ = axum::serve(listener, app).into_future() => (),
+                }
+            });
+        })?;
+    Ok(Lease { _shutdown: tx })
+}
+
+// Parse only top-level, known-size EBML elements. Never search inside a track or
+// a payload for an Attachments signature. Unknown layouts use the original URL.
+fn attachments(head: &[u8]) -> Option<(usize, usize)> {
+    fn vint(data: &[u8], id: bool) -> Option<(usize, usize)> {
+        let n = data.first()?.leading_zeros() as usize + 1;
+        if n > 8 || (id && n > 4) {
+            return None;
+        }
+        let raw = data.get(..n)?.iter().fold(0u64, |a, &b| a << 8 | b as u64);
+        let value = if id {
+            raw
+        } else {
+            raw & ((1u64 << (7 * n)) - 1)
+        };
+        Some((value.try_into().ok()?, n))
+    }
+    let mut pos = 0usize;
+    let mut segment = false;
+    while pos < head.len() {
+        let (id, w) = vint(&head[pos..], true)?;
+        let (size, n) = vint(head.get(pos + w..)?, false)?;
+        let payload = pos + w + n;
+        if id == 0x18538067 && !segment {
+            segment = true;
+            pos = payload;
+            continue;
+        }
+        let end = payload.checked_add(size)?;
+        if segment && id == 0x1941a469 {
+            return (size >= 1024 * 1024 && size <= 256 * 1024 * 1024).then_some((pos, end));
+        }
+        if id == 0x1f43b675 {
+            return None;
+        }
+        pos = end;
+    }
+    None
+}
+
+pub struct MkvRelay {
+    pub source: String,
+    pub local: String,
+    _lease: Lease,
+}
+
+impl MkvRelay {
+    pub fn open(source: &str) -> Option<Self> {
+        let url = url::Url::parse(source).ok()?;
+        if !matches!(url.scheme(), "http" | "https")
+            || !url.path().to_ascii_lowercase().ends_with(".mkv")
+        {
+            return None;
+        }
+        let client = Client::builder()
+            .no_gzip()
+            .no_deflate()
+            .connect_timeout(Duration::from_secs(5))
+            .read_timeout(Duration::from_secs(15))
+            .build()
+            .ok()?;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .ok()?;
+        let track = rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let (r, size) = fetch(&client, source, 0, HEAD, None).await.ok()?;
+                let bytes = r.bytes().await.ok()?;
+                let (pos, end) = attachments(&bytes)?;
+                let end = end as u64;
+                let tail = size.checked_sub(HEAD)?;
+                if end + HEAD >= tail {
+                    return None;
+                }
+                // EBML Void occupies exactly the same byte range; cue offsets stay valid.
+                let mut head = bytes[..pos].to_vec();
+                head.push(0xec);
+                head.extend_from_slice(&((1u64 << 56) | (end - pos as u64 - 9)).to_be_bytes());
+                let mut t = Track {
+                    url: source.into(),
+                    size,
+                    head: head.into(),
+                    offset: tail,
+                    data: Bytes::new(),
+                };
+                let (first, last) = tokio::try_join!(
+                    fetch(&client, source, end, end + HEAD, Some(&t)),
+                    fetch(&client, source, tail, size, Some(&t))
+                )
+                .ok()?;
+                let (first, last) = tokio::try_join!(first.0.bytes(), last.0.bytes()).ok()?;
+                if !first.starts_with(&[0x1f, 0x43, 0xb6, 0x75]) {
+                    return None;
+                }
+                t.data = last;
+                Some((t, end, first))
+            })
+            .await
+            .ok()
+            .flatten()
+        })?;
+        let (t, end, first) = track;
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).ok()?;
+        listener.set_nonblocking(true).ok()?;
+        let addr = listener.local_addr().ok()?;
+        let path = format!("/{}.mkv", uuid::Uuid::new_v4().simple());
+        let t = Arc::new(t);
+        let app = Router::new().route(
+            &path,
+            get(move |headers: HeaderMap| {
+                let r = serve(
+                    t.clone(),
+                    client.clone(),
+                    headers,
+                    "video/x-matroska",
+                    Some((end, first.clone())),
+                );
+                async move { r }
+            }),
+        );
+        Some(Self {
+            source: source.into(),
+            local: format!("http://{addr}{path}"),
+            _lease: run_relay(listener, app).ok()?,
+        })
+    }
+}
+
 // Dropping the sender exits the runtime, including streams still reading upstream.
 pub struct Lease {
     _shutdown: oneshot::Sender<()>,
@@ -387,6 +537,20 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn mkv_attachment_boundaries_require_a_top_level_element() {
+        let mut head = vec![0x1a, 0x45, 0xdf, 0xa3, 0x80, 0x18, 0x53, 0x80, 0x67, 0xff];
+        let attachment = [0x19, 0x41, 0xa4, 0x69, 0x30, 0, 0];
+        head.extend_from_slice(&attachment);
+        assert_eq!(attachments(&head), Some((10, 17 + 1024 * 1024)));
+        for n in 0..head.len() {
+            assert_eq!(attachments(&head[..n]), None);
+        }
+        head.splice(10..10, [0x16, 0x54, 0xae, 0x6b, 0x87]);
+        assert_eq!(attachments(&head), None);
+        assert_eq!(attachments(&[0; 16]), None);
+    }
+
     #[test]
     fn range_ends_and_holes_are_exact() {
         let t = Track {

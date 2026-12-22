@@ -338,6 +338,8 @@ struct Desktop {
     history_filter: u8,
     tab: u8,
     danmaku: Value,
+    blocked_words: String,
+    import_feedback: String,
     provider: String,
     episode_work: Option<Value>,
     search_results: Option<Arc<Value>>,
@@ -607,6 +609,8 @@ impl Desktop {
             history_filter: 0,
             tab: 0,
             danmaku,
+            blocked_words: String::new(),
+            import_feedback: String::new(),
             provider: "bilibili".into(),
             episode_work: None,
             search_results: None,
@@ -948,7 +952,8 @@ impl Desktop {
                 .clicked()
                 || (ui.key_pressed(cpui::Key::Escape)
                     && !ui.is_dialog_open("clear-playlist")
-                    && !ui.is_dialog_open("add-media"))
+                    && !ui.is_dialog_open("add-media")
+                    && !ui.is_dialog_open("blocked-words"))
             {
                 self.catalog_generation.fetch_add(1, Ordering::Relaxed);
                 self.episode_work = None;
@@ -1843,6 +1848,17 @@ impl Desktop {
             ui.row().w_fill().items_center().children(|ui| {
                 ui.heading("弹幕").font_semibold();
                 ui.spacer();
+                if ui.button("屏蔽词").small().outline().clicked() {
+                    self.blocked_words = self.danmaku["blockedWords"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    self.import_feedback.clear();
+                    ui.open_dialog("blocked-words");
+                }
                 ui.switch(&mut enabled, "启用弹幕");
             });
             self.danmaku["enabled"] = json!(enabled);
@@ -2066,6 +2082,52 @@ impl App for Desktop {
         if self.settings != before_settings {
             self.send(Action::Save(self.settings.clone()));
         }
+        ui.dialog("blocked-words").title("弹幕屏蔽词").children(|ui| {
+            ui.text("每行一条。普通词忽略大小写，正则以 r= 开头。")
+                .text_sm()
+                .muted();
+            if let Some(paths) = ui.file_dialog_result("import-blocked-words")
+                && !paths.is_empty()
+            {
+                self.import_feedback = match crate::danmaku::import_blocked_words(paths, &mut self.blocked_words) {
+                    Ok((added, duplicates)) => format!("新增 {added} 条，重复 {duplicates} 条。点击应用保存。"),
+                    Err(error) => format!("导入失败：{error}"),
+                };
+            }
+            if !self.import_feedback.is_empty() {
+                ui.text(&self.import_feedback).text_sm();
+            }
+            ui.textarea(&mut self.blocked_words)
+                .aria_label("屏蔽词列表")
+                .placeholder("剧透\n广告")
+                .multiline(8)
+                .w_fill();
+            ui.row().w_fill().gap(8).children(|ui| {
+                if ui.button("导入 XML").outline().clicked() {
+                    ui.show_file_dialog(
+                        "import-blocked-words",
+                        cpui::FileDialog::open_files().filter("XML 屏蔽列表", &["xml"]),
+                    );
+                }
+                if ui.button("清空").outline().clicked() {
+                    self.import_feedback.clear();
+                    self.blocked_words.clear();
+                }
+                ui.spacer();
+                if ui.button("取消").ghost().clicked() {
+                    ui.close_dialog("blocked-words");
+                }
+                if ui.button("应用").primary().clicked() {
+                    let rules = crate::danmaku::normalize_words(self.blocked_words.lines());
+                    if let Err(error) = crate::danmaku::compile_patterns(&rules) {
+                        self.import_feedback = error.to_string();
+                    } else {
+                        self.danmaku["blockedWords"] = json!(rules);
+                        ui.close_dialog("blocked-words");
+                    }
+                }
+            });
+        });
         if self.danmaku != before_danmaku {
             self.send(Action::Danmaku(self.danmaku.clone()));
         }
@@ -2245,6 +2307,7 @@ mod ui_tests {
                             | cpui::accesskit::Role::ComboBox
                             | cpui::accesskit::Role::SpinButton
                             | cpui::accesskit::Role::TextInput
+                            | cpui::accesskit::Role::MultilineTextInput
                     )
             })
             .unwrap_or_else(|| panic!("Missing interactive node: {label}"));
@@ -3447,6 +3510,70 @@ mod ui_tests {
         println!(
             "DURATION_VERIFIED intro=01:36 persisted=96 outro=02:15 persisted=135 legacy=preserved"
         );
+        drop(app);
+        fs_cleanup(&root);
+    }
+    #[test]
+    fn xml_import_dialog_merges_before_applying() {
+        let root = std::env::temp_dir().join(format!("rife-import-{}", uuid::Uuid::new_v4()));
+        let c = Arc::new(Controller::open(root.clone()).unwrap());
+        let mut app = Desktop::new(c, 10000);
+        let mut ctx = Context::new(d::theme());
+        let mut target = Offscreen::with_fonts(1240., 1200., 1., &d::fonts()).unwrap();
+        for _ in 0..4 {
+            ctx.frame(&mut target, &mut app);
+        }
+        click(&mut ctx, &mut target, &mut app, "屏蔽词");
+        let path = root.join("blacklist.xml");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(&path, r#"<filters><item enabled="true">t=考古</item></filters>"#).unwrap();
+        let second = root.join("more.xml");
+        std::fs::write(&second, "<filters><item>t=考古</item><item>r=/^ABC$/</item></filters>").unwrap();
+        app.blocked_words = "已有".into();
+        for added in [2, 0] {
+            ctx.frame(&mut target, &mut app);
+            let output = click(&mut ctx, &mut target, &mut app, "导入 XML");
+            let (id, picker) = output.file_dialog.unwrap();
+            assert_eq!(picker.filters[0].extensions, ["xml"]);
+            ctx.input.file_dialog = Some((id, vec![path.clone(), second.clone()]));
+            ctx.frame(&mut target, &mut app);
+            assert!(app.import_feedback.contains(&format!("新增 {added} 条")));
+            assert_eq!(app.blocked_words, "已有\n考古\nr=^ABC$");
+            assert_eq!(app.danmaku["blockedWords"], json!([]));
+        }
+        click(&mut ctx, &mut target, &mut app, "应用");
+        flush(&mut app);
+        assert_eq!(crate::danmaku::settings(&root)["blockedWords"], json!(["已有", "考古", "r=^ABC$"]));
+        drop(app);
+        fs_cleanup(&root);
+    }
+    #[test]
+    fn blocked_words_dialog_applies_and_cancels_edits() {
+        let root = std::env::temp_dir().join(format!("rife-words-ui-{}", uuid::Uuid::new_v4()));
+        let c = Arc::new(Controller::open(root.clone()).unwrap());
+        let mut app = Desktop::new(c, 10000);
+        let mut ctx = Context::new(d::theme());
+        let mut target = Offscreen::with_fonts(1240., 1200., 1., &d::fonts()).unwrap();
+        for _ in 0..4 {
+            ctx.frame(&mut target, &mut app);
+        }
+        click(&mut ctx, &mut target, &mut app, "屏蔽词");
+        ctx.frame(&mut target, &mut app);
+        click(&mut ctx, &mut target, &mut app, "屏蔽词列表");
+        ctx.input.text = " 剧透 \n广告\n剧透".into();
+        ctx.frame(&mut target, &mut app);
+        click(&mut ctx, &mut target, &mut app, "应用");
+        flush(&mut app);
+        assert_eq!(crate::danmaku::settings(&root)["blockedWords"], json!(["剧透", "广告"]));
+        ctx.frame(&mut target, &mut app);
+        click(&mut ctx, &mut target, &mut app, "屏蔽词");
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.blocked_words, "剧透\n广告");
+        click(&mut ctx, &mut target, &mut app, "清空");
+        assert!(app.blocked_words.is_empty());
+        click(&mut ctx, &mut target, &mut app, "取消");
+        flush(&mut app);
+        assert_eq!(crate::danmaku::settings(&root)["blockedWords"], json!(["剧透", "广告"]));
         drop(app);
         fs_cleanup(&root);
     }
