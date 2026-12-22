@@ -318,7 +318,7 @@ impl Drop for OwnedChild {
     }
 }
 mod subtitles;
-pub use subtitles::SubtitleJob;
+pub use subtitles::{SubtitleJob, rolling_name};
 pub const CUE_FILES: [&str; 7] = [
     "cues-0.mks", "cues-1.mks", "cues-2.mks", "cues-3.mks",
     "cues-4.mks", "cues-5.mks", "cues-6.mks",

@@ -351,6 +351,7 @@ async fn media(
         ]
         .contains(&name.as_str())
         && !crate::pipeline::CUE_FILES.contains(&name.as_str())
+        && !crate::pipeline::rolling_name(&name)
     {
         return missing();
     }

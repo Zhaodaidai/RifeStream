@@ -785,8 +785,11 @@ pub fn refresh_tracks(root: &Path, snapshot: &Value) -> Result<()> {
             }
         }
     } else if tracks["subtitle_state"] != "ready" {
-        for name in ["extended.mks", "preview.mks"]
-            .into_iter()
+        let ahead = read_json(&dir.join("ahead.json"));
+        let rolling = ahead.as_ref().and_then(Value::as_str).filter(|s| pipeline::rolling_name(s));
+        for name in ["extended.mks"].into_iter()
+            .chain(rolling)
+            .chain(["preview.mks"])
             .chain(pipeline::CUE_FILES.into_iter().rev())
         {
             if dir.join(name).is_file() {
@@ -816,9 +819,13 @@ mod tests {
             ("cues-2.mks", "cues-2.mks"),
             ("preview.mks", "preview.mks"),
             ("cues-3.mks", "preview.mks"),
+            ("ahead-00000001.mks", "ahead-00000001.mks"),
+            ("ahead-00000002.mks", "ahead-00000002.mks"),
             ("extended.mks", "extended.mks"),
+            ("ahead-00000003.mks", "extended.mks"),
         ] {
             fs::write(dir.join(file), b"published").unwrap();
+            if pipeline::rolling_name(file) { atomic_json(&dir.join("ahead.json"), &file).unwrap(); }
             refresh_tracks(&root, &state).unwrap();
             let tracks = read_json(&dir.join("tracks.json")).unwrap();
             assert_eq!(tracks["subtitle_url"], format!("/mobile-ts/testsession/{expected}"));
