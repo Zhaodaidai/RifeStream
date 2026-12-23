@@ -23,6 +23,11 @@ pub fn command(exe: impl AsRef<std::ffi::OsStr>) -> Command {
     }
     c
 }
+fn subtitle_cache_path(root: &Path, video: &str, headers: &[String]) -> Result<PathBuf> {
+    let key = Sha256::digest(serde_json::to_vec(&json!([video, headers]))?);
+    Ok(root.join("var/mobile-subtitles").join(format!("{key:x}.mks")))
+}
+
 pub fn subtitle_valid(root: &Path, path: &Path) -> bool {
     if !path.metadata().is_ok_and(|m| m.len() > 0) {
         return false;
@@ -318,7 +323,7 @@ impl Drop for OwnedChild {
     }
 }
 mod subtitles;
-pub use subtitles::{SubtitleJob, rolling_name};
+pub use subtitles::{NextCues, SubtitleJob, rolling_name};
 pub const CUE_FILES: [&str; 7] = [
     "cues-0.mks", "cues-1.mks", "cues-2.mks", "cues-3.mks",
     "cues-4.mks", "cues-5.mks", "cues-6.mks",
@@ -845,10 +850,7 @@ pub fn start(
     };
     // Launch a small subtitle window alongside video startup, before the APP connects.
     let subtitles = if mobile && media.has_subtitles {
-        let cached = root.join("var/mobile-subtitles").join(format!(
-            "{:x}.mks",
-            Sha256::digest(serde_json::to_vec(&json!([source.video, source.headers]))?)
-        ));
+        let cached = subtitle_cache_path(root, &source.video, &source.headers)?;
         SubtitleJob::begin(root, &directory, media, start, cached, pending, source)
     } else {
         None

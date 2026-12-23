@@ -131,6 +131,93 @@ fn rolling_subtitles_bridge_both_old_limits() {
     assert!(!rolling_name("ahead-00000007.tmp.mks"));
 }
 
+// One short, session-owned prefetch. Never publish partial data as a full cache.
+pub struct NextCues {
+    pub source: String,
+    pub start: f64,
+    file: PathBuf,
+    child: Option<OwnedChild>,
+    launched: Instant,
+    until: Option<f64>,
+}
+impl Drop for NextCues {
+    fn drop(&mut self) {
+        self.child = None;
+        let _ = fs::remove_file(&self.file);
+    }
+}
+impl NextCues {
+    pub fn launch(root: &Path, source: &str, start: f64) -> Self {
+        let file = root
+            .join("var")
+            .join(format!("next-{}.mks", uuid::Uuid::new_v4()));
+        let cached = super::subtitle_cache_path(root, source, &[]).is_ok_and(|p| p.is_file());
+        let child = (!cached)
+            .then(|| {
+                command(root.join("runtime/mpv-native/ffmpeg.exe"))
+                    .args([
+                        "-nostdin",
+                        "-v",
+                        "error",
+                        "-xerror",
+                        "-copyts",
+                        "-rw_timeout",
+                        "8000000",
+                        "-ss",
+                    ])
+                    .arg(format!("{:.3}", (start - 2.0).max(0.0)))
+                    .args([
+                        "-t", "32", "-i", source, "-map", "0:s", "-c", "copy", "-fs", "4194304",
+                        "-f", "matroska",
+                    ])
+                    .arg(&file)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .ok()
+                    .map(OwnedChild)
+            })
+            .flatten();
+        Self {
+            source: source.to_owned(),
+            start,
+            file,
+            child,
+            launched: Instant::now(),
+            until: None,
+        }
+    }
+    pub fn poll(&mut self, root: &Path, blocked: bool) {
+        let Some(child) = self.child.as_mut() else {
+            return;
+        };
+        if let Ok(Some(status)) = child.try_wait() {
+            if status.success() && self.file.metadata().is_ok_and(|m| m.len() < 4194304) {
+                self.until = coverage(root, &self.file).filter(|&end| end > self.start);
+            }
+            self.child = None;
+        } else if blocked || self.launched.elapsed().as_secs() >= 30 {
+            self.child = None;
+        }
+    }
+    pub fn seed(mut self, root: &Path, job: &mut SubtitleJob, dir: &Path) {
+        self.poll(root, true);
+        if self.source != job.source.video
+            || self.start != job.start
+            || !job.source.headers.is_empty()
+            || job.source.http_proxy.is_some()
+        {
+            return;
+        }
+        if let Some(end) = self.until
+            && fs::rename(&self.file, dir.join(super::CUE_FILES[0])).is_ok()
+        {
+            job.snapshot_index = 1;
+            job.snapshot_until = end;
+        }
+    }
+}
+
 // Only the complete scan can survive a seek. Windows belong to one session.
 pub struct SubtitleJob {
     cache: PathBuf,

@@ -52,6 +52,7 @@ struct NextPreload {
     active: Option<crate::sources::Preloaded>,
     relay: Option<crate::track_window::Lease>,
     mkv: Option<crate::track_window::MkvRelay>,
+    cues: Option<pipeline::NextCues>,
     hits: u64,
 }
 struct PreloadJob {
@@ -508,8 +509,47 @@ impl Controller {
             item.http_proxy.clone(),
         )
     }
+    fn poll_next_cues(&self, snapshot: &Value) {
+        let position = snapshot["position"].as_f64().unwrap_or_default();
+        let duration = snapshot["duration"].as_f64().unwrap_or_default();
+        let blocked = snapshot["phase"] != "ready" || snapshot["paused"] == true;
+        let candidate = {
+            let state = self.state.lock().unwrap();
+            state.playlist.items.iter()
+                .position(|i| Some(&i.id) == state.playlist.current_id.as_ref())
+                .and_then(|i| state.playlist.items.get(i + 1))
+                .filter(|item| state.active_output == "mobile" && item.headers.is_empty()
+                    && item.http_proxy.is_none() && item.audio_input.is_none())
+                .map(|item| (item.clone(), state.playlist.settings.clone()))
+        };
+        let mut pre = self.preload.lock().unwrap();
+        let Some((next, settings)) = candidate else {
+            pre.cues = None;
+            return;
+        };
+        if let Some(job) = pre.cues.as_mut() {
+            if job.source == next.source {
+                job.poll(&self.root, blocked);
+                return;
+            }
+            pre.cues = None;
+        }
+        drop(pre);
+        if !preload_due(position, duration, blocked, false)
+            || position < snapshot["start"].as_f64().unwrap_or(0.) + 5.0
+            || !url::Url::parse(&next.source).is_ok_and(|u| {
+                matches!(u.scheme(), "http" | "https") && u.path().to_ascii_lowercase().ends_with(".mkv")
+            })
+        {
+            return;
+        }
+        let start = self.item_start(&next, &settings, None);
+        let job = pipeline::NextCues::launch(&self.root, &next.source, start);
+        self.preload.lock().unwrap().cues = Some(job);
+    }
     fn poll_next_preload(self: &Arc<Self>) {
         let snapshot = self.snapshot();
+        self.poll_next_cues(&snapshot);
         let (owner, item, blocked, bili) = {
             let state = self.state.lock().unwrap();
             let candidate = state
@@ -706,6 +746,12 @@ impl Controller {
             let _ = writeln!(f,"{trace}");
         }
         let keep_active = cached.is_some();
+        let cues = if keep_active {
+            self.preload.lock().unwrap().cues = None;
+            None
+        } else {
+            self.preload.lock().unwrap().cues.take().filter(|c| settings.output == "mobile" && c.source == item.source && c.start == start)
+        };
         let mut prepared = if keep_active {
             None
         } else {
@@ -781,7 +827,10 @@ impl Controller {
                 pending = old.subtitles.take();
                 old.stop();
             }
-            let process = pipeline::start(&self.root, &item, &settings, &input, &session, start, pending, &media)?;
+            let mut process = pipeline::start(&self.root, &item, &settings, &input, &session, start, pending, &media)?;
+            if let (Some(cues), Some(job)) = (cues, process.subtitles.as_mut()) {
+                cues.seed(&self.root, job, &process.directory);
+            }
             Ok((media, Some(process)))
         })();
         match result {
@@ -885,6 +934,7 @@ impl Controller {
             preload.active = None;
             preload.relay = None;
             preload.mkv = None;
+            preload.cues = None;
         }
         self.danmaku_generation.fetch_add(1, Ordering::Relaxed);
         if let Some(mut p) = self.running.lock().unwrap().take() {
@@ -941,6 +991,7 @@ impl Controller {
             preload.active = None;
             preload.relay = None;
             preload.mkv = None;
+            preload.cues = None;
         }
         Ok(())
     }
@@ -1188,6 +1239,7 @@ impl Controller {
             preload.clear_job();
             preload.relay = None;
             preload.mkv = None;
+            preload.cues = None;
             // Release the closed player while retaining its last confirmed clock.
             s.session = None;
         }

@@ -173,12 +173,77 @@ fn bounds(range: &str, size: u64) -> Option<(u64, u64)> {
     (start < end).then_some((start, end))
 }
 
+// Aligned blocks share one in-flight read between MPV, audio and subtitles.
+// Cancellation leaves the cell empty so another reader can take over.
+const BLOCK: u64 = 512 * 1024;
+const BLOCKS: usize = 96;
+type Slot = Arc<tokio::sync::OnceCell<Bytes>>;
+#[derive(Default)]
+struct SharedBlocks(std::sync::Mutex<std::collections::VecDeque<(u64, Slot)>>);
+impl SharedBlocks {
+    fn slot(&self, base: u64) -> Slot {
+        let mut slots = self.0.lock().unwrap();
+        let cell = if let Some(i) = slots.iter().position(|(key, _)| *key == base) {
+            slots.remove(i).unwrap().1
+        } else {
+            if slots.len() == BLOCKS {
+                slots.pop_front();
+            }
+            Slot::default()
+        };
+        slots.push_back((base, cell.clone()));
+        cell
+    }
+    async fn read(
+        &self,
+        track: &Track,
+        client: &Client,
+        first: u64,
+        pos: u64,
+        end: u64,
+    ) -> Result<Bytes> {
+        let base = first + (pos - first) / BLOCK * BLOCK;
+        let limit = base.saturating_add(BLOCK).min(track.offset);
+        let slot = self.slot(base);
+        let data = slot
+            .get_or_try_init(|| async {
+                let (response, _) = fetch(client, &track.url, base, limit, Some(track)).await?;
+                let bytes = response.bytes().await?;
+                ensure!(bytes.len() as u64 == limit - base, "short MKV block");
+                Ok::<_, anyhow::Error>(bytes)
+            })
+            .await?;
+        Ok(data.slice((pos - base) as usize..(end.min(limit) - base) as usize))
+    }
+}
+
+#[tokio::test]
+async fn shared_blocks_coalesce_and_evict() {
+    let cache = SharedBlocks::default();
+    let a = cache.slot(0);
+    let b = cache.slot(0);
+    let calls = std::sync::atomic::AtomicUsize::new(0);
+    let read = || async {
+        calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        tokio::task::yield_now().await;
+        Bytes::from_static(b"same")
+    };
+    let (x, y) = tokio::join!(a.get_or_init(read), b.get_or_init(read));
+    assert_eq!(x, y);
+    assert_eq!(calls.into_inner(), 1);
+    for i in 1..=BLOCKS {
+        cache.slot(i as u64 * BLOCK);
+    }
+    assert!(!cache.slot(0).initialized());
+    assert_eq!(cache.0.lock().unwrap().len(), BLOCKS);
+}
+
 fn serve(
     track: Arc<Track>,
     client: Client,
     headers: HeaderMap,
     mime: &'static str,
-    mkv: Option<(u64, Bytes)>,
+    mkv: Option<(u64, Bytes, Arc<SharedBlocks>)>,
 ) -> Result<Response, StatusCode> {
     let size = track.size;
     let mut response = Response::builder()
@@ -200,7 +265,7 @@ fn serve(
     let stream = async_stream::stream! {
         let mut pos = start;
         while pos < end {
-            if let Some((offset, first)) = &mkv {
+            if let Some((offset, first, blocks)) = &mkv {
                 if pos >= track.head.len() as u64 && pos < *offset {
                     static ZERO: [u8; 65536] = [0; 65536];
                     let n = (end.min(*offset) - pos).min(ZERO.len() as u64);
@@ -214,6 +279,28 @@ fn serve(
                     pos = stop;
                     yield Ok(bytes);
                     continue;
+                }
+                let origin = *offset + first.len() as u64;
+                if pos >= origin && pos < track.offset {
+                    // A failed range falls through to the original streaming request.
+                    // Overlap the next request with this one. The cell deduplicates
+                    // read-ahead across readers, including the foreground request.
+                    let next = origin + ((pos-origin)/BLOCK+1)*BLOCK;
+                    if next < end.min(track.offset) {
+                        let cell = blocks.slot(next);
+                        if !cell.initialized() && Arc::strong_count(&cell)==2 {
+                            let (cache,src,http)=(blocks.clone(),track.clone(),client.clone());
+                            tokio::spawn(async move {
+                                let _ = cache.read(&src,&http,origin,next,end).await;
+                                drop(cell);
+                            });
+                        }
+                    }
+                    if let Ok(bytes) = blocks.read(&track,&client,origin,pos,end).await {
+                        pos += bytes.len() as u64;
+                        yield Ok(bytes);
+                        continue;
+                    }
                 }
             }
             match track.piece(pos,end) {
@@ -476,6 +563,7 @@ impl MkvRelay {
         let addr = listener.local_addr().ok()?;
         let path = format!("/{}.mkv", uuid::Uuid::new_v4().simple());
         let t = Arc::new(t);
+        let blocks = Arc::new(SharedBlocks::default());
         let app = Router::new().route(
             &path,
             get(move |headers: HeaderMap| {
@@ -484,7 +572,7 @@ impl MkvRelay {
                     client.clone(),
                     headers,
                     "video/x-matroska",
-                    Some((end, first.clone())),
+                    Some((end, first.clone(), blocks.clone())),
                 );
                 async move { r }
             }),
