@@ -37,7 +37,7 @@ data class RifeState(
 ) {
   val timeline = RifeTimeline(start, duration, tracks?.timestampBase ?: 1.4)
 }
-data class RifeTracks(val revision: String, val subtitle: String?, val danmaku: String?, val timestampBase: Double, val delay: Double, val nativeDanmaku: String? = null)
+data class RifeTracks(val revision: String, val subtitle: String?, val danmaku: String?, val timestampBase: Double, val nativeDanmaku: String? = null)
 
 sealed interface FollowAction {
   data class Load(val url: String) : FollowAction

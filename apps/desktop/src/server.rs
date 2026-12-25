@@ -350,8 +350,8 @@ async fn media(
             "danmaku-data.json",
         ]
         .contains(&name.as_str())
-        && !crate::pipeline::CUE_FILES.contains(&name.as_str())
-        && !crate::pipeline::rolling_name(&name)
+            && !crate::pipeline::CUE_FILES.contains(&name.as_str())
+            && !crate::pipeline::rolling_name(&name)
     {
         return missing();
     }
@@ -767,7 +767,7 @@ mod native_danmaku_tests {
         let id = "d".repeat(32);
         let dir = root.join("var/mobile-ts").join(&id);
         std::fs::create_dir_all(&dir).unwrap();
-        let payload = json!({"settings":{"opacity":60},"entries":[{"time":1.25,"text":"中文弹幕","mode":5,"color":16711680}]});
+        let payload = json!({"settings":{},"entries":[{"time":1.25,"text":"中文弹幕","mode":5,"color":16711680}]});
         crate::model::atomic_json(&dir.join("danmaku-data.json"), &payload).unwrap();
         let c = Arc::new(Controller::open(root.clone()).unwrap());
         {

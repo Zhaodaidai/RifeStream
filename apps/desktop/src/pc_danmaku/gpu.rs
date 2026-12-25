@@ -1,4 +1,4 @@
-//! Cached glyphs translated continuously on a vsynced, waitable composition swap chain.
+//! Cached vector text commands rasterized at final physical-pixel coordinates.
 use super::{Entry, Scene, Viewport};
 use anyhow::{Result, ensure};
 use std::{
@@ -20,21 +20,46 @@ use windows::{
     core::{Interface, w},
 };
 use windows_numerics::Vector2;
-const MAX_CACHE_BYTES: usize = 64 * 1024 * 1024;
-const MAX_CACHE_ENTRIES: usize = 1024;
-const MAX_LAYOUTS: usize = 2048;
+const MAX_LAYOUTS: usize = 1024;
 struct TextLayout {
-    layout: IDWriteTextLayout,
+    commands: ID2D1CommandList,
     width: f32,
-    height: f32,
     touched: u64,
 }
-struct Label {
-    bitmap: ID2D1Bitmap1,
-    width: f32,
-    height: f32,
-    bytes: usize,
-    touched: u64,
+// Only source time changes between display ticks. Geometry and COM references
+// are prepared when membership, viewport, font or settings actually change.
+#[derive(Clone, Copy, Debug)]
+struct Motion {
+    origin: f32,
+    start: f64,
+    velocity: f64,
+    y: f32,
+}
+impl Motion {
+    fn new(e: &Entry, width: f32, viewport: Viewport) -> Self {
+        Self {
+            origin: viewport.x
+                + if e.mode == 1 {
+                    viewport.width
+                } else {
+                    (viewport.width - width) / 2.
+                },
+            start: e.time,
+            velocity: if e.mode == 1 {
+                f64::from(viewport.width + width) / (e.end - e.time)
+            } else {
+                0.
+            },
+            y: viewport.y + e.y * (viewport.height / 720.),
+        }
+    }
+    fn x(self, source_time: f64) -> f32 {
+        self.origin - ((source_time - self.start) * self.velocity) as f32
+    }
+}
+struct PreparedLabel {
+    commands: ID2D1CommandList,
+    motion: Motion,
 }
 pub struct Renderer {
     device: ID3D11Device,
@@ -43,19 +68,14 @@ pub struct Renderer {
     write: IDWriteFactory,
     swap: IDXGISwapChain1,
     target: Option<ID2D1Bitmap1>,
-    _composition: IDCompositionDevice,
     _root: IDCompositionVisual,
     _target: IDCompositionTarget,
-    cache: HashMap<usize, Label>,
     layouts: HashMap<usize, TextLayout>,
     visible: HashSet<usize>,
-    outline: ID2D1SolidColorBrush,
-    fill: ID2D1SolidColorBrush,
     format: Option<IDWriteTextFormat>,
-    placements: Vec<(usize, f32, f32)>,
+    prepared: Vec<PreparedLabel>,
     font_key: u32,
     frame_ready: HANDLE,
-    cache_bytes: usize,
     tick: u64,
     size: (u32, u32),
 }
@@ -114,24 +134,16 @@ impl Renderer {
             context.SetUnitMode(D2D1_UNIT_MODE_PIXELS);
             context.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             let write: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-            let outline = context.CreateSolidColorBrush(
-                &D2D1_COLOR_F {
-                    r: 0.,
-                    g: 0.,
-                    b: 0.,
-                    a: 1.,
-                },
-                None,
+            // Transparent video overlays cannot use RGB ClearType safely.
+            // Natural symmetric grayscale is rasterized once at the final position.
+            let params = write.CreateCustomRenderingParams(
+                1.8,
+                1.0,
+                0.0,
+                DWRITE_PIXEL_GEOMETRY_FLAT,
+                DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC,
             )?;
-            let fill = context.CreateSolidColorBrush(
-                &D2D1_COLOR_F {
-                    r: 1.,
-                    g: 1.,
-                    b: 1.,
-                    a: 1.,
-                },
-                None,
-            )?;
+            context.SetTextRenderingParams(&params);
             let composition: IDCompositionDevice = DCompositionCreateDevice(&dxgi)?;
             let target = composition.CreateTargetForHwnd(hwnd, true)?;
             let visual = composition.CreateVisual()?;
@@ -145,19 +157,14 @@ impl Renderer {
                 write,
                 swap,
                 target: None,
-                _composition: composition,
                 _root: visual,
                 _target: target,
-                cache: HashMap::new(),
                 layouts: HashMap::new(),
                 visible: HashSet::new(),
-                outline,
-                fill,
                 format: None,
-                placements: Vec::new(),
+                prepared: Vec::new(),
                 font_key: 0,
                 frame_ready,
-                cache_bytes: 0,
                 tick: 0,
                 size: (1, 1),
             };
@@ -210,9 +217,8 @@ impl Renderer {
         Ok(())
     }
     pub fn invalidate_cache(&mut self) {
-        self.cache.clear();
+        self.prepared.clear();
         self.layouts.clear();
-        self.cache_bytes = 0;
         self.format = None;
         self.font_key = 0;
     }
@@ -241,7 +247,7 @@ impl Renderer {
                     let format = self.write.CreateTextFormat(
                         w!("Microsoft YaHei"),
                         None,
-                        DWRITE_FONT_WEIGHT_NORMAL,
+                        DWRITE_FONT_WEIGHT_SEMI_BOLD,
                         DWRITE_FONT_STYLE_NORMAL,
                         DWRITE_FONT_STRETCH_NORMAL,
                         font,
@@ -260,141 +266,80 @@ impl Renderer {
             self.layouts.insert(
                 index,
                 TextLayout {
-                    layout,
+                    commands: self.text_commands(&layout, entry.color)?,
                     width: (metrics.widthIncludingTrailingWhitespace.ceil() + 6.).clamp(1., 16384.),
-                    height: (metrics.height.ceil() + 6.).max(1.),
                     touched: self.tick,
                 },
             );
         }
         Ok(())
     }
-    unsafe fn paint_text(
-        &self,
-        layout: &IDWriteTextLayout,
-        color: u32,
-        x: f32,
-        y: f32,
-        opacity: f32,
-    ) {
+    // Cache shaped vector glyph commands, never a pre-antialiased text bitmap.
+    // Immutable brushes are retained by the command list, not changed per frame.
+    fn text_commands(&self, layout: &IDWriteTextLayout, color: u32) -> Result<ID2D1CommandList> {
         unsafe {
-            self.outline.SetOpacity(opacity);
-            self.fill.SetOpacity(opacity);
-            self.fill.SetColor(&D2D1_COLOR_F {
-                r: ((color >> 16) & 255) as f32 / 255.,
-                g: ((color >> 8) & 255) as f32 / 255.,
-                b: (color & 255) as f32 / 255.,
-                a: 1.,
-            });
-            for (dx, dy) in [(2., 3.), (4., 3.), (3., 2.), (3., 4.)] {
+            let commands = self.context.CreateCommandList()?;
+            let outline = self.context.CreateSolidColorBrush(
+                &D2D1_COLOR_F {
+                    r: 0.,
+                    g: 0.,
+                    b: 0.,
+                    a: 1.,
+                },
+                None,
+            )?;
+            let fill = self.context.CreateSolidColorBrush(
+                &D2D1_COLOR_F {
+                    r: ((color >> 16) & 255) as f32 / 255.,
+                    g: ((color >> 8) & 255) as f32 / 255.,
+                    b: (color & 255) as f32 / 255.,
+                    a: 1.,
+                },
+                None,
+            )?;
+            self.context.SetTarget(&commands);
+            self.context.BeginDraw();
+            for (x, y) in [(2., 3.), (4., 3.), (3., 2.), (3., 4.)] {
                 self.context.DrawTextLayout(
-                    Vector2 {
-                        X: x + dx,
-                        Y: y + dy,
-                    },
+                    Vector2 { X: x, Y: y },
                     layout,
-                    &self.outline,
+                    &outline,
                     D2D1_DRAW_TEXT_OPTIONS_NO_SNAP,
                 );
             }
             self.context.DrawTextLayout(
-                Vector2 {
-                    X: x + 3.,
-                    Y: y + 3.,
-                },
+                Vector2 { X: 3., Y: 3. },
                 layout,
-                &self.fill,
+                &fill,
                 D2D1_DRAW_TEXT_OPTIONS_NO_SNAP,
             );
-        }
-    }
-    fn bitmap(&mut self, index: usize, color: u32) -> Result<()> {
-        let key = index;
-        if let Some(label) = self.cache.get_mut(&key) {
-            label.touched = self.tick;
-            return Ok(());
-        }
-        let Some(text) = self.layouts.get(&index) else {
-            return Ok(());
-        };
-        let (layout, width, height) = (text.layout.clone(), text.width, text.height);
-        let bytes = width as usize * height as usize * 4;
-        ensure!(
-            bytes <= MAX_CACHE_BYTES,
-            "Danmaku label exceeds GPU cache budget"
-        );
-        while self.cache.len() >= MAX_CACHE_ENTRIES || self.cache_bytes + bytes > MAX_CACHE_BYTES {
-            // Never evict a visible comment just to rebuild it on the following display tick.
-            let victim = self
-                .cache
-                .iter()
-                .filter(|(i, _)| !self.visible.contains(i))
-                .min_by_key(|(_, v)| v.touched)
-                .map(|(k, _)| *k);
-            let victim = victim
-                .ok_or_else(|| anyhow::anyhow!("Visible danmaku exceeds GPU cache budget"))?;
-            self.cache_bytes -= self.cache.remove(&victim).unwrap().bytes;
-        }
-        unsafe {
-            let bitmap = self.context.CreateBitmap(
-                D2D_SIZE_U {
-                    width: width as u32,
-                    height: height as u32,
-                },
-                None,
-                0,
-                &D2D1_BITMAP_PROPERTIES1 {
-                    pixelFormat: D2D1_PIXEL_FORMAT {
-                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-                    },
-                    dpiX: 96.,
-                    dpiY: 96.,
-                    bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
-                    ..Default::default()
-                },
-            )?;
-            self.context.SetTarget(&bitmap);
-            self.context.BeginDraw();
-            self.context.Clear(Some(&D2D1_COLOR_F::default()));
-            self.paint_text(&layout, color, 0., 0., 1.);
-            self.context.EndDraw(None, None)?;
+            let result = self.context.EndDraw(None, None);
             self.context.SetTarget(self.target.as_ref().unwrap());
-            self.cache_bytes += bytes;
-            self.cache.insert(
-                key,
-                Label {
-                    bitmap,
-                    width,
-                    height,
-                    bytes,
-                    touched: self.tick,
-                },
-            );
+            result?;
+            commands.Close()?;
+            Ok(commands)
         }
-        Ok(())
     }
-    fn position(e: &Entry, width: f32, scene: &Scene, time: f64, viewport: Viewport) -> (f32, f32) {
-        let scale = viewport.height / 720.;
-        let x = if e.mode == 1 {
-            let fraction = ((time - scene.settings.delay - e.time) / (e.end - e.time)) as f32;
-            viewport.width - fraction * (viewport.width + width)
-        } else {
-            (viewport.width - width) / 2.
-        };
-        let y = if e.mode == 4 {
-            viewport.height - (720. - e.y) * scale
-        } else {
-            e.y * scale
-        };
-        (viewport.x + x, viewport.y + y)
-    }
-    // Rebuild the working set at membership/size changes, not at display rate.
-    fn prepare_layouts(&mut self, scene: &Scene, indices: &[usize], font: f32) -> Result<()> {
+    // No hash lookup, text shaping, layout division or COM cloning in
+    // the steady display loop; all of these belong to working-set changes.
+    fn prepare_labels(
+        &mut self,
+        scene: &Scene,
+        indices: &[usize],
+        font: f32,
+        viewport: Viewport,
+    ) -> Result<()> {
+        self.prepared.clear();
         self.visible.clear();
         self.visible.extend(indices.iter().copied());
         for &i in indices {
             self.layout(i, &scene.entries[i], font)?;
+            if let Some(label) = self.layouts.get(&i) {
+                self.prepared.push(PreparedLabel {
+                    commands: label.commands.clone(),
+                    motion: Motion::new(&scene.entries[i], label.width, viewport),
+                });
+            }
         }
         Ok(())
     }
@@ -416,17 +361,9 @@ impl Renderer {
         }
         self.tick += 1;
         if refresh_layouts || font_changed {
-            self.prepare_layouts(scene, indices, font)?;
+            self.prepare_labels(scene, indices, font, viewport)?;
         }
-        self.placements.clear();
-        for &i in indices {
-            if let Some(layout) = self.layouts.get(&i) {
-                let (x, y) = Self::position(&scene.entries[i], layout.width, scene, time, viewport);
-                self.placements.push((i, x, y));
-                self.bitmap(i, scene.entries[i].color)?;
-            }
-        }
-        let opacity = (scene.settings.opacity / 100.).clamp(0., 1.);
+        let source_time = time;
         unsafe {
             self.context.BeginDraw();
             self.context.Clear(Some(&D2D1_COLOR_F::default()));
@@ -439,23 +376,16 @@ impl Renderer {
                 },
                 D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
             );
-            for &(i, x, y) in &self.placements {
-                if let Some(label) = self.cache.get(&i) {
-                    // Continuous translation: no pixel rounding, phase switching or nearest filtering.
-                    self.context.DrawBitmap(
-                        &label.bitmap,
-                        Some(&D2D_RECT_F {
-                            left: x,
-                            top: y,
-                            right: x + label.width,
-                            bottom: y + label.height,
-                        }),
-                        opacity,
-                        D2D1_INTERPOLATION_MODE_LINEAR,
-                        None,
-                        None,
-                    );
-                }
+            for label in &self.prepared {
+                let x = label.motion.x(source_time);
+                let y = label.motion.y;
+                self.context.DrawImage(
+                    &label.commands,
+                    Some(&Vector2 { X: x, Y: y }),
+                    None,
+                    D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                    D2D1_COMPOSITE_MODE_SOURCE_OVER,
+                );
             }
             self.context.PopAxisAlignedClip();
             self.context.EndDraw(None, None)?;
@@ -517,8 +447,40 @@ impl Drop for Renderer {
 mod tests {
     use super::*;
     #[test]
+    fn prepared_motion_matches_reference_with_letterbox_and_fixed_modes() {
+        for mode in [1, 4, 5] {
+            let entry = Entry {
+                time: 3600.,
+                end: 3608.,
+                text: String::new(),
+                mode,
+                color: 0,
+                width: 213.25,
+                y: 611.5,
+            };
+            let viewport = Viewport {
+                x: 37.5,
+                y: 131.25,
+                width: 2731.5,
+                height: 1535.25,
+            };
+            let motion = Motion::new(&entry, entry.width, viewport);
+            for i in 0..2400 {
+                let time = 3600. + i as f64 / 300.;
+                let x = if mode == 1 {
+                    viewport.width
+                        - ((time - entry.time) / (entry.end - entry.time)) as f32
+                            * (viewport.width + entry.width)
+                } else {
+                    (viewport.width - entry.width) / 2.
+                } + viewport.x;
+                assert!((motion.x(time) - x).abs() < 0.001);
+                assert!((motion.y - (viewport.y + entry.y * viewport.height / 720.)).abs() < 0.001);
+            }
+        }
+    }
+    #[test]
     fn continuous_positions_have_uniform_velocity_at_all_refresh_rates() {
-        let scene = Scene::default();
         let e = Entry {
             time: 1.,
             end: 9.,
@@ -536,9 +498,10 @@ mod tests {
         };
         for hz in [60, 120, 144, 165, 240, 360] {
             let step = (viewport.width + 72.) / 8. / hz as f32;
-            let mut last = Renderer::position(&e, 72., &scene, 1., viewport).0;
+            let motion = Motion::new(&e, 72., viewport);
+            let mut last = motion.x(1.);
             for i in 1..hz * 8 {
-                let x = Renderer::position(&e, 72., &scene, 1. + i as f64 / hz as f64, viewport).0;
+                let x = motion.x(1. + i as f64 / hz as f64);
                 assert!((last - x - step).abs() < 0.0005, "{hz} Hz: {}", last - x);
                 last = x;
             }

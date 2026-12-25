@@ -26,9 +26,15 @@ class RifeDanmakuTest {
     assertEquals(4, data.items[1].mode)
     assertEquals(4000L, data.config.rollingDurationMs)
     assertEquals(2000L, data.config.durationMs)
-    assertEquals(.6f, data.config.alpha, .001f)
+    assertEquals(1f, data.config.alpha, .001f)
     assertEquals(.25f, data.config.screenPart, .001f)
     assertEquals(1.5f, data.config.textSizeScale, .001f)
+  }
+  @Test fun screenAreaPreservesAllFiveServerPresets() {
+    for (area in listOf(10, 25, 50, 75, 100)) {
+      val payload = JSONObject().put("settings", JSONObject().put("area", area)).put("entries", org.json.JSONArray())
+      assertEquals(area / 100f, RifeDanmaku.prepare(payload).config.screenPart, .001f)
+    }
   }
   @Test fun durationUsesSharedServerTiming() {
     val data = RifeDanmaku.prepare(JSONObject("""{"settings":{"speed":1},"timing":{"rolling_ms":12000,"fixed_ms":6000},"entries":[]}"""))

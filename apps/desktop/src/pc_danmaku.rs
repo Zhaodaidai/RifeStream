@@ -14,7 +14,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicIsize, Ordering},
+        atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -30,6 +30,8 @@ use windows::{
 
 static OVERLAY: AtomicIsize = AtomicIsize::new(0);
 static OWNER: AtomicIsize = AtomicIsize::new(0);
+static WAKE_PENDING: AtomicBool = AtomicBool::new(false);
+static WAKE_COUNT: AtomicU64 = AtomicU64::new(0);
 const WAKE: u32 = WM_APP + 91;
 
 #[derive(Clone, Debug, Deserialize)]
@@ -46,18 +48,16 @@ pub struct Entry {
 #[serde(default)]
 pub struct Settings {
     pub enabled: bool,
-    pub opacity: f32,
     #[serde(rename = "fontSize")]
     pub font_size: f32,
-    pub delay: f64,
+    pub area: u32,
 }
 impl Default for Settings {
     fn default() -> Self {
         Self {
             enabled: true,
-            opacity: 100.,
             font_size: 24.,
-            delay: 0.,
+            area: 50,
         }
     }
 }
@@ -94,7 +94,6 @@ impl Scene {
         if !self.settings.enabled {
             return;
         }
-        let time = time - self.settings.delay;
         let start = self.entries.partition_point(|e| e.time < time - 80.);
         for (index, e) in self.entries.iter().enumerate().skip(start) {
             if e.time > time {
@@ -263,15 +262,23 @@ fn observe(mut file: File, shared: Arc<Mutex<Shared>>) -> Result<()> {
 }
 fn wake() {
     let h = OVERLAY.load(Ordering::Relaxed);
-    if h != 0 {
+    if h != 0 && !WAKE_PENDING.swap(true, Ordering::AcqRel) {
         unsafe {
-            let _ = PostMessageW(Some(HWND(h as _)), WAKE, WPARAM(0), LPARAM(0));
+            if PostMessageW(Some(HWND(h as _)), WAKE, WPARAM(0), LPARAM(0)).is_err() {
+                WAKE_PENDING.store(false, Ordering::Release);
+            } else {
+                WAKE_COUNT.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 }
 unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         match msg {
+            WAKE => {
+                WAKE_PENDING.store(false, Ordering::Release);
+                LRESULT(0)
+            }
             WM_PAINT => {
                 let mut paint = PAINTSTRUCT::default();
                 let _ = BeginPaint(hwnd, &mut paint);
@@ -361,11 +368,23 @@ impl Viewport {
         let sx = w as f32 / d["w"].as_f64().unwrap_or(w as f64).max(1.) as f32;
         let sy = h as f32 / d["h"].as_f64().unwrap_or(h as f64).max(1.) as f32;
         let n = |key: &str| d[key].as_f64().unwrap_or(0.).max(0.) as f32;
+        let x = n("ml") * sx;
+        let y = n("mt") * sy;
+        let width = (w as f32 - (n("ml") + n("mr")) * sx).max(1.);
+        let height = (h as f32 - (n("mt") + n("mb")) * sy).max(1.);
         Self {
-            x: n("ml") * sx,
-            y: n("mt") * sy,
-            width: (w as f32 - (n("ml") + n("mr")) * sx).max(1.),
-            height: (h as f32 - (n("mt") + n("mb")) * sy).max(1.),
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+    fn danmaku_area(self, percent: u32) -> Self {
+        let height = self.height * percent.clamp(10, 100) as f32 / 100.;
+        Self {
+            y: self.y + (self.height - height) / 2.,
+            height,
+            ..self
         }
     }
 }
@@ -596,7 +615,7 @@ fn run_inner(pid: u32, writer: &Writer, report: &std::path::Path, args: &[String
                 }
             };
             scene_enabled = scene.settings.enabled;
-            drawable = scene.settings.opacity > 0. && !scene.entries.is_empty();
+            drawable = !scene.entries.is_empty();
             // A pending scene still needs clock events to drive the retry deadline.
             shared.lock().unwrap().needs_frame_clock = drawable || scene_retry_at.is_some();
             if let Some(renderer) = &mut renderer {
@@ -614,7 +633,8 @@ fn run_inner(pid: u32, writer: &Writer, report: &std::path::Path, args: &[String
         let r = rect(owner)?;
         let width = (r.right - r.left).max(1) as u32;
         let height = (r.bottom - r.top).max(1) as u32;
-        let viewport = Viewport::from_osd(width, height, &dimensions);
+        let viewport =
+            Viewport::from_osd(width, height, &dimensions).danmaku_area(scene.settings.area);
         if r != last_rect {
             unsafe {
                 SetWindowPos(
@@ -659,6 +679,10 @@ fn run_inner(pid: u32, writer: &Writer, report: &std::path::Path, args: &[String
         let changed = active_window.update(&scene, time);
         let indices = &active_window.indices;
         let moving = shown && clock.moving() && active_window.rolling;
+        // During animation the DXGI handle already supplies the next wakeup.
+        // Still accept source timestamps, but do not post one HWND message per video frame.
+        shared.lock().unwrap().needs_frame_clock =
+            !moving && (drawable || scene_retry_at.is_some());
         if shown && (dirty || changed || moving) {
             let capture_path = capture
                 .as_deref()
@@ -710,10 +734,10 @@ fn run_inner(pid: u32, writer: &Writer, report: &std::path::Path, args: &[String
             let _ = diagnostics.try_send(json!({
                 "renderer":"dcomp-d2d", "state":"ready", "pacing":"dxgi-waitable-vsync",
                 "active":indices.len(), "moving":moving, "shown":shown, "position":time,
-                "submitted":submitted, "samples":samples, "fps":if mean > 0. {1000./mean} else {0.},
+                "submitted":submitted, "wake_messages":WAKE_COUNT.load(Ordering::Relaxed), "samples":samples, "fps":if mean > 0. {1000./mean} else {0.},
                 "interval_p50_ms":percentile(0.5), "interval_p95_ms":percentile(0.95),
                 "interval_max_ms":frame_times.last().copied().unwrap_or(0.),
-                "subpixel":"continuous-linear", "fallback":false,
+                "subpixel":"continuous-vector", "text":"directwrite-natural-symmetric-semibold", "fallback":false,
             }));
             report_at = Instant::now();
             frame_times.clear();
@@ -881,12 +905,13 @@ mod tests {
     }
     #[test]
     fn viewport_follows_video_letterbox_and_dpi() {
+        let viewport = Viewport::from_osd(
+            1920,
+            1080,
+            &json!({"w":960,"h":540,"ml":0,"mr":0,"mt":67.5,"mb":67.5}),
+        );
         assert_eq!(
-            Viewport::from_osd(
-                1920,
-                1080,
-                &json!({"w":960,"h":540,"ml":0,"mr":0,"mt":67.5,"mb":67.5})
-            ),
+            viewport,
             Viewport {
                 x: 0.,
                 y: 135.,
@@ -894,12 +919,23 @@ mod tests {
                 height: 810.
             }
         );
+        for (percent, expected_height) in
+            [(10, 81.), (25, 202.5), (50, 405.), (75, 607.5), (100, 810.)]
+        {
+            let area = viewport.danmaku_area(percent);
+            assert_eq!(area.height, expected_height);
+            assert!(
+                (area.y - (viewport.y + (viewport.height - expected_height) / 2.)).abs() < 0.001
+            );
+            assert_eq!(area.x, viewport.x);
+            assert_eq!(area.width, viewport.width);
+        }
     }
     #[test]
-    fn selection_uses_source_delay_and_seek() {
+    fn selection_uses_source_time_and_seek() {
         let s:Scene=serde_json::from_value(json!({"settings":{"delay":2},"entries":[{"time":1.,"end":9.,"text":"中文","mode":1,"color":16777215,"width":48.,"y":0.}]})).unwrap();
         let mut out = vec![];
-        s.active(2., &mut out);
+        s.active(0., &mut out);
         assert!(out.is_empty());
         s.active(4., &mut out);
         assert_eq!(out, vec![0]);

@@ -158,7 +158,7 @@ class PlayerActivity :
       FollowAction.Wait -> Unit
     }
     val tracks = state.tracks ?: return
-    val nativeKey = "${state.media}:${tracks.nativeDanmaku}:${tracks.delay}"
+    val nativeKey = "${state.media}:${tracks.nativeDanmaku}"
     if (rifeVideoLoaded && MPVLib.getPropertyString("path") == state.media && nativeKey != rifeNativeKey) {
       rifeNativeJob?.cancel()
       rifeDanmaku.clear()
@@ -169,7 +169,7 @@ class PlayerActivity :
           try {
             val payload = withContext(Dispatchers.IO) { RifeDanmaku.prepare(rifeDanmakuClient.danmaku(url)) }
             if (rifeNativeKey == nativeKey && MPVLib.getPropertyString("path") == state.media) {
-              rifeDanmaku.replace(payload, tracks.delay)
+              rifeDanmaku.replace(payload)
               val paused = MPVLib.getPropertyBoolean("pause") == true || MPVLib.getPropertyBoolean("paused-for-cache") == true
               rifeDanmaku.sync(viewModel.playbackPositionSeconds, paused)
               setRifeDisplayRate(rifeDanmaku.isReady && !paused && lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED))

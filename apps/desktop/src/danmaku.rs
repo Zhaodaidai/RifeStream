@@ -185,19 +185,14 @@ fn rolling_lane_available(
 pub fn ass(rows: &[Comment], settings: &Value) -> (String, Vec<Value>) {
     let font = settings["fontSize"].as_f64().unwrap_or(24.).clamp(12., 36.);
     let scroll_time = settings["scrollTime"].as_f64().unwrap_or(8.).clamp(4., 20.);
-    let area = settings["area"].as_f64().unwrap_or(50.).clamp(25., 100.);
-    let alpha = (255.
-        * (1.
-            - settings["opacity"]
-                .as_f64()
-                .unwrap_or(100.)
-                .clamp(10., 100.)
-                / 100.))
-        .round() as u32;
+    let area = f64::from(normalize_area(&settings["area"]));
+    let alpha = 0;
     let mut text = format!(
         "[Script Info]\nScriptType: v4.00+\nPlayResX: 1280\nPlayResY: 720\nWrapStyle: 2\nScaledBorderAndShadow: yes\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Danmaku,Microsoft YaHei,{font},&H{alpha:02X}FFFFFF,&H{alpha:02X}FFFFFF,&H{alpha:02X}000000,&HFF000000,0,0,0,0,100,100,0,0,1,1.2,0,7,0,0,0,1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
     );
-    let lanes = ((720. * area / 100.) / (font * 1.4)).floor().max(1.) as usize;
+    let area_height = 720. * area / 100.;
+    let area_top = (720. - area_height) / 2.;
+    let lanes = (area_height / (font * 1.4)).floor().max(1.) as usize;
     let mut moving = vec![(-1000f64, 0f64, 1f64); lanes];
     let mut fixed_top = vec![0f64; lanes];
     let mut fixed_bottom = vec![0f64; lanes];
@@ -259,9 +254,9 @@ pub fn ass(rows: &[Comment], settings: &Value) -> (String, Vec<Value>) {
         };
         let Some(lane) = lane else { continue };
         let y = if c.mode == 4 {
-            720. - font * 1.4 * (lane + 1) as f64
+            area_top + area_height - font * 1.4 * (lane + 1) as f64
         } else {
-            font * 1.4 * lane as f64
+            area_top + font * 1.4 * lane as f64
         };
         if c.mode == 1 {
             moving[lane] = (c.time, width, velocity);
@@ -413,14 +408,27 @@ pub fn normalize_words<'a>(lines: impl Iterator<Item = &'a str>) -> Vec<&'a str>
         .collect()
 }
 
+pub const AREA_PRESETS: [u32; 5] = [10, 25, 50, 75, 100];
+fn normalize_area(value: &Value) -> u32 {
+    let requested = value.as_f64().filter(|v| v.is_finite()).unwrap_or(50.);
+    AREA_PRESETS
+        .into_iter()
+        .min_by(|a, b| {
+            (f64::from(*a) - requested)
+                .abs()
+                .total_cmp(&(f64::from(*b) - requested).abs())
+        })
+        .unwrap_or(50)
+}
 pub fn settings(root: &Path) -> Value {
-    let mut base = json!({"enabled":true,"opacity":100,"fontSize":24,"area":50,"scrollTime":8.0,"delay":0.0,"blockedWords":[]});
+    let mut base =
+        json!({"enabled":true,"fontSize":24,"area":50,"scrollTime":8.0,"blockedWords":[]});
     if let Some(v) = read_json(&root.join("user-data/danmaku-settings.json"))
         && let Some(o) = v.as_object()
     {
         let legacy_speed = o.get("speed").and_then(Value::as_f64);
         for (k, v) in o {
-            if k != "speed" {
+            if !matches!(k.as_str(), "speed" | "opacity" | "delay") {
                 base[k] = v.clone();
             }
         }
@@ -430,12 +438,15 @@ pub fn settings(root: &Path) -> Value {
             base["scrollTime"] = json!((8. / speed.clamp(0.1, 2.)).clamp(4., 20.));
         }
     }
+    base["area"] = json!(normalize_area(&base["area"]));
     base
 }
 pub fn save_settings(root: &Path, patch: Value) -> Result<Value> {
     let mut v = settings(root);
     let mut patch = patch;
     if let Some(object) = patch.as_object_mut() {
+        object.remove("delay");
+        object.remove("opacity");
         if let Some(legacy) = object.remove("speed").and_then(|v| v.as_f64()) {
             object
                 .entry("scrollTime")
@@ -443,6 +454,14 @@ pub fn save_settings(root: &Path, patch: Value) -> Result<Value> {
         }
     }
     for (k, val) in patch.as_object().context("Settings object required")? {
+        if k == "area" {
+            let area = val.as_f64().context("Expected numeric danmaku area")?;
+            if !AREA_PRESETS.iter().any(|&preset| area == f64::from(preset)) {
+                bail!("Danmaku area must be 10, 25, 50, 75 or 100 percent");
+            }
+            v[k] = json!(area as u32);
+            continue;
+        }
         if k == "blockedWords" {
             let words: Vec<String> = serde_json::from_value(val.clone())
                 .context("blockedWords must be an array of strings")?;
@@ -457,11 +476,8 @@ pub fn save_settings(root: &Path, patch: Value) -> Result<Value> {
             }
         } else {
             let (lo, hi) = match k.as_str() {
-                "opacity" => (10., 100.),
                 "fontSize" => (12., 36.),
-                "area" => (25., 100.),
                 "scrollTime" => (4., 20.),
-                "delay" => (-120., 120.),
                 _ => bail!("Unknown danmaku setting"),
             };
             let n = val.as_f64().context("Expected number")?;
@@ -859,7 +875,7 @@ pub fn refresh_tracks(root: &Path, snapshot: &Value) -> Result<()> {
                 control["revision"]
             ))
         };
-        tracks["danmaku_delay"] = current["delay"].clone();
+        tracks.as_object_mut().unwrap().remove("danmaku_delay");
         tracks["danmaku_state"] = control["state"].clone();
     }
     let sub = dir.join("source-subtitles.mks");
@@ -1157,16 +1173,21 @@ mod tests {
             first["danmaku_data_url"],
             "/mobile-ts/testsession/danmaku-data.json?v=1"
         );
-        save_settings(&root, json!({"opacity":60,"delay":2.0})).unwrap();
+        save_settings(&root, json!({"fontSize":26})).unwrap();
         refresh_tracks(&root, &state).unwrap();
         let next = read_json(&dir.join("tracks.json")).unwrap();
         assert_eq!(
             next["danmaku_data_url"],
             "/mobile-ts/testsession/danmaku-data.json?v=2"
         );
-        assert_eq!(next["danmaku_delay"], 2.0);
+        assert!(next.get("danmaku_delay").is_none());
+        assert!(
+            read_json(&dir.join("danmaku-data.json")).unwrap()["settings"]
+                .get("delay")
+                .is_none()
+        );
         let data = read_json(&dir.join("danmaku-data.json")).unwrap();
-        assert_eq!(data["settings"]["opacity"], 60);
+        assert!(data["settings"].get("opacity").is_none());
         assert_eq!(data["entries"][0]["text"], "中文弹幕");
         refresh_tracks(&root, &state).unwrap();
         assert_eq!(next, read_json(&dir.join("tracks.json")).unwrap());
@@ -1306,13 +1327,55 @@ mod tests {
     }
 
     #[test]
+    fn area_presets_migrate_legacy_settings_and_remove_display_delay() {
+        let root = std::env::temp_dir().join(format!("rife-area-presets-{}", uuid::Uuid::new_v4()));
+        let file = root.join("user-data/danmaku-settings.json");
+        atomic_json(&file, &json!({"area":63.0,"delay":12.5,"opacity":30})).unwrap();
+        let migrated = settings(&root);
+        assert_eq!(migrated["area"], 75);
+        assert!(migrated.get("delay").is_none());
+        assert!(migrated.get("opacity").is_none());
+        let rows: Vec<Comment> = (0..100)
+            .map(|i| Comment {
+                time: 1.,
+                text: format!("row {i}"),
+                mode: 5,
+                color: 0xffffff,
+            })
+            .collect();
+        let mut previous_count = 0;
+        for area in AREA_PRESETS {
+            let saved =
+                save_settings(&root, json!({"area":area,"delay":19.,"opacity":20})).unwrap();
+            assert_eq!(saved["area"], area);
+            assert!(saved.get("delay").is_none());
+            assert!(saved.get("opacity").is_none());
+            assert_eq!(saved, settings(&root));
+            let (_, entries) = ass(&rows, &saved);
+            assert!(!entries.is_empty());
+            assert!(entries.len() >= previous_count);
+            previous_count = entries.len();
+            let area_height = 720. * f64::from(area) / 100.;
+            let area_top = (720. - area_height) / 2.;
+            for entry in &entries {
+                assert!(entry["y"].as_f64().unwrap() >= area_top - 0.001);
+                assert!(entry["y"].as_f64().unwrap() + 24. * 1.4 <= area_top + area_height + 0.001);
+            }
+        }
+        for area in [0., 9., 11., 30., 60., 99., 101., 25.5] {
+            assert!(save_settings(&root, json!({"area":area})).is_err());
+        }
+        assert_eq!(settings(&root)["area"], 100);
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
     fn current_settings_round_trip_and_validation() {
         let root =
             std::env::temp_dir().join(format!("rife-danmaku-settings-{}", uuid::Uuid::new_v4()));
         let file = root.join("user-data/danmaku-settings.json");
         atomic_json(
             &file,
-            &json!({"enabled":true,"opacity":100,"fontSize":30,"area":25,"scrollTime":16,"delay":0.0}),
+            &json!({"enabled":true,"fontSize":30,"area":25,"scrollTime":16,"delay":0.0}),
         )
         .unwrap();
         let mut loaded = settings(&root);
@@ -1326,7 +1389,7 @@ mod tests {
         assert!(save_settings(&root, json!({"fontSize":99})).is_err());
         assert_eq!(settings(&root), saved);
         println!(
-            "DANMAKU_ROUNDTRIP current_config=clean fontSize=32 area=25 scrollTime=16 persisted=true unknown_request=rejected invalid_value=rejected"
+            "DANMAKU_ROUNDTRIP opacity_field=absent current_config=clean fontSize=32 area=25 scrollTime=16 persisted=true unknown_request=rejected invalid_value=rejected"
         );
         let _ = fs::remove_dir_all(root);
     }

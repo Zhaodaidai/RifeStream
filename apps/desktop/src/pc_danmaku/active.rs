@@ -5,7 +5,7 @@ use super::Scene;
 pub(super) struct ActiveWindow {
     pub(super) indices: Vec<usize>,
     pub(super) rolling: bool,
-    // Source time, before the user-specified display delay.
+    // Source playback time bounds for the cached visible set.
     from: f64,
     until: f64,
     next: usize,
@@ -17,7 +17,7 @@ pub(super) struct ActiveWindow {
 impl ActiveWindow {
     // Returns true when the renderer should refresh its layout working set.
     pub(super) fn update(&mut self, scene: &Scene, time: f64) -> bool {
-        let source = time - scene.settings.delay;
+        let source = time;
         if self.initialized && source >= self.from && source < self.until {
             return false;
         }
@@ -56,14 +56,14 @@ mod tests {
     use serde_json::json;
     #[test]
     fn cached_membership_matches_full_scan_and_reuses_stable_intervals() {
-        let scene: Scene = serde_json::from_value(json!({"settings":{"delay":2},"entries":[
+        let scene: Scene = serde_json::from_value(json!({"settings":{},"entries":[
             {"time":1.,"end":9.,"text":"中文","mode":1,"color":0,"width":48.,"y":0.},
             {"time":4.,"end":6.,"text":"固定","mode":5,"color":0,"width":48.,"y":0.}]}))
         .unwrap();
         let mut window = ActiveWindow::default();
         let mut expected = vec![];
         for i in 0..10000 {
-            let t = 3. + i as f64 / 10000.;
+            let t = 1. + i as f64 / 10000.;
             window.update(&scene, t);
             scene.active(t, &mut expected);
             assert_eq!(window.indices, expected);
@@ -82,7 +82,6 @@ mod tests {
     #[test]
     fn dense_comments_match_full_scan_after_jumps_and_rewinds() {
         let mut scene = Scene::default();
-        scene.settings.delay = -0.375;
         for i in 0..8000 {
             let time = (i / 4) as f64 * 0.05;
             scene.entries.push(crate::pc_danmaku::Entry {

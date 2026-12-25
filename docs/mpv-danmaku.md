@@ -24,3 +24,7 @@ PC 只使用 Rust / DirectWrite / Direct2D / DirectComposition GPU 弹幕层，�
 1080p / 24 FPS 无声合成片：实机确认 NVDEC + RIFE 输出 72 FPS，36 条滚动弹幕稳态约 239.99 Hz，p50 4.166 ms、p95 4.236 ms、最大 4.297 ms；暂停、恢复、倍速、seek、窗口缩放、重新加载通过。可使用 tools/test_native_danmaku.ps1 -Rife 复测，结果写入独立临时目录。
 
 重复实测也出现过漏一个刷新周期：一轮正常速度稳态约 238.99 Hz、最大间隔 8.31 ms；同轮 2 倍速负载约 214.58 Hz、p95 8.34 ms。不能据首次短窗口声称绝对零掉帧。最新可复现证据目录：C:/Users/Administrator/AppData/Local/Temp/opencode/native-danmaku-f75bb7077fdd453d844ceb6ec05be3d0。
+
+## 弹幕设置精简
+
+弹幕不再提供延迟秒或透明度设置。旧配置及旧客户端提交的 delay/opacity 字段会被忽略，新配置和弹幕数据不输出这两个字段；弹幕直接跟随源播放时间，正文固定全不透明，字缘仍保留抗锯齿覆盖率。显示区域固定为 10%、25%、50%、75%、100% 五档；旧任意区域值归到最近档位，新请求只接受这五档。PC 原生、ASS 回退和 Android 共用该几何范围。这不改变字幕或音频延迟。

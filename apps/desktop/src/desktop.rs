@@ -35,7 +35,9 @@ enum Action {
 // Preserve the distinguishing part when a provider prefixes each episode with the series.
 fn queue_title(item: &Value) -> (&str, Option<&str>) {
     let title = item["title"].as_str().unwrap_or("未命名媒体");
-    if let Some(series) = item["online_work"]["title"].as_str().filter(|s| !s.is_empty())
+    if let Some(series) = item["online_work"]["title"]
+        .as_str()
+        .filter(|s| !s.is_empty())
         && let Some(suffix) = title.strip_prefix(series)
     {
         let episode = suffix.trim_start_matches([' ', '-', '·', '：', ':']);
@@ -55,15 +57,23 @@ fn watch_progress(item: &Value) -> String {
     match item["duration"].as_f64().filter(|n| *n > 0.) {
         Some(total) => {
             let ratio = (position / total).min(1.);
-            format!("{label} / {} · {:.0}%", d::clock(total), (ratio * 100.).floor())
+            format!(
+                "{label} / {} · {:.0}%",
+                d::clock(total),
+                (ratio * 100.).floor()
+            )
         }
         None => label,
     }
 }
 fn remember_search(recent: &mut Value, provider: &str, term: &str) -> Vec<String> {
-    let mut values = recent[provider].as_array().into_iter().flatten()
+    let mut values = recent[provider]
+        .as_array()
+        .into_iter()
+        .flatten()
         .filter_map(|v| v.as_str().map(str::to_owned))
-        .filter(|value| value != term).collect::<Vec<_>>();
+        .filter(|value| value != term)
+        .collect::<Vec<_>>();
     values.insert(0, term.to_owned());
     values.truncate(8);
     recent[provider] = json!(values);
@@ -352,9 +362,14 @@ impl Desktop {
         let covers = crate::artwork::Covers::new(c.root.clone());
         let settings = c.state.lock().unwrap().playlist.settings.clone();
         let cfg = crate::online::config(&c.root);
-        let recent_searches = crate::model::read_json(&c.root.join("user-data/recent-searches.json"))
-            .and_then(|v| v["bilibili"].as_array().cloned()).unwrap_or_default()
-            .into_iter().filter_map(|v| v.as_str().map(str::to_owned)).take(8).collect();
+        let recent_searches =
+            crate::model::read_json(&c.root.join("user-data/recent-searches.json"))
+                .and_then(|v| v["bilibili"].as_array().cloned())
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .take(8)
+                .collect();
         let (tx, actions) = mpsc::channel();
         let (done, rx) = mpsc::channel();
         let result = Arc::new(std::sync::Mutex::new(Arc::new(json!({}))));
@@ -638,10 +653,16 @@ impl Desktop {
     }
     fn navigation(&mut self, ui: &mut Ui<'_>, state: &Value) {
         ui.column().style(d::rail()).children(|ui| {
-            ui.row().gap(10).px(8).py(16).items_center().drag_window().children(|ui| {
-                ui.image(d::logo()).w(26).h(26);
-                ui.text("rife").text_size(18).font_semibold();
-            });
+            ui.row()
+                .gap(10)
+                .px(8)
+                .py(16)
+                .items_center()
+                .drag_window()
+                .children(|ui| {
+                    ui.image(d::logo()).w(26).h(26);
+                    ui.text("rife").text_size(18).font_semibold();
+                });
             ui.sidebar_label("媒体空间");
             let before = self.tab;
             ui.sidebar_item(&mut self.tab, 0, "播放设置")
@@ -781,10 +802,21 @@ impl Desktop {
         if window_width >= 1120. { 280 } else { 184 }
     }
     fn clear_menu(ui: &mut Ui<'_>, label: &str) {
-        let trigger = ui.button(label).ghost().small().icon(IconName::Trash)
-            .icon_only().tooltip("清空播放列表").response();
+        let trigger = ui
+            .button(label)
+            .ghost()
+            .small()
+            .icon(IconName::Trash)
+            .icon_only()
+            .tooltip("清空播放列表")
+            .response();
         ui.dropdown_menu(&trigger).children(|ui| {
-            if ui.menu_item("清空播放列表").icon(IconName::Trash).danger().clicked() {
+            if ui
+                .menu_item("清空播放列表")
+                .icon(IconName::Trash)
+                .danger()
+                .clicked()
+            {
                 ui.open_dialog("clear-playlist");
             }
         });
@@ -836,57 +868,93 @@ impl Desktop {
                 _ => {}
             }
             if items.is_empty() {
-                ui.column().w_fill().py(28).gap(10).items_center().children(|ui| {
-                    ui.icon(IconName::Film).size(28).text_color(d::QUIET);
-                    ui.text("队列暂时为空").text_sm().muted();
-                    if ui.button("添加文件或链接").small().icon(IconName::Plus).clicked() {
-                        ui.open_dialog("add-media");
-                    }
-                });
+                ui.column()
+                    .w_fill()
+                    .py(28)
+                    .gap(10)
+                    .items_center()
+                    .children(|ui| {
+                        ui.icon(IconName::Film).size(28).text_color(d::QUIET);
+                        ui.text("队列暂时为空").text_sm().muted();
+                        if ui
+                            .button("添加文件或链接")
+                            .small()
+                            .icon(IconName::Plus)
+                            .clicked()
+                        {
+                            ui.open_dialog("add-media");
+                        }
+                    });
                 return;
             }
             let current_id = state["current_id"].as_str();
             let mut locate = false;
             if current_id.is_some() && items.len() > 1 {
-                locate = ui.button("定位当前项").small().w_fill()
-                    .tooltip("滚动到当前媒体，不切换播放").clicked();
+                locate = ui
+                    .button("定位当前项")
+                    .small()
+                    .w_fill()
+                    .tooltip("滚动到当前媒体，不切换播放")
+                    .clicked();
             }
-            let list = ui.list(items.len()).row_height(58).h_fill().show(|ui, index| {
-                let item = &items[index];
-                let id = item["id"].as_str().unwrap_or("");
-                let current = current_id == Some(id);
-                let (label, series) = queue_title(item);
-                let (_, row_response) = ui.row().w_fill().h(54).px(4).gap(4).items_center()
-                    .bg(if current { d::SELECTED } else { d::SIDE })
-                    .hover(|s| s.bg(if current { d::SELECTED } else { d::PANEL }))
-                    .rounded(8)
-                    .children_with_response(|ui| {
-                        ui.text(format_args!("{:02}", index + 1))
-                            .text_sm().text_color(if current { d::ACCENT } else { d::QUIET })
-                            .w(26);
-                        ui.column().w(queue_width - 92).gap(1).items_center().children(|ui| {
-                            ui.text(label).w_fill().truncate();
-                            if current {
-                                ui.text("当前媒体").text_sm().text_color(d::ACCENT);
-                            } else if let Some(series) = series {
-                                ui.text(series).text_sm().muted().truncate();
+            let list = ui
+                .list(items.len())
+                .row_height(58)
+                .h_fill()
+                .show(|ui, index| {
+                    let item = &items[index];
+                    let id = item["id"].as_str().unwrap_or("");
+                    let current = current_id == Some(id);
+                    let (label, series) = queue_title(item);
+                    let (_, row_response) = ui
+                        .row()
+                        .w_fill()
+                        .h(54)
+                        .px(4)
+                        .gap(4)
+                        .items_center()
+                        .bg(if current { d::SELECTED } else { d::SIDE })
+                        .hover(|s| s.bg(if current { d::SELECTED } else { d::PANEL }))
+                        .rounded(8)
+                        .children_with_response(|ui| {
+                            ui.text(format_args!("{:02}", index + 1))
+                                .text_sm()
+                                .text_color(if current { d::ACCENT } else { d::QUIET })
+                                .w(26);
+                            ui.column()
+                                .w(queue_width - 92)
+                                .gap(1)
+                                .items_center()
+                                .children(|ui| {
+                                    ui.text(label).w_fill().truncate();
+                                    if current {
+                                        ui.text("当前媒体").text_sm().text_color(d::ACCENT);
+                                    } else if let Some(series) = series {
+                                        ui.text(series).text_sm().muted().truncate();
+                                    }
+                                });
+                            if d::icon_button(ui, IconName::Trash, "删除队列媒体") {
+                                self.send(Action::Remove(id.into()));
                             }
                         });
-                        if d::icon_button(ui, IconName::Trash, "删除队列媒体") {
-                            self.send(Action::Remove(id.into()));
-                        }
-                    });
-                if row_response.clicked() {
-                    self.send(Action::Play(Some(id.into()), 0));
-                }
-            });
-            if locate && let Some(index) = items.iter().position(|row| row["id"].as_str() == current_id) {
+                    if row_response.clicked() {
+                        self.send(Action::Play(Some(id.into()), 0));
+                    }
+                });
+            if locate
+                && let Some(index) = items
+                    .iter()
+                    .position(|row| row["id"].as_str() == current_id)
+            {
                 ui.scroll_to_row(&list, index);
             }
         });
     }
     fn title(&self, ui: &mut Ui<'_>, eyebrow: &str, title: &str, description: &str) {
-        ui.text(eyebrow).text_sm().font_semibold().text_color(d::ACCENT);
+        ui.text(eyebrow)
+            .text_sm()
+            .font_semibold()
+            .text_color(d::ACCENT);
         ui.title(title).font_semibold();
         if !description.is_empty() {
             ui.text(description).muted().line_height(20);
@@ -900,33 +968,46 @@ impl Desktop {
             Self::clear_menu(ui, "列表操作");
         });
         let item = &state["current"];
-        let output = if self.settings.output == "mobile" { "手机 APP" } else { "本地 MPV" };
-        ui.row().w_fill().items_center().gap(14).bg(d::PANEL).rounded(12).p(14).children(|ui| {
-            if item.is_object() {
-                self.poster(ui, item, 56, 78);
-            } else {
-                ui.icon(IconName::Film).size(26).text_color(d::ACCENT);
-            }
-            ui.column().w_fill().gap(6).children(|ui| {
-                ui.row().w_fill().gap(10).items_center().children(|ui| {
-                    ui.text(output).text_sm().text_color(d::ACCENT);
-                    let duration = state["duration"].as_f64().unwrap_or(0.);
-                    if duration > 0. {
-                        let position = state["position"].as_f64().unwrap_or(0.);
-                        ui.text(format!("{} / {}", d::clock(position), d::clock(duration))).text_sm().muted();
+        let output = if self.settings.output == "mobile" {
+            "手机 APP"
+        } else {
+            "本地 MPV"
+        };
+        ui.row()
+            .w_fill()
+            .items_center()
+            .gap(14)
+            .bg(d::PANEL)
+            .rounded(12)
+            .p(14)
+            .children(|ui| {
+                if item.is_object() {
+                    self.poster(ui, item, 56, 78);
+                } else {
+                    ui.icon(IconName::Film).size(26).text_color(d::ACCENT);
+                }
+                ui.column().w_fill().gap(6).children(|ui| {
+                    ui.row().w_fill().gap(10).items_center().children(|ui| {
+                        ui.text(output).text_sm().text_color(d::ACCENT);
+                        let duration = state["duration"].as_f64().unwrap_or(0.);
+                        if duration > 0. {
+                            let position = state["position"].as_f64().unwrap_or(0.);
+                            ui.text(format!("{} / {}", d::clock(position), d::clock(duration)))
+                                .text_sm()
+                                .muted();
+                        }
+                    });
+                    if item.is_object() {
+                        let (title, series) = queue_title(item);
+                        ui.heading(title).font_semibold().truncate();
+                        if let Some(series) = series {
+                            ui.text(series).muted().truncate();
+                        }
+                    } else {
+                        ui.text("在右侧添加媒体，或从片库选择作品").muted();
                     }
                 });
-                if item.is_object() {
-                    let (title, series) = queue_title(item);
-                    ui.heading(title).font_semibold().truncate();
-                    if let Some(series) = series {
-                        ui.text(series).muted().truncate();
-                    }
-                } else {
-                    ui.text("在右侧添加媒体，或从片库选择作品").muted();
-                }
             });
-        });
     }
     fn catalog(&mut self, ui: &mut Ui<'_>) {
         let browsing_episodes = self.episode_work.is_some();
@@ -936,7 +1017,12 @@ impl Desktop {
                 5 => "青空动漫",
                 _ => "在线搜索",
             };
-            self.title(ui, "发现 / 平台目录", title, "选择作品查看分集，选集后自动加入播放队列。");
+            self.title(
+                ui,
+                "发现 / 平台目录",
+                title,
+                "选择作品查看分集，选集后自动加入播放队列。",
+            );
         }
         if browsing_episodes {
             if ui
@@ -967,32 +1053,47 @@ impl Desktop {
                 return;
             }
             if let Some(work) = &self.episode_work {
-                ui.row().w_fill().bg(d::PANEL).rounded(10).p(12).gap(14).items_center().children(|ui| {
-                    let compact = ui.window_size().0 < 1000.;
-                    let (w, h) = if compact { (78, 110) } else { (102, 144) };
-                    self.poster(ui, work, w, h);
-                    ui.column().w_fill().gap(6).children(|ui| {
-                        ui.row().gap(10).items_center().children(|ui| {
-                            ui.icon(IconName::Film).size(16).text_color(d::ACCENT);
-                            ui.text("作品详情").text_sm().text_color(d::ACCENT);
-                            if let Some(score) = catalog_score(work) {
-                                ui.text(format!("{score} 分")).font_semibold().text_color(d::WARNING);
+                ui.row()
+                    .w_fill()
+                    .bg(d::PANEL)
+                    .rounded(10)
+                    .p(12)
+                    .gap(14)
+                    .items_center()
+                    .children(|ui| {
+                        let compact = ui.window_size().0 < 1000.;
+                        let (w, h) = if compact { (78, 110) } else { (102, 144) };
+                        self.poster(ui, work, w, h);
+                        ui.column().w_fill().gap(6).children(|ui| {
+                            ui.row().gap(10).items_center().children(|ui| {
+                                ui.icon(IconName::Film).size(16).text_color(d::ACCENT);
+                                ui.text("作品详情").text_sm().text_color(d::ACCENT);
+                                if let Some(score) = catalog_score(work) {
+                                    ui.text(format!("{score} 分"))
+                                        .font_semibold()
+                                        .text_color(d::WARNING);
+                                }
+                            });
+                            ui.text(work["title"].as_str().unwrap_or("分集列表"))
+                                .text_size(if compact { 17 } else { 21 })
+                                .font_semibold()
+                                .truncate();
+                            if let Some(intro) = ["summary", "description", "intro", "brief"]
+                                .iter()
+                                .filter_map(|key| work[*key].as_str())
+                                .map(str::trim)
+                                .find(|text| !text.is_empty())
+                            {
+                                ui.text(intro).muted().truncate();
                             }
+                            let summary = self
+                                .history_marker
+                                .as_ref()
+                                .filter(|_| self.tab == 3)
+                                .map_or("按顺序连续播放", |(_, label)| label.as_str());
+                            ui.text(summary).text_sm().text_color(d::ACCENT);
                         });
-                        ui.text(work["title"].as_str().unwrap_or("分集列表"))
-                            .text_size(if compact { 17 } else { 21 }).font_semibold().truncate();
-                        if let Some(intro) = ["summary", "description", "intro", "brief"]
-                            .iter().filter_map(|key| work[*key].as_str()).map(str::trim)
-                            .find(|text| !text.is_empty())
-                        {
-                            ui.text(intro).muted().truncate();
-                        }
-                        let summary = self.history_marker.as_ref()
-                            .filter(|_| self.tab == 3)
-                            .map_or("按顺序连续播放", |(_, label)| label.as_str());
-                        ui.text(summary).text_sm().text_color(d::ACCENT);
                     });
-                });
             }
         }
         if self.tab == 1 && !browsing_episodes {
@@ -1008,13 +1109,19 @@ impl Desktop {
                 ];
                 let before = self.provider.clone();
                 let provider_width = if ui.window_size().0 < 900. { 112 } else { 148 };
-                ui.select(&mut self.provider, &options).w(provider_width).small();
+                ui.select(&mut self.provider, &options)
+                    .w(provider_width)
+                    .small();
                 if self.provider != before {
                     self.recent_searches = crate::model::read_json(
                         &self._controller.root.join("user-data/recent-searches.json"),
-                    ).and_then(|v| v[&self.provider].as_array().cloned())
-                        .unwrap_or_default().into_iter()
-                        .filter_map(|v| v.as_str().map(str::to_owned)).take(8).collect();
+                    )
+                    .and_then(|v| v[&self.provider].as_array().cloned())
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .take(8)
+                    .collect();
                     self.submitted_query.clear();
                     self.restore_offset = Some(0.);
                     self.source_page = 1;
@@ -1023,30 +1130,50 @@ impl Desktop {
                     self.search_results = None;
                     *self.results.lock().unwrap() = Arc::new(json!({"items":[]}));
                 }
-                let (enter, _) = ui.row().w_fill().gap(10).items_center()
-                    .p(6).rounded(10).bg(d::PANEL).children_with_response(|ui| {
+                let (enter, _) = ui
+                    .row()
+                    .w_fill()
+                    .gap(10)
+                    .items_center()
+                    .p(6)
+                    .rounded(10)
+                    .bg(d::PANEL)
+                    .children_with_response(|ui| {
                         ui.icon(IconName::Search).size(18).text_color(d::ACCENT);
-                        let enter = ui.text_input(&mut self.query)
-                            .placeholder("搜索片名、演员或关键词…").w_fill().submitted();
+                        let enter = ui
+                            .text_input(&mut self.query)
+                            .placeholder("搜索片名、演员或关键词…")
+                            .w_fill()
+                            .submitted();
                         if !self.query.is_empty() && ui.button("清除").ghost().small().clicked() {
                             self.query.clear();
                         }
                         let empty = self.query.trim().is_empty();
                         let clicked = if ui.window_size().0 < 900. {
-                            ui.button("搜索").primary().disabled(empty)
-                                .icon(IconName::Search).icon_only().tooltip("搜索").clicked()
+                            ui.button("搜索")
+                                .primary()
+                                .disabled(empty)
+                                .icon(IconName::Search)
+                                .icon_only()
+                                .tooltip("搜索")
+                                .clicked()
                         } else {
-                            ui.button("搜索").primary().disabled(empty)
-                                .icon(IconName::Search).clicked()
+                            ui.button("搜索")
+                                .primary()
+                                .disabled(empty)
+                                .icon(IconName::Search)
+                                .clicked()
                         };
                         (enter || clicked, ())
-                    }).0;
+                    })
+                    .0;
                 let empty = self.query.trim().is_empty();
                 if enter && !empty {
                     self.query = self.query.trim().to_owned();
                     self.submitted_query.clone_from(&self.query);
                     let mut latest = json!({"searches":self.recent_searches});
-                    self.recent_searches = remember_search(&mut latest, "searches", &self.submitted_query);
+                    self.recent_searches =
+                        remember_search(&mut latest, "searches", &self.submitted_query);
                     let root = self._controller.root.clone();
                     let provider = self.provider.clone();
                     let searches = self.recent_searches.clone();
@@ -1073,12 +1200,17 @@ impl Desktop {
                 ui.row().w_fill().gap(6).items_center().children(|ui| {
                     ui.text("最近搜索").text_sm().muted();
                     let terms = self.recent_searches.clone();
-                    for term in terms.into_iter().take(if ui.window_size().0 < 900. { 3 } else { 5 }) {
+                    for term in
+                        terms
+                            .into_iter()
+                            .take(if ui.window_size().0 < 900. { 3 } else { 5 })
+                    {
                         if ui.button(&term).small().ghost().tooltip(&term).clicked() {
                             self.query.clone_from(&term);
                             self.submitted_query.clone_from(&term);
                             self.restore_offset = Some(0.);
-                            let generation = self.catalog_generation.fetch_add(1, Ordering::Relaxed) + 1;
+                            let generation =
+                                self.catalog_generation.fetch_add(1, Ordering::Relaxed) + 1;
                             *self.results.lock().unwrap() = Arc::new(json!({"items":[]}));
                             self.send(Action::Search(self.provider.clone(), term, generation));
                         }
@@ -1166,15 +1298,32 @@ impl Desktop {
         }
 
         if result["search_failed"] == true {
-            ui.column().w_fill().py(28).gap(12).rounded(10).bg(d::PANEL).items_center().children(|ui| {
-                ui.text("搜索未完成，请检查网络或切换平台").muted();
-                if ui.button("重试搜索").icon(IconName::Refresh).small().clicked() {
-                    self.query.clone_from(&self.submitted_query);
-                    *self.results.lock().unwrap() = Arc::new(json!({"items":[]}));
-                    let generation = self.catalog_generation.fetch_add(1, Ordering::Relaxed) + 1;
-                    self.send(Action::Search(self.provider.clone(), self.submitted_query.clone(), generation));
-                }
-            });
+            ui.column()
+                .w_fill()
+                .py(28)
+                .gap(12)
+                .rounded(10)
+                .bg(d::PANEL)
+                .items_center()
+                .children(|ui| {
+                    ui.text("搜索未完成，请检查网络或切换平台").muted();
+                    if ui
+                        .button("重试搜索")
+                        .icon(IconName::Refresh)
+                        .small()
+                        .clicked()
+                    {
+                        self.query.clone_from(&self.submitted_query);
+                        *self.results.lock().unwrap() = Arc::new(json!({"items":[]}));
+                        let generation =
+                            self.catalog_generation.fetch_add(1, Ordering::Relaxed) + 1;
+                        self.send(Action::Search(
+                            self.provider.clone(),
+                            self.submitted_query.clone(),
+                            generation,
+                        ));
+                    }
+                });
             return;
         }
         if items.is_empty() && result["load_error"].is_null() {
@@ -1183,22 +1332,41 @@ impl Desktop {
             } else if self.tab == 1 && result["_loaded_page"].is_null() {
                 (IconName::Search, "选择平台，输入片名后按 Enter 搜索")
             } else if self.tab == 1 {
-                (IconName::Search, "没有找到相关作品，试试更短的片名或其他平台")
+                (
+                    IconName::Search,
+                    "没有找到相关作品，试试更短的片名或其他平台",
+                )
             } else {
                 (IconName::Film, "暂无作品，试试切换分类或刷新内容")
             };
-            ui.column().w_fill().py(36).gap(12).rounded(10).bg(d::PANEL).items_center().children(|ui| {
-                ui.icon(icon).size(28).text_color(d::ACCENT);
-                ui.text(message).muted();
-            });
+            ui.column()
+                .w_fill()
+                .py(36)
+                .gap(12)
+                .rounded(10)
+                .bg(d::PANEL)
+                .items_center()
+                .children(|ui| {
+                    ui.icon(icon).size(28).text_color(d::ACCENT);
+                    ui.text(message).muted();
+                });
             return;
         }
         ui.row().w_fill().gap(8).items_center().children(|ui| {
-            ui.text(if self.tab == 1 { "搜索结果" } else { "为你精选" }).font_semibold();
-            ui.text(format_args!("{} 部", items.len())).text_sm().muted();
+            ui.text(if self.tab == 1 {
+                "搜索结果"
+            } else {
+                "为你精选"
+            })
+            .font_semibold();
+            ui.text(format_args!("{} 部", items.len()))
+                .text_sm()
+                .muted();
             ui.spacer();
             if self.tab == 1 && !self.submitted_query.is_empty() {
-                ui.text(format!("“{}”", self.submitted_query)).text_sm().text_color(d::ACCENT);
+                ui.text(format!("“{}”", self.submitted_query))
+                    .text_sm()
+                    .text_color(d::ACCENT);
             }
         });
         let width = ui.window_size().0;
@@ -1252,18 +1420,18 @@ impl Desktop {
                             .h(poster_height)
                             .rounded(10)
                             .children(|ui| {
-                                if let Some(bitmap) =
-                                    if visible {
-                                        if self.card_rects.get(&identity).is_some_and(|r| {
-                                            r.y + r.h < 49. || r.y > ui.window_size().1
-                                        }) {
-                                            prefetch.push(item);
-                                            None
-                                        } else {
-                                            self.covers.get(item)
-                                        }
-                                    } else { None }
-                                {
+                                if let Some(bitmap) = if visible {
+                                    if self.card_rects.get(&identity).is_some_and(|r| {
+                                        r.y + r.h < 49. || r.y > ui.window_size().1
+                                    }) {
+                                        prefetch.push(item);
+                                        None
+                                    } else {
+                                        self.covers.get(item)
+                                    }
+                                } else {
+                                    None
+                                } {
                                     ui.image(&bitmap)
                                         .w(cpui::Sizing::Percent(1.0))
                                         .h(poster_height);
@@ -1301,29 +1469,43 @@ impl Desktop {
                                         });
                                 }
                                 if let Some(score) = rating {
-                                    let badge = cpui::Style::row().absolute().right(5)
-                                        .bg(d::BG.alpha(0.84)).rounded(6).px(5).py(3);
+                                    let badge = cpui::Style::row()
+                                        .absolute()
+                                        .right(5)
+                                        .bg(d::BG.alpha(0.84))
+                                        .rounded(6)
+                                        .px(5)
+                                        .py(3);
                                     let badge = if content < 520. {
                                         badge.top(5)
                                     } else {
                                         badge.bottom(6)
                                     };
-                                    ui.row()
-                                        .style(badge)
-                                        .children(|ui| {
-                                            ui.text(score)
-                                                .font_semibold()
-                                                .text_color(cpui::Color::hex(0xf5c451));
-                                        });
+                                    ui.row().style(badge).children(|ui| {
+                                        ui.text(score)
+                                            .font_semibold()
+                                            .text_color(cpui::Color::hex(0xf5c451));
+                                    });
                                 }
                                 if self.hovered_card.as_deref() == Some(identity.as_str()) {
-                                    ui.column().style(
-                                        cpui::Style::column().absolute().left(0).right(0).top(0).bottom(0)
-                                            .bg(d::BG.alpha(0.38)).rounded(10)
-                                            .items_center().justify_center()
-                                    ).children(|ui| {
-                                        ui.icon(IconName::PlaySquare).size(34).text_color(d::TEXT);
-                                    });
+                                    ui.column()
+                                        .style(
+                                            cpui::Style::column()
+                                                .absolute()
+                                                .left(0)
+                                                .right(0)
+                                                .top(0)
+                                                .bottom(0)
+                                                .bg(d::BG.alpha(0.38))
+                                                .rounded(10)
+                                                .items_center()
+                                                .justify_center(),
+                                        )
+                                        .children(|ui| {
+                                            ui.icon(IconName::PlaySquare)
+                                                .size(34)
+                                                .text_color(d::TEXT);
+                                        });
                                 }
                             });
                         ui.row().w_fill().px(6).pb(8).children(|ui| {
@@ -1356,7 +1538,9 @@ impl Desktop {
             ui.request_repaint();
         }
         if end < rows {
-            ui.column().h((rows - end) as i32 * stride - 16).children(|_| {});
+            ui.column()
+                .h((rows - end) as i32 * stride - 16)
+                .children(|_| {});
         }
         if crate::sources::supported(&self.provider) {
             if let Some(error) = result["load_error"].as_str() {
@@ -1498,7 +1682,9 @@ impl Desktop {
         ui.row().w_fill().items_center().gap(10).children(|ui| {
             ui.heading("选集").font_semibold();
             if !episodes.is_empty() {
-                ui.text(format!("共 {} 集", episodes.len())).text_sm().muted();
+                ui.text(format!("共 {} 集", episodes.len()))
+                    .text_sm()
+                    .muted();
             }
             ui.spacer();
             ui.text("Esc 返回").text_sm().muted();
@@ -1515,13 +1701,17 @@ impl Desktop {
                 self.episode_group = index / 50;
             }
         }
-        let marked = self.history_marker.as_ref()
+        let marked = self
+            .history_marker
+            .as_ref()
             .filter(|(url, _)| self.tab == 3 && !url.is_empty())
             .and_then(|(url, _)| episodes.iter().position(|e| e["url"] == url.as_str()));
         if let Some(index) = marked {
             ui.row().gap(10).items_center().children(|ui| {
-                ui.text(format!("上次观看 · 第 {} 集", index + 1)).text_color(d::ACCENT);
-                if self.episode_group != index / 50 && ui.button("定位上次观看").small().clicked() {
+                ui.text(format!("上次观看 · 第 {} 集", index + 1))
+                    .text_color(d::ACCENT);
+                if self.episode_group != index / 50 && ui.button("定位上次观看").small().clicked()
+                {
                     self.episode_group = index / 50;
                 }
             });
@@ -1529,35 +1719,55 @@ impl Desktop {
         let groups = episodes.len().div_ceil(50);
         self.episode_group = self.episode_group.min(groups - 1);
         if groups > 4 {
-            let labels: Vec<_> = (0..groups).map(|i| {
-                format!("第 {}–{} 集", i * 50 + 1, ((i + 1) * 50).min(episodes.len()))
-            }).collect();
-            let choices: Vec<_> = labels.iter().enumerate().map(|(i, s)| (i, s.as_str())).collect();
+            let labels: Vec<_> = (0..groups)
+                .map(|i| {
+                    format!(
+                        "第 {}–{} 集",
+                        i * 50 + 1,
+                        ((i + 1) * 50).min(episodes.len())
+                    )
+                })
+                .collect();
+            let choices: Vec<_> = labels
+                .iter()
+                .enumerate()
+                .map(|(i, s)| (i, s.as_str()))
+                .collect();
             ui.row().w_fill().gap(8).items_center().children(|ui| {
-                if ui.button("上一组").small().disabled(self.episode_group == 0).clicked() {
+                if ui
+                    .button("上一组")
+                    .small()
+                    .disabled(self.episode_group == 0)
+                    .clicked()
+                {
                     self.episode_group -= 1;
                 }
                 ui.select(&mut self.episode_group, &choices).w(156).small();
-                if ui.button("下一组").small().disabled(self.episode_group + 1 == groups).clicked() {
+                if ui
+                    .button("下一组")
+                    .small()
+                    .disabled(self.episode_group + 1 == groups)
+                    .clicked()
+                {
                     self.episode_group += 1;
                 }
             });
         } else if groups > 1 {
             ui.row().w_fill().gap(6).children(|ui| {
-            for group in 0..groups {
-                let first = group * 50 + 1;
-                let last = (first + 49).min(episodes.len());
-                let label = format!("{first}-{last}");
-                let button = ui.button(&label).small();
-                let button = if self.episode_group == group {
-                    button.primary()
-                } else {
-                    button.ghost()
-                };
-                if button.clicked() {
-                    self.episode_group = group;
+                for group in 0..groups {
+                    let first = group * 50 + 1;
+                    let last = (first + 49).min(episodes.len());
+                    let label = format!("{first}-{last}");
+                    let button = ui.button(&label).small();
+                    let button = if self.episode_group == group {
+                        button.primary()
+                    } else {
+                        button.ghost()
+                    };
+                    if button.clicked() {
+                        self.episode_group = group;
+                    }
                 }
-            }
             });
         }
         let first = self.episode_group * 50;
@@ -1707,11 +1917,18 @@ impl Desktop {
         let data = self.history_results.lock().unwrap().clone();
         if let Some(items) = data["items"].as_array() {
             if items.is_empty() {
-                ui.column().w_fill().py(36).gap(10).bg(d::PANEL).rounded(10).items_center().children(|ui| {
-                    ui.icon(IconName::Film).size(28).text_color(d::ACCENT);
-                    ui.text("暂无播放记录").font_semibold();
-                    ui.text("播放后可在这里查看进度和选集").text_sm().muted();
-                });
+                ui.column()
+                    .w_fill()
+                    .py(36)
+                    .gap(10)
+                    .bg(d::PANEL)
+                    .rounded(10)
+                    .items_center()
+                    .children(|ui| {
+                        ui.icon(IconName::Film).size(28).text_color(d::ACCENT);
+                        ui.text("暂无播放记录").font_semibold();
+                        ui.text("播放后可在这里查看进度和选集").text_sm().muted();
+                    });
                 return;
             }
             for (number, category, label) in [
@@ -1743,39 +1960,40 @@ impl Desktop {
                         let item = rows[index];
                         let mut open = false;
                         let mut hide = false;
-                        let (_, row) =
-                            ui.row()
-                                .w_fill()
-                                .gap(14)
-                                .p(8)
-                                .rounded(10)
-                                .bg(d::SIDE)
-                                .hover(|s| s.bg(d::PANEL))
-                                .children_with_response(|ui| {
-                                    self.poster(ui, item, 60, 80);
-                                    ui.column().w_fill().gap(8).children(|ui| {
-                                        ui.text(item["title"].as_str().unwrap_or(""))
-                                            .font_medium()
-                                            .truncate();
-                                        let label = watch_progress(item);
-                                        ui.text(label).text_sm().text_color(if item["completed"] == true {
+                        let (_, row) = ui
+                            .row()
+                            .w_fill()
+                            .gap(14)
+                            .p(8)
+                            .rounded(10)
+                            .bg(d::SIDE)
+                            .hover(|s| s.bg(d::PANEL))
+                            .children_with_response(|ui| {
+                                self.poster(ui, item, 60, 80);
+                                ui.column().w_fill().gap(8).children(|ui| {
+                                    ui.text(item["title"].as_str().unwrap_or(""))
+                                        .font_medium()
+                                        .truncate();
+                                    let label = watch_progress(item);
+                                    ui.text(label).text_sm().text_color(
+                                        if item["completed"] == true {
                                             d::SUCCESS
                                         } else {
                                             d::SECONDARY
-                                        });
+                                        },
+                                    );
 
-                                        ui.row().gap(8).children(|ui| {
-                                            open = ui
-                                                .button("查看选集")
-                                                .ghost()
-                                                .small()
-                                                .icon(IconName::List)
-                                                .clicked();
-                                            hide =
-                                                d::icon_button(ui, IconName::Trash, "隐藏此记录");
-                                        });
+                                    ui.row().gap(8).children(|ui| {
+                                        open = ui
+                                            .button("查看选集")
+                                            .ghost()
+                                            .small()
+                                            .icon(IconName::List)
+                                            .clicked();
+                                        hide = d::icon_button(ui, IconName::Trash, "隐藏此记录");
                                     });
                                 });
+                            });
                         if hide {
                             if let Some(id) = item["id"].as_str() {
                                 self.send(Action::HideHistory(id.into()));
@@ -1834,53 +2052,80 @@ impl Desktop {
         }
     }
     fn playback_options(&mut self, ui: &mut Ui<'_>) {
-        ui.column().w_fill().p(16).gap(12).rounded(12).bg(d::SIDE).children(|ui| {
-            ui.row().w_fill().items_center().gap(8).children(|ui| {
-                ui.switch(&mut self.settings.skip_intro, "跳过片头");
-                Self::skip_duration(ui, &mut self.settings.intro, &mut self.intro_time, "片头");
-                ui.spacer();
-                ui.switch(&mut self.settings.skip_outro, "跳过片尾");
-                Self::skip_duration(ui, &mut self.settings.outro, &mut self.outro_time, "片尾");
-            });
-        });
-        ui.column().w_fill().p(16).gap(10).rounded(12).bg(d::SIDE).children(|ui| {
-            let mut enabled = self.danmaku["enabled"].as_bool().unwrap_or(true);
-            ui.row().w_fill().items_center().children(|ui| {
-                ui.heading("弹幕").font_semibold();
-                ui.spacer();
-                if ui.button("屏蔽词").small().outline().clicked() {
-                    self.blocked_words = self.danmaku["blockedWords"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(Value::as_str)
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    self.import_feedback.clear();
-                    ui.open_dialog("blocked-words");
-                }
-                ui.switch(&mut enabled, "启用弹幕");
-            });
-            self.danmaku["enabled"] = json!(enabled);
-            for (key, label, lo, hi) in [
-                ("fontSize", "字号", 12., 36.),
-                ("opacity", "不透明度 %", 10., 100.),
-                ("area", "显示区域 %", 25., 100.),
-                ("scrollTime", "滚动时长（秒，越小越快）", 4., 20.),
-                ("delay", "延迟秒", -120., 120.),
-            ] {
-                let mut value = self.danmaku[key].as_f64().unwrap_or(lo);
-                ui.row().w_fill().items_center().children(|ui| {
-                    ui.text(label).muted();
+        ui.column()
+            .w_fill()
+            .p(16)
+            .gap(12)
+            .rounded(12)
+            .bg(d::SIDE)
+            .children(|ui| {
+                ui.row().w_fill().items_center().gap(8).children(|ui| {
+                    ui.switch(&mut self.settings.skip_intro, "跳过片头");
+                    Self::skip_duration(ui, &mut self.settings.intro, &mut self.intro_time, "片头");
                     ui.spacer();
-                    ui.number_input(&mut value, lo..=hi).w(112).aria_label(label);
+                    ui.switch(&mut self.settings.skip_outro, "跳过片尾");
+                    Self::skip_duration(ui, &mut self.settings.outro, &mut self.outro_time, "片尾");
                 });
-                // Keep integer settings intact until the user edits them.
-                if self.danmaku[key].as_f64() != Some(value) {
-                    self.danmaku[key] = json!(value);
+            });
+        ui.column()
+            .w_fill()
+            .p(16)
+            .gap(10)
+            .rounded(12)
+            .bg(d::SIDE)
+            .children(|ui| {
+                let mut enabled = self.danmaku["enabled"].as_bool().unwrap_or(true);
+                ui.row().w_fill().items_center().children(|ui| {
+                    ui.heading("弹幕").font_semibold();
+                    ui.spacer();
+                    if ui.button("屏蔽词").small().outline().clicked() {
+                        self.blocked_words = self.danmaku["blockedWords"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(Value::as_str)
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        self.import_feedback.clear();
+                        ui.open_dialog("blocked-words");
+                    }
+                    ui.switch(&mut enabled, "启用弹幕");
+                });
+                self.danmaku["enabled"] = json!(enabled);
+                let mut area = self.danmaku["area"].as_u64().unwrap_or(50) as u32;
+                ui.row().w_fill().items_center().gap(12).children(|ui| {
+                    ui.text("显示区域").muted();
+                    ui.spacer();
+                    ui.segmented(&mut area)
+                        .small()
+                        .aria_label("弹幕显示区域")
+                        .children(|g| {
+                            g.item(10, "10%");
+                            g.item(25, "25%");
+                            g.item(50, "50%");
+                            g.item(75, "75%");
+                            g.item(100, "100%");
+                        });
+                });
+                self.danmaku["area"] = json!(area);
+                for (key, label, lo, hi) in [
+                    ("fontSize", "字号", 12., 36.),
+                    ("scrollTime", "滚动时长（秒，越小越快）", 4., 20.),
+                ] {
+                    let mut value = self.danmaku[key].as_f64().unwrap_or(lo);
+                    ui.row().w_fill().items_center().children(|ui| {
+                        ui.text(label).muted();
+                        ui.spacer();
+                        ui.number_input(&mut value, lo..=hi)
+                            .w(112)
+                            .aria_label(label);
+                    });
+                    // Keep integer settings intact until the user edits them.
+                    if self.danmaku[key].as_f64() != Some(value) {
+                        self.danmaku[key] = json!(value);
+                    }
                 }
-            }
-        });
+            });
     }
     fn settings(&mut self, ui: &mut Ui<'_>) {
         ui.title("设置").font_semibold();
@@ -2082,52 +2327,59 @@ impl App for Desktop {
         if self.settings != before_settings {
             self.send(Action::Save(self.settings.clone()));
         }
-        ui.dialog("blocked-words").title("弹幕屏蔽词").children(|ui| {
-            ui.text("每行一条。普通词忽略大小写，正则以 r= 开头。")
-                .text_sm()
-                .muted();
-            if let Some(paths) = ui.file_dialog_result("import-blocked-words")
-                && !paths.is_empty()
-            {
-                self.import_feedback = match crate::danmaku::import_blocked_words(paths, &mut self.blocked_words) {
-                    Ok((added, duplicates)) => format!("新增 {added} 条，重复 {duplicates} 条。点击应用保存。"),
-                    Err(error) => format!("导入失败：{error}"),
-                };
-            }
-            if !self.import_feedback.is_empty() {
-                ui.text(&self.import_feedback).text_sm();
-            }
-            ui.textarea(&mut self.blocked_words)
-                .aria_label("屏蔽词列表")
-                .placeholder("剧透\n广告")
-                .multiline(8)
-                .w_fill();
-            ui.row().w_fill().gap(8).children(|ui| {
-                if ui.button("导入 XML").outline().clicked() {
-                    ui.show_file_dialog(
-                        "import-blocked-words",
-                        cpui::FileDialog::open_files().filter("XML 屏蔽列表", &["xml"]),
-                    );
+        ui.dialog("blocked-words")
+            .title("弹幕屏蔽词")
+            .children(|ui| {
+                ui.text("每行一条。普通词忽略大小写，正则以 r= 开头。")
+                    .text_sm()
+                    .muted();
+                if let Some(paths) = ui.file_dialog_result("import-blocked-words")
+                    && !paths.is_empty()
+                {
+                    self.import_feedback = match crate::danmaku::import_blocked_words(
+                        paths,
+                        &mut self.blocked_words,
+                    ) {
+                        Ok((added, duplicates)) => {
+                            format!("新增 {added} 条，重复 {duplicates} 条。点击应用保存。")
+                        }
+                        Err(error) => format!("导入失败：{error}"),
+                    };
                 }
-                if ui.button("清空").outline().clicked() {
-                    self.import_feedback.clear();
-                    self.blocked_words.clear();
+                if !self.import_feedback.is_empty() {
+                    ui.text(&self.import_feedback).text_sm();
                 }
-                ui.spacer();
-                if ui.button("取消").ghost().clicked() {
-                    ui.close_dialog("blocked-words");
-                }
-                if ui.button("应用").primary().clicked() {
-                    let rules = crate::danmaku::normalize_words(self.blocked_words.lines());
-                    if let Err(error) = crate::danmaku::compile_patterns(&rules) {
-                        self.import_feedback = error.to_string();
-                    } else {
-                        self.danmaku["blockedWords"] = json!(rules);
+                ui.textarea(&mut self.blocked_words)
+                    .aria_label("屏蔽词列表")
+                    .placeholder("剧透\n广告")
+                    .multiline(8)
+                    .w_fill();
+                ui.row().w_fill().gap(8).children(|ui| {
+                    if ui.button("导入 XML").outline().clicked() {
+                        ui.show_file_dialog(
+                            "import-blocked-words",
+                            cpui::FileDialog::open_files().filter("XML 屏蔽列表", &["xml"]),
+                        );
+                    }
+                    if ui.button("清空").outline().clicked() {
+                        self.import_feedback.clear();
+                        self.blocked_words.clear();
+                    }
+                    ui.spacer();
+                    if ui.button("取消").ghost().clicked() {
                         ui.close_dialog("blocked-words");
                     }
-                }
+                    if ui.button("应用").primary().clicked() {
+                        let rules = crate::danmaku::normalize_words(self.blocked_words.lines());
+                        if let Err(error) = crate::danmaku::compile_patterns(&rules) {
+                            self.import_feedback = error.to_string();
+                        } else {
+                            self.danmaku["blockedWords"] = json!(rules);
+                            ui.close_dialog("blocked-words");
+                        }
+                    }
+                });
             });
-        });
         if self.danmaku != before_danmaku {
             self.send(Action::Danmaku(self.danmaku.clone()));
         }
@@ -2175,22 +2427,30 @@ impl App for Desktop {
                 ui.close_dialog("add-media");
             }
         }
-        ui.dialog("clear-playlist").title("清空播放列表？").children(|ui| {
-            let count = state["items"].as_array().map_or(0, Vec::len);
-            ui.text(format!("将移除队列中的 {count} 项，保留媒体文件和播放记录。"));
-            ui.row().w_fill().gap(10).children(|ui| {
-                ui.spacer();
-                if ui.button("取消").outline().clicked() {
-                    ui.close_dialog("clear-playlist");
-                }
-                if ui.button("清空列表").icon(IconName::Trash).danger()
-                    .disabled(count == 0).clicked()
-                {
-                    ui.close_dialog("clear-playlist");
-                    self.send(Action::Clear);
-                }
+        ui.dialog("clear-playlist")
+            .title("清空播放列表？")
+            .children(|ui| {
+                let count = state["items"].as_array().map_or(0, Vec::len);
+                ui.text(format!(
+                    "将移除队列中的 {count} 项，保留媒体文件和播放记录。"
+                ));
+                ui.row().w_fill().gap(10).children(|ui| {
+                    ui.spacer();
+                    if ui.button("取消").outline().clicked() {
+                        ui.close_dialog("clear-playlist");
+                    }
+                    if ui
+                        .button("清空列表")
+                        .icon(IconName::Trash)
+                        .danger()
+                        .disabled(count == 0)
+                        .clicked()
+                    {
+                        ui.close_dialog("clear-playlist");
+                        self.send(Action::Clear);
+                    }
+                });
             });
-        });
     }
 }
 pub fn run(c: Arc<Controller>, port: u16) -> anyhow::Result<()> {
@@ -2327,10 +2587,17 @@ mod ui_tests {
         ctx.frame(target, app)
     }
     fn click_queue_text(ctx: &mut Context, target: &mut Offscreen, app: &mut Desktop, text: &str) {
-        let bounds = ctx.accessibility().nodes.iter()
+        let bounds = ctx
+            .accessibility()
+            .nodes
+            .iter()
             .find(|(_, n)| n.value() == Some(text) && n.role() != cpui::accesskit::Role::Button)
-            .and_then(|(_, n)| n.bounds()).expect("visible queue text");
-        ctx.input.pointer = Some((((bounds.x0 + bounds.x1) / 2.) as f32, ((bounds.y0 + bounds.y1) / 2.) as f32));
+            .and_then(|(_, n)| n.bounds())
+            .expect("visible queue text");
+        ctx.input.pointer = Some((
+            ((bounds.x0 + bounds.x1) / 2.) as f32,
+            ((bounds.y0 + bounds.y1) / 2.) as f32,
+        ));
         (ctx.input.pressed, ctx.input.down) = (true, true);
         ctx.frame(target, app);
         (ctx.input.released, ctx.input.down) = (true, false);
@@ -2773,22 +3040,34 @@ mod ui_tests {
         let root = std::env::temp_dir().join(format!("rife-scroll-{}", uuid::Uuid::new_v4()));
         let mut app = Desktop::new(Arc::new(Controller::open(root.clone()).unwrap()), 10000);
         app.tab = 1;
-        let rows: Vec<_> = (0..4000).map(|i| json!({
-            "id": i.to_string(), "title":format!("影片{i}"), "episodes":[]
-        })).collect();
+        let rows: Vec<_> = (0..4000)
+            .map(|i| {
+                json!({
+                    "id": i.to_string(), "title":format!("影片{i}"), "episodes":[]
+                })
+            })
+            .collect();
         *app.results.lock().unwrap() = Arc::new(json!({"items":rows}));
         let mut ctx = Context::new(d::theme());
         let mut target = Offscreen::with_fonts(1240., 800., 1., &d::fonts()).unwrap();
-        for _ in 0..3 { ctx.frame(&mut target, &mut app); }
+        for _ in 0..3 {
+            ctx.frame(&mut target, &mut app);
+        }
         ctx.input.pointer = Some((360., 450.));
         for _ in 0..16 {
             ctx.input.scroll = 400.;
             ctx.frame(&mut target, &mut app);
         }
-        for _ in 0..4 { ctx.frame(&mut target, &mut app); }
+        for _ in 0..4 {
+            ctx.frame(&mut target, &mut app);
+        }
         println!("offset={} cards={}", app.page_offset, app.card_rects.len());
         assert!(app.page_offset > 2000. && app.card_rects.len() <= 64);
-        let (id, rect) = app.card_rects.iter().find(|(_, r)| r.y > 60. && r.y < 450.).unwrap();
+        let (id, rect) = app
+            .card_rects
+            .iter()
+            .find(|(_, r)| r.y > 60. && r.y < 450.)
+            .unwrap();
         let id = id.clone();
         let saved = app.page_offset;
         assert!(id.parse::<usize>().unwrap() > 20);
@@ -2800,22 +3079,37 @@ mod ui_tests {
         ctx.input.down = false;
         ctx.frame(&mut target, &mut app);
         assert_eq!(app.episode_work.as_ref().unwrap()["id"], id);
-        for _ in 0..3 { ctx.frame(&mut target, &mut app); }
+        for _ in 0..3 {
+            ctx.frame(&mut target, &mut app);
+        }
         ctx.input.keys.push(Key::Escape);
-        for _ in 0..5 { ctx.frame(&mut target, &mut app); }
-        assert!((app.page_offset - saved).abs() < 1., "return offset {} vs {saved}", app.page_offset);
+        for _ in 0..5 {
+            ctx.frame(&mut target, &mut app);
+        }
+        assert!(
+            (app.page_offset - saved).abs() < 1.,
+            "return offset {} vs {saved}",
+            app.page_offset
+        );
         assert!(app.card_rects.contains_key(&id));
         drop(app);
         fs_cleanup(&root);
     }
     #[test]
     fn recent_searches_are_scoped_deduped_and_bounded() {
-        let root = std::env::temp_dir().join(format!("rife-search-history-{}", uuid::Uuid::new_v4()));
+        let root =
+            std::env::temp_dir().join(format!("rife-search-history-{}", uuid::Uuid::new_v4()));
         let path = root.join("user-data/recent-searches.json");
         let mut data = json!({"bilibili":["旧词"],"sorani":["动漫"]});
-        let mut values: Vec<String> = data["bilibili"].as_array().unwrap().iter()
-            .filter_map(|v| v.as_str().map(str::to_owned)).collect();
-        for term in ["海边", "星际", "海边", "月光", "归途", "飞船", "山海", "蓝色", "远方"] {
+        let mut values: Vec<String> = data["bilibili"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect();
+        for term in [
+            "海边", "星际", "海边", "月光", "归途", "飞船", "山海", "蓝色", "远方",
+        ] {
             values.retain(|s| s != term);
             values.insert(0, term.into());
             values.truncate(8);
@@ -2832,8 +3126,11 @@ mod ui_tests {
     #[test]
     fn recent_search_chip_runs_without_manual_resubmission() {
         let root = std::env::temp_dir().join(format!("rife-chip-{}", uuid::Uuid::new_v4()));
-        crate::model::atomic_json(&root.join("user-data/recent-searches.json"),
-            &json!({"bilibili":["星海旅人"],"sorani":["青空"]})).unwrap();
+        crate::model::atomic_json(
+            &root.join("user-data/recent-searches.json"),
+            &json!({"bilibili":["星海旅人"],"sorani":["青空"]}),
+        )
+        .unwrap();
         let mut app = Desktop::new(Arc::new(Controller::open(root.clone()).unwrap()), 10000);
         let (tx, actions) = mpsc::channel();
         app.tx = tx;
@@ -2842,12 +3139,20 @@ mod ui_tests {
         app.recent_searches = vec!["星海旅人".into()];
         let mut ctx = Context::new(d::theme());
         let mut target = Offscreen::with_fonts(800., 600., 1., &d::fonts()).unwrap();
-        for _ in 0..3 { ctx.frame(&mut target, &mut app); }
+        for _ in 0..3 {
+            ctx.frame(&mut target, &mut app);
+        }
         click(&mut ctx, &mut target, &mut app, "星海旅人");
-        assert!(matches!(actions.try_recv(), Ok(Action::Search(provider, term, _))
-            if provider == "bilibili" && term == "星海旅人"));
+        assert!(
+            matches!(actions.try_recv(), Ok(Action::Search(provider, term, _))
+            if provider == "bilibili" && term == "星海旅人")
+        );
         assert_eq!(app.submitted_query, "星海旅人");
-        assert_eq!(crate::model::read_json(&root.join("user-data/recent-searches.json")).unwrap()["sorani"][0], "青空");
+        assert_eq!(
+            crate::model::read_json(&root.join("user-data/recent-searches.json")).unwrap()["sorani"]
+                [0],
+            "青空"
+        );
         drop(app);
         fs_cleanup(&root);
     }
@@ -2861,13 +3166,19 @@ mod ui_tests {
         }]}));
         let mut ctx = Context::new(d::theme());
         let mut target = Offscreen::with_fonts(1240., 900., 1., &d::fonts()).unwrap();
-        for _ in 0..3 { ctx.frame(&mut target, &mut app); }
+        for _ in 0..3 {
+            ctx.frame(&mut target, &mut app);
+        }
         let poster = app.card_rects["movie-1"];
         ctx.input.pointer = Some((poster.x + 30., poster.y + 60.));
         ctx.frame(&mut target, &mut app);
         ctx.frame(&mut target, &mut app);
         let nodes = ctx.accessibility().nodes;
-        assert!(nodes.iter().any(|(_, node)| node.value() == Some("海边的夏天")));
+        assert!(
+            nodes
+                .iter()
+                .any(|(_, node)| node.value() == Some("海边的夏天"))
+        );
         assert_eq!(app.hovered_card.as_deref(), Some("movie-1"));
         drop(app);
         fs_cleanup(&root);
@@ -2875,9 +3186,18 @@ mod ui_tests {
     #[test]
     fn watch_progress_handles_legacy_and_finished_records() {
         assert_eq!(watch_progress(&json!({"position":42})), "上次看到 00:00:42");
-        assert_eq!(watch_progress(&json!({"position":42,"duration":0})), "上次看到 00:00:42");
-        assert_eq!(watch_progress(&json!({"position":30,"duration":120})), "上次看到 00:00:30 / 00:02:00 · 25%");
-        assert_eq!(watch_progress(&json!({"position":0,"completed":true})), "本集已看完");
+        assert_eq!(
+            watch_progress(&json!({"position":42,"duration":0})),
+            "上次看到 00:00:42"
+        );
+        assert_eq!(
+            watch_progress(&json!({"position":30,"duration":120})),
+            "上次看到 00:00:30 / 00:02:00 · 25%"
+        );
+        assert_eq!(
+            watch_progress(&json!({"position":0,"completed":true})),
+            "本集已看完"
+        );
     }
     #[test]
     fn escape_restores_catalog_snapshot() {
@@ -3039,15 +3359,22 @@ mod ui_tests {
         *app.view.lock().unwrap() = Arc::new(snapshot);
         let mut ctx = Context::new(d::theme());
         let mut target = Offscreen::with_fonts(800., 600., 1., &d::fonts()).unwrap();
-        for _ in 0..3 { ctx.frame(&mut target, &mut app); }
+        for _ in 0..3 {
+            ctx.frame(&mut target, &mut app);
+        }
         let pixels = target.snapshot();
         let labels = ["列表操作", "队列操作"];
-        let icon_visible: Vec<_> = labels.iter().map(|label| {
-            let (x, y) = point(&ctx, label);
-            (y as usize - 7..y as usize + 7).flat_map(|r| {
-                (x as usize - 7..x as usize + 7).map(move |c| r * 800 + c)
-            }).filter(|&i| (pixels.pixels[i] & 255) > 120).count() > 8
-        }).collect();
+        let icon_visible: Vec<_> = labels
+            .iter()
+            .map(|label| {
+                let (x, y) = point(&ctx, label);
+                (y as usize - 7..y as usize + 7)
+                    .flat_map(|r| (x as usize - 7..x as usize + 7).map(move |c| r * 800 + c))
+                    .filter(|&i| (pixels.pixels[i] & 255) > 120)
+                    .count()
+                    > 8
+            })
+            .collect();
         drop(pixels);
         for (index, label) in labels.into_iter().enumerate() {
             assert!(icon_visible[index], "{label} has no visible icon");
@@ -3080,12 +3407,16 @@ mod ui_tests {
         app.query = "  夏天  ".into();
         let mut ctx = Context::new(d::theme());
         let mut target = Offscreen::with_fonts(800., 600., 1., &d::fonts()).unwrap();
-        for _ in 0..3 { ctx.frame(&mut target, &mut app); }
+        for _ in 0..3 {
+            ctx.frame(&mut target, &mut app);
+        }
         click(&mut ctx, &mut target, &mut app, "搜索");
         assert!(matches!(events.try_recv(), Ok(Action::Search(_, q, _)) if q == "夏天"));
         *app.results.lock().unwrap() = Arc::new(json!({"items":[],"search_failed":true}));
         app.busy = 0;
-        for _ in 0..2 { ctx.frame(&mut target, &mut app); }
+        for _ in 0..2 {
+            ctx.frame(&mut target, &mut app);
+        }
         click(&mut ctx, &mut target, &mut app, "重试搜索");
         assert!(matches!(events.try_recv(), Ok(Action::Search(_, q, _)) if q == "夏天"));
         app.query = "新草稿".into();
@@ -3102,10 +3433,14 @@ mod ui_tests {
         let (tx, events) = mpsc::channel();
         app.tx = tx;
         let series = "海边的夏天：沿着海岸线一路向北";
-        let items: Vec<_> = (1..=120).map(|i| json!({
-            "id":format!("item{i}"), "title":format!("{series} - 第 {i} 集"),
-            "online_work":{"title":series}
-        })).collect();
+        let items: Vec<_> = (1..=120)
+            .map(|i| {
+                json!({
+                    "id":format!("item{i}"), "title":format!("{series} - 第 {i} 集"),
+                    "online_work":{"title":series}
+                })
+            })
+            .collect();
         let mut snapshot = app._controller.snapshot();
         snapshot["items"] = json!(items);
         snapshot["current_id"] = json!("item117");
@@ -3113,13 +3448,25 @@ mod ui_tests {
         *app.view.lock().unwrap() = Arc::new(snapshot);
         let mut ctx = Context::new(d::theme());
         let mut target = Offscreen::with_fonts(800., 600., 1., &d::fonts()).unwrap();
-        for _ in 0..3 { ctx.frame(&mut target, &mut app); }
+        for _ in 0..3 {
+            ctx.frame(&mut target, &mut app);
+        }
         assert!(events.try_recv().is_err(), "unexpected event before locate");
         let title = "第 117 集";
-        assert!(!ctx.accessibility().nodes.iter().any(|(_, n)| n.value() == Some(title)));
+        assert!(
+            !ctx.accessibility()
+                .nodes
+                .iter()
+                .any(|(_, n)| n.value() == Some(title))
+        );
         click(&mut ctx, &mut target, &mut app, "定位当前项");
-        for _ in 0..3 { ctx.frame(&mut target, &mut app); }
-        assert!(events.try_recv().is_err(), "locate triggered a playback action");
+        for _ in 0..3 {
+            ctx.frame(&mut target, &mut app);
+        }
+        assert!(
+            events.try_recv().is_err(),
+            "locate triggered a playback action"
+        );
         click_queue_text(&mut ctx, &mut target, &mut app, title);
         assert!(matches!(events.try_recv().unwrap(), Action::Play(Some(id), 0) if id == "item117"));
         drop(app);
@@ -3526,9 +3873,17 @@ mod ui_tests {
         click(&mut ctx, &mut target, &mut app, "屏蔽词");
         let path = root.join("blacklist.xml");
         std::fs::create_dir_all(&root).unwrap();
-        std::fs::write(&path, r#"<filters><item enabled="true">t=考古</item></filters>"#).unwrap();
+        std::fs::write(
+            &path,
+            r#"<filters><item enabled="true">t=考古</item></filters>"#,
+        )
+        .unwrap();
         let second = root.join("more.xml");
-        std::fs::write(&second, "<filters><item>t=考古</item><item>r=/^ABC$/</item></filters>").unwrap();
+        std::fs::write(
+            &second,
+            "<filters><item>t=考古</item><item>r=/^ABC$/</item></filters>",
+        )
+        .unwrap();
         app.blocked_words = "已有".into();
         for added in [2, 0] {
             ctx.frame(&mut target, &mut app);
@@ -3543,7 +3898,10 @@ mod ui_tests {
         }
         click(&mut ctx, &mut target, &mut app, "应用");
         flush(&mut app);
-        assert_eq!(crate::danmaku::settings(&root)["blockedWords"], json!(["已有", "考古", "r=^ABC$"]));
+        assert_eq!(
+            crate::danmaku::settings(&root)["blockedWords"],
+            json!(["已有", "考古", "r=^ABC$"])
+        );
         drop(app);
         fs_cleanup(&root);
     }
@@ -3564,7 +3922,10 @@ mod ui_tests {
         ctx.frame(&mut target, &mut app);
         click(&mut ctx, &mut target, &mut app, "应用");
         flush(&mut app);
-        assert_eq!(crate::danmaku::settings(&root)["blockedWords"], json!(["剧透", "广告"]));
+        assert_eq!(
+            crate::danmaku::settings(&root)["blockedWords"],
+            json!(["剧透", "广告"])
+        );
         ctx.frame(&mut target, &mut app);
         click(&mut ctx, &mut target, &mut app, "屏蔽词");
         ctx.frame(&mut target, &mut app);
@@ -3573,7 +3934,10 @@ mod ui_tests {
         assert!(app.blocked_words.is_empty());
         click(&mut ctx, &mut target, &mut app, "取消");
         flush(&mut app);
-        assert_eq!(crate::danmaku::settings(&root)["blockedWords"], json!(["剧透", "广告"]));
+        assert_eq!(
+            crate::danmaku::settings(&root)["blockedWords"],
+            json!(["剧透", "广告"])
+        );
         drop(app);
         fs_cleanup(&root);
     }
@@ -3685,6 +4049,44 @@ mod ui_tests {
         fs_cleanup(&root);
     }
     #[test]
+    fn danmaku_area_presets_are_visible_and_persisted() {
+        let root = std::env::temp_dir().join(format!("rife-area-ui-{}", uuid::Uuid::new_v4()));
+        let c = Arc::new(Controller::open(root.clone()).unwrap());
+        let mut app = Desktop::new(c, 10000);
+        let mut ctx = Context::new(d::theme());
+        let mut target = Offscreen::with_fonts(1240., 1200., 1., &d::fonts()).unwrap();
+        for _ in 0..3 {
+            ctx.frame(&mut target, &mut app);
+        }
+        click(&mut ctx, &mut target, &mut app, "打开设置");
+        for _ in 0..3 {
+            ctx.frame(&mut target, &mut app);
+        }
+        for label in ["10%", "25%", "50%", "75%", "100%"] {
+            assert!(
+                ctx.accessibility()
+                    .nodes
+                    .iter()
+                    .any(|(_, n)| n.label() == Some(label)),
+                "Missing area preset {label}"
+            );
+        }
+        for (label, expected) in [
+            ("10%", 10),
+            ("25%", 25),
+            ("50%", 50),
+            ("75%", 75),
+            ("100%", 100),
+        ] {
+            click(&mut ctx, &mut target, &mut app, label);
+            assert_eq!(app.danmaku["area"], expected);
+            flush(&mut app);
+            assert_eq!(crate::danmaku::settings(&root)["area"], expected);
+        }
+        drop(app);
+        fs_cleanup(&root);
+    }
+    #[test]
     fn native_ui_navigation_controls_damage_and_idle() {
         let root = std::env::temp_dir().join(format!("rife-ui-{}", uuid::Uuid::new_v4()));
         let c = Arc::new(Controller::open(root.clone()).unwrap());
@@ -3752,10 +4154,14 @@ mod ui_tests {
         }
         for (label, multiplier) in [("2×", 2), ("3×", 3), ("4×", 4), ("关闭", 1)] {
             // Both rows share multiplier labels. Click the lower one.
-            let b = ctx.accessibility().nodes.iter()
+            let b = ctx
+                .accessibility()
+                .nodes
+                .iter()
                 .filter(|(_, n)| n.label() == Some(label))
                 .filter_map(|(_, n)| n.bounds())
-                .max_by(|a, b| a.y0.total_cmp(&b.y0)).unwrap();
+                .max_by(|a, b| a.y0.total_cmp(&b.y0))
+                .unwrap();
             ctx.input.pointer = Some((((b.x0 + b.x1) / 2.) as f32, ((b.y0 + b.y1) / 2.) as f32));
             (ctx.input.pressed, ctx.input.down) = (true, true);
             ctx.frame(&mut target, &mut app);

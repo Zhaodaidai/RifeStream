@@ -775,7 +775,7 @@ pub fn start(
         }
         atomic_json(
             &directory.join("tracks.json"),
-            &json!({"session_id":session,"revision":1,"state":"loading","source_start":start,"duration":media.duration,"timestamp_base":1.4,"subtitle_url":null,"danmaku_url":null,"danmaku_delay":0.0}),
+            &json!({"session_id":session,"revision":1,"state":"loading","source_start":start,"duration":media.duration,"timestamp_base":1.4,"subtitle_url":null,"danmaku_url":null}),
         )?;
         if settings.mobile_audio_output == "server" && (media.has_audio || media.audio.is_some()) {
             pending_audio = Some(PendingAudio { media: media.clone(), start });

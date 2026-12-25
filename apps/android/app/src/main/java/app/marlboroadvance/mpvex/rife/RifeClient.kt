@@ -74,7 +74,7 @@ class RifeClient(input: String) {
     fun field(key: String) = json.optString(key).takeIf { it.isNotBlank() && it != "null" }
     val tracks = t?.let {
       RifeTracks(it.optString("revision"), RifeProtocol.media(base, it.optString("subtitle_url")),
-        RifeProtocol.media(base, it.optString("danmaku_url")), it.optDouble("timestamp_base", 1.4), it.optDouble("danmaku_delay", 0.0), RifeProtocol.media(base, it.optString("danmaku_data_url")))
+        RifeProtocol.media(base, it.optString("danmaku_url")), it.optDouble("timestamp_base", 1.4), RifeProtocol.media(base, it.optString("danmaku_data_url")))
     }
     return RifeState(RifeProtocol.media(base, field("mobile_url")), field("session_id"),
       json.optDouble("playback_id").takeIf(Double::isFinite), json.optJSONObject("current")?.optString("title")?.takeIf(String::isNotBlank) ?: "rife",

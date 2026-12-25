@@ -30,7 +30,7 @@ if($Rife){
 $env:RIFE_DANMAKU=Join-Path $Work 'control.json'
 $entries=@(0..35|ForEach-Object{@{time=0.;end=80.;mode=1;color=16777215;width=180.;y=($_%12)*38.;text="native smooth motion $_"}})
 JsonFile 'data.json' @{settings=@{};entries=$entries}
-JsonFile 'control.json' @{revision=1;session_id='native-test';data_path=(Join-Path $Work 'data.json');settings=@{enabled=$true;fontSize=24;opacity=80;delay=0};state='ready';count=36;scheduled=36}
+JsonFile 'control.json' @{revision=1;session_id='native-test';data_path=(Join-Path $Work 'data.json');settings=@{enabled=$true;fontSize=24};state='ready';count=36;scheduled=36}
 $mpv=$null;$overlay=$null;$ipc=$null
 try {
     $mpv=Start-Process "$root/dist/rife-desktop/runtime/mpv-native/mpv.exe" -ArgumentList (@('--no-config','--load-scripts=no','--vo=gpu-next','--gpu-api=vulkan','--audio=no','--force-window=yes','--geometry=960x540','--keep-open=yes',"--input-ipc-server=\\.\pipe\$pipeName","--script=$root/native/mpv/danmaku.lua",'--msg-level=all=warn','--hwdec=nvdec','--hwdec-software-fallback=no') + $filter + @((Join-Path $Work 'synthetic.mp4'))) -PassThru -RedirectStandardOutput (Join-Path $Work 'mpv.stdout') -RedirectStandardError (Join-Path $Work 'mpv.stderr')
@@ -40,7 +40,14 @@ try {
     $reader=[IO.StreamReader]::new($ipc,$utf8,$false,4096,$true)
     function Command($cmd){$writer.WriteLine((@{command=$cmd}|ConvertTo-Json -Depth 12 -Compress));do{$line=$reader.ReadLine();if($null -eq $line){throw 'ipc closed'};$v=$line|ConvertFrom-Json}while($null -eq $v.error);if($v.error -ne 'success'){throw ($line+' command='+($cmd|ConvertTo-Json -Compress))};return $v.data}
     $overlay=Start-Process $Executable -ArgumentList @('--pc-danmaku','--pid',$mpv.Id,'--ipc',"\\.\pipe\$pipeName",'--report',(Join-Path $Work 'report.json'),'--capture',(Join-Path $Work 'glyphs.png')) -PassThru -RedirectStandardOutput (Join-Path $Work 'overlay.stdout') -RedirectStandardError (Join-Path $Work 'overlay.stderr')
-    Start-Sleep -Seconds 8
+    Start-Sleep -Seconds 3
+    $overlay.Refresh()
+    $cpuStart = $overlay.TotalProcessorTime.TotalMilliseconds
+    $sampleClock = [Diagnostics.Stopwatch]::StartNew()
+    Start-Sleep -Seconds 5
+    $overlay.Refresh()
+    $cpuMilliseconds = $overlay.TotalProcessorTime.TotalMilliseconds - $cpuStart
+    $cpuSampleSeconds = $sampleClock.Elapsed.TotalSeconds
     if($overlay.HasExited){throw "native exited: $([IO.File]::ReadAllText((Join-Path $Work 'overlay.stderr')))"}
     $steady=Get-Content (Join-Path $Work 'report.json') -Raw|ConvertFrom-Json
     if($steady.submitted -lt 30 -or $steady.fps -lt 20){throw "no frame cadence: $($steady|ConvertTo-Json -Compress)"}
@@ -51,11 +58,15 @@ try {
     Command @('set_property','pause',$true)|Out-Null
     Start-Sleep -Seconds 2
     $a=Get-Content (Join-Path $Work 'report.json') -Raw|ConvertFrom-Json
-    Start-Sleep -Milliseconds 500
-    Command @('set_property','pause',$true)|Out-Null
-    Start-Sleep -Milliseconds 600
+    $pauseDeadline=[Diagnostics.Stopwatch]::StartNew()
+    do {
+        Start-Sleep -Milliseconds 250
+        $a=Get-Content (Join-Path $Work 'report.json') -Raw|ConvertFrom-Json
+    } while($a.moving -and $pauseDeadline.Elapsed.TotalSeconds -lt 8)
+    if($a.moving){throw 'pause state did not reach native renderer'}
+    Start-Sleep -Milliseconds 750
     $b=Get-Content (Join-Path $Work 'report.json') -Raw|ConvertFrom-Json
-    if($a.moving -or $a.submitted -ne $b.submitted){throw 'pause did not stop submissions'}
+    if($a.submitted -ne $b.submitted){throw 'pause did not stop submissions'}
     Command @('set_property','pause',$false)|Out-Null
     Command @('set_property','speed',2.0)|Out-Null
     Start-Sleep -Seconds 2
@@ -71,8 +82,11 @@ try {
     if(-not $resumed.shown -or -not $resumed.moving){throw 'toggle did not resume compositor'}
     Command @('set_property','speed',1.0)|Out-Null
     Command @('seek',3.0,'absolute+exact')|Out-Null
-    Start-Sleep -Seconds 2
-    $seek=Get-Content (Join-Path $Work 'report.json') -Raw|ConvertFrom-Json
+    $seekDeadline=[Diagnostics.Stopwatch]::StartNew()
+    do {
+        Start-Sleep -Milliseconds 100
+        $seek=Get-Content (Join-Path $Work 'report.json') -Raw|ConvertFrom-Json
+    } while(((-not $seek.moving) -or $seek.position -lt 3) -and $seekDeadline.Elapsed.TotalSeconds -lt 8)
     if(-not $seek.moving -or $seek.position -lt 3 -or $seek.position -gt 6){throw "seek sync invalid: $($seek.position)"}
     Command @('set_property','window-scale',0.5)|Out-Null
     Start-Sleep -Seconds 2
@@ -86,7 +100,7 @@ try {
     if(-not $overlay.WaitForExit(10000)){throw 'Native compositor did not exit with MPV'}
     $overlay.Refresh()
     if($null -ne $overlay.ExitCode -and $overlay.ExitCode -ne 0){throw ("Native compositor failed on shutdown: $($overlay.ExitCode) $([IO.File]::ReadAllText((Join-Path $Work 'overlay.stderr')))")}
-    JsonFile 'result.json' @{passed=$true;hwdec=$hwdec;outputFps=$outputFps;seek=$seek;reloaded=$reloaded;steady=$steady;fast=$fast;paused=$a;resumed=$resumed;capture=(Join-Path $Work 'glyphs.png')}
+    JsonFile 'result.json' @{passed=$true;cpuMilliseconds=$cpuMilliseconds;cpuSampleSeconds=$cpuSampleSeconds;singleCorePercent=($cpuMilliseconds / ($cpuSampleSeconds * 10));hwdec=$hwdec;outputFps=$outputFps;seek=$seek;reloaded=$reloaded;steady=$steady;fast=$fast;paused=$a;resumed=$resumed;capture=(Join-Path $Work 'glyphs.png')}
     Write-Output "Evidence: $Work"
     Get-Content (Join-Path $Work 'result.json') -Raw
 } finally {
