@@ -44,19 +44,24 @@ impl Clock {
         // pending error, even when MPV stops reporting timestamps for a while.
         let elapsed = at.saturating_duration_since(self.at).as_secs_f64();
         let advance = elapsed * self.speed;
-        let limit = advance * 0.025;
-        self.position
-            + advance
-            + (self.correction * (1. - (-elapsed / 0.35).exp())).clamp(-limit, limit)
+        let limit = advance * 0.02;
+        self.position + advance + self.correction.clamp(-limit, limit)
     }
     pub(super) fn update(&mut self, name: &str, data: &Value) {
         self.update_at(name, data, Instant::now());
     }
     fn update_at(&mut self, name: &str, data: &Value, at: Instant) {
         let predicted = self.time_at(at);
+        let elapsed = at.saturating_duration_since(self.at).as_secs_f64();
+        let consumed = if self.moving() {
+            self.correction
+                .clamp(-elapsed * self.speed * 0.02, elapsed * self.speed * 0.02)
+        } else {
+            0.
+        };
+        self.correction -= consumed;
         self.at = at;
         self.position = predicted;
-        self.correction = 0.;
         match name {
             "time-pos" => {
                 if let Some(p) = data.as_f64().filter(|v| v.is_finite()) {
@@ -65,6 +70,7 @@ impl Clock {
                         self.correction = error;
                     } else {
                         self.position = p;
+                        self.correction = 0.;
                     }
                     self.synced = !self.seeking && !self.idle;
                 } else {
@@ -74,10 +80,12 @@ impl Clock {
             "pause" => self.paused = data.as_bool().unwrap_or(true),
             "paused-for-cache" => self.buffering = data.as_bool().unwrap_or(false),
             "seeking" => {
+                self.correction = 0.;
                 self.seeking = data.as_bool().unwrap_or(false);
                 self.synced = false;
             }
             "idle-active" => {
+                self.correction = 0.;
                 self.idle = data.as_bool().unwrap_or(true);
                 self.synced = false;
             }
@@ -127,6 +135,24 @@ mod tests {
         assert_eq!(clock.time_at(start), 29.9);
         clock.update_at("time-pos", &json!(12.), start);
         assert_eq!(clock.time_at(start), 12.);
+    }
+    #[test]
+    fn clock_converges_despite_frequent_ipc_samples_and_state_notifications() {
+        for hz in [24, 60, 120, 240] {
+            let mut c = Clock::default();
+            let start = c.at;
+            c.update_at("idle-active", &json!(false), start);
+            c.update_at("pause", &json!(false), start);
+            c.update_at("time-pos", &json!(10.), start);
+            for i in 1..=hz * 8 {
+                let t = i as f64 / hz as f64;
+                let at = start + Duration::from_secs_f64(t);
+                c.update_at("time-pos", &json!(10. + t - 0.08), at);
+                c.update_at("speed", &json!(1.), at);
+            }
+            let error = c.time_at(start + Duration::from_secs(8)) - 17.92;
+            assert!(error.abs() < 0.002, "{hz} Hz drift: {error}");
+        }
     }
     #[test]
     fn clock_pause_buffer_seek_and_speed() {

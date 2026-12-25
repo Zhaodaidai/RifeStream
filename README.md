@@ -16,7 +16,7 @@ Windows 原生桌面控制程序。前端采用 [CPUI](https://github.com/DEEIX-
 - 本地启用 FXFG 时默认预取同一对源帧内的下一张 RIFE 帧。预取深度为 1，切换视频或跳转时清空。启动桌面程序前设置 `RIFE_ASYNC=0` 可关闭预取。设置 `RIFE_TIMING=1` 后，结束播放时 MPV 日志会输出最近最多 2048 个样本的 P50/P95/P99（毫秒）。`rife` 和 `fxfg` 为各阶段主机耗时，`anchor-wait` 为取插帧结果的等待时间，`batch` 为滤镜准备一批输出的时间，均不代表屏幕实际呈现间隔。
 - 片头/片尾跳过、可选 1080p 缩放、主/备用解析接口管理。
 - 哔哩哔哩、腾讯、爱奇艺、优酷、芒果目录适配代码采用 Rust；网络接口可用性随平台变化，未把代码迁移等同于五平台实网验收。
-- 源字幕与字体采用无损侧文件；PC 使用 Rust 独立 GPU 弹幕层，APP 使用 AkDanmaku，两端由 Rust 服务端统一管理数据和设置。ASS 保留为 PC 故障回退。
+- 源字幕与字体采用无损侧文件；PC 使用 Rust 独立 GPU 弹幕层，APP 使用 AkDanmaku，两端由 Rust 服务端统一管理数据和设置。PC 仅保留原生 GPU 呈现路径，不做 ASS/OSD 回退。
 
 数据平面继续使用已验证的原生 MPV + NVDEC → CUDA 原生 RIFE → 本地显示，或 NVENC → 连续 HTTP MPEG-TS + AAC。HEVC Main10/P010 保持 10-bit，服务端不使用 HLS 输出。MPV 的 C/C++ 适配层调用与 Frelio 相同的 AnimeJaNai 原生 CUDA 内核；Android APP 为 Kotlin/libmpv。
 

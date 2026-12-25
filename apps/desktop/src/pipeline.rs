@@ -82,7 +82,6 @@ pub fn check(root: &Path) -> Result<()> {
         "status.lua",
         "rife_queue.lua",
         "danmaku.lua",
-        "danmaku_native.lua",
     ] {
         let path = root.join("resources/mpv").join(script);
         if !path.is_file() {
@@ -691,6 +690,10 @@ pub fn start(
             "--script={}",
             root.join("resources/mpv/rife_queue.lua").display()
         ));
+        args.push(format!(
+            "--script={}",
+            root.join("resources/mpv/danmaku.lua").display()
+        ));
     }
     let mut mux = None;
     let mut pending_audio = None;
@@ -781,15 +784,6 @@ pub fn start(
         args.push(format!(
             "--input-ipc-server=\\\\.\\pipe\\rife-danmaku-{session}"
         ));
-        env.insert("RIFE_PC_DANMAKU".into(), "1".into());
-        env.insert(
-            "RIFE_PC_DANMAKU_DIR".into(),
-            root.join("resources/mpv").to_string_lossy().into(),
-        );
-        args.push(format!(
-            "--script={}",
-            root.join("resources/mpv/danmaku.lua").display()
-        ));
         env.insert(
             "RIFE_DANMAKU".into(),
             directory
@@ -855,28 +849,32 @@ pub fn start(
     } else {
         None
     };
-    let mut danmaku = None;
-    if !mobile {
+    // One native compositor per MPV process; it follows queue context changes.
+    let danmaku = if !mobile {
         let report = root.join(format!("var/pc-danmaku-{}.json", player.id()));
         let overlay_log = fs::File::create(directory.join("pc-danmaku.log"))?;
         match command(std::env::current_exe()?)
             .arg("--pc-danmaku")
             .arg("--pid")
             .arg(player.id().to_string())
-            .arg("--ipc")
-            .arg(format!("\\\\.\\pipe\\rife-danmaku-{session}"))
+            .arg("--ipc").arg(format!("\\\\.\\pipe\\rife-danmaku-{session}"))
             .arg("--report")
             .arg(report)
             .stdout(overlay_log.try_clone()?)
             .stderr(overlay_log)
             .spawn()
         {
-            Ok(overlay) => danmaku = Some(OwnedChild(overlay)),
+            Ok(child) => Some(OwnedChild(child)),
             Err(error) => {
-                let _ = fs::write(directory.join("pc-danmaku-error.log"), error.to_string());
+                let mut player = player;
+                let _ = player.kill();
+                let _ = player.wait();
+                return Err(error).context("Unable to start native danmaku compositor");
             }
         }
-    }
+    } else {
+        None
+    };
     atomic_json(
         &directory.join("launch.json"),
         &json!({"args":args,"environment":env}),

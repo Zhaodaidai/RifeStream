@@ -1866,7 +1866,7 @@ impl Desktop {
                 ("fontSize", "字号", 12., 36.),
                 ("opacity", "不透明度 %", 10., 100.),
                 ("area", "显示区域 %", 25., 100.),
-                ("speed", "速度", 0.1, 2.),
+                ("scrollTime", "滚动时长（秒，越小越快）", 4., 20.),
                 ("delay", "延迟秒", -120., 120.),
             ] {
                 let mut value = self.danmaku[key].as_f64().unwrap_or(lo);

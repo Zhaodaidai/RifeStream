@@ -1,6 +1,6 @@
-//! Physical-pixel glyph phase cache; DWM composition is independent of video inference.
+//! Cached glyphs translated continuously on a vsynced, waitable composition swap chain.
 use super::{Entry, Scene, Viewport};
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use std::{
     collections::{HashMap, HashSet},
     path::Path,
@@ -25,17 +25,9 @@ const MAX_CACHE_ENTRIES: usize = 1024;
 const MAX_LAYOUTS: usize = 2048;
 struct TextLayout {
     layout: IDWriteTextLayout,
-    commands: Option<ID2D1CommandList>,
     width: f32,
     height: f32,
     touched: u64,
-}
-// Rasterize the fractional horizontal phase into the glyph itself, then copy at whole pixels.
-// This avoids filtering an already antialiased texture while keeping quarter-pixel motion.
-fn pixel_phase(x: f32, y: f32, phases: u8) -> (f32, f32, u8) {
-    let n = i64::from(phases);
-    let q = (x * f32::from(phases)).round() as i64;
-    (q.div_euclid(n) as f32, y.round(), q.rem_euclid(n) as u8)
 }
 struct Label {
     bitmap: ID2D1Bitmap1,
@@ -54,15 +46,15 @@ pub struct Renderer {
     _composition: IDCompositionDevice,
     _root: IDCompositionVisual,
     _target: IDCompositionTarget,
-    cache: HashMap<(usize, u8), Label>,
+    cache: HashMap<usize, Label>,
     layouts: HashMap<usize, TextLayout>,
     visible: HashSet<usize>,
     outline: ID2D1SolidColorBrush,
     fill: ID2D1SolidColorBrush,
     format: Option<IDWriteTextFormat>,
-    placements: Vec<(usize, f32, f32, u8)>,
+    placements: Vec<(usize, f32, f32)>,
     font_key: u32,
-    phases: u8,
+    frame_ready: HANDLE,
     cache_bytes: usize,
     tick: u64,
     size: (u32, u32),
@@ -103,12 +95,18 @@ impl Renderer {
                     Scaling: DXGI_SCALING_STRETCH,
                     SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
                     AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+                    Flags: DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32,
                     ..Default::default()
                 },
                 None,
             )?;
-            let dxgi2: IDXGIDevice1 = dxgi.cast()?;
-            dxgi2.SetMaximumFrameLatency(1)?;
+            let swap2: IDXGISwapChain2 = swap.cast()?;
+            swap2.SetMaximumFrameLatency(1)?;
+            let frame_ready = swap2.GetFrameLatencyWaitableObject();
+            ensure!(
+                !frame_ready.is_invalid(),
+                "DXGI frame latency handle unavailable"
+            );
             let factory: ID2D1Factory1 =
                 D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
             let d2d = factory.CreateDevice(&dxgi)?;
@@ -158,7 +156,7 @@ impl Renderer {
                 format: None,
                 placements: Vec::new(),
                 font_key: 0,
-                phases: 4,
+                frame_ready,
                 cache_bytes: 0,
                 tick: 0,
                 size: (1, 1),
@@ -188,6 +186,9 @@ impl Renderer {
             Ok(())
         }
     }
+    pub fn frame_ready(&self) -> HANDLE {
+        self.frame_ready
+    }
     pub fn resize(&mut self, width: u32, height: u32) -> Result<()> {
         if self.size == (width, height) {
             return Ok(());
@@ -200,7 +201,7 @@ impl Renderer {
                 width,
                 height,
                 DXGI_FORMAT_UNKNOWN,
-                DXGI_SWAP_CHAIN_FLAG(0),
+                DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
             )?;
             self.bind_target()?;
         }
@@ -214,7 +215,6 @@ impl Renderer {
         self.cache_bytes = 0;
         self.format = None;
         self.font_key = 0;
-        self.phases = 4;
     }
     fn layout(&mut self, index: usize, entry: &Entry, font: f32) -> Result<()> {
         if let Some(layout) = self.layouts.get_mut(&index) {
@@ -231,7 +231,7 @@ impl Renderer {
             {
                 self.layouts.remove(&key);
             } else {
-                return Ok(());
+                anyhow::bail!("Visible danmaku exceeds text layout budget");
             }
         }
         unsafe {
@@ -261,7 +261,6 @@ impl Renderer {
                 index,
                 TextLayout {
                     layout,
-                    commands: None,
                     width: (metrics.widthIncludingTrailingWhitespace.ceil() + 6.).clamp(1., 16384.),
                     height: (metrics.height.ceil() + 6.).max(1.),
                     touched: self.tick,
@@ -309,8 +308,8 @@ impl Renderer {
             );
         }
     }
-    fn bitmap(&mut self, index: usize, phase: u8, color: u32) -> Result<()> {
-        let key = (index, phase);
+    fn bitmap(&mut self, index: usize, color: u32) -> Result<()> {
+        let key = index;
         if let Some(label) = self.cache.get_mut(&key) {
             label.touched = self.tick;
             return Ok(());
@@ -320,20 +319,20 @@ impl Renderer {
         };
         let (layout, width, height) = (text.layout.clone(), text.width, text.height);
         let bytes = width as usize * height as usize * 4;
-        if bytes > MAX_CACHE_BYTES {
-            return Ok(());
-        }
+        ensure!(
+            bytes <= MAX_CACHE_BYTES,
+            "Danmaku label exceeds GPU cache budget"
+        );
         while self.cache.len() >= MAX_CACHE_ENTRIES || self.cache_bytes + bytes > MAX_CACHE_BYTES {
             // Never evict a visible comment just to rebuild it on the following display tick.
             let victim = self
                 .cache
                 .iter()
-                .filter(|((i, _), _)| !self.visible.contains(i))
+                .filter(|(i, _)| !self.visible.contains(i))
                 .min_by_key(|(_, v)| v.touched)
                 .map(|(k, _)| *k);
-            let Some(victim) = victim else {
-                return Ok(());
-            };
+            let victim = victim
+                .ok_or_else(|| anyhow::anyhow!("Visible danmaku exceeds GPU cache budget"))?;
             self.cache_bytes -= self.cache.remove(&victim).unwrap().bytes;
         }
         unsafe {
@@ -358,13 +357,7 @@ impl Renderer {
             self.context.SetTarget(&bitmap);
             self.context.BeginDraw();
             self.context.Clear(Some(&D2D1_COLOR_F::default()));
-            self.paint_text(
-                &layout,
-                color,
-                f32::from(phase) / f32::from(self.phases),
-                0.,
-                1.,
-            );
+            self.paint_text(&layout, color, 0., 0., 1.);
             self.context.EndDraw(None, None)?;
             self.context.SetTarget(self.target.as_ref().unwrap());
             self.cache_bytes += bytes;
@@ -381,66 +374,7 @@ impl Renderer {
         }
         Ok(())
     }
-    fn vector_commands(&mut self, index: usize, color: u32) -> Result<()> {
-        let Some(text) = self.layouts.get(&index) else {
-            return Ok(());
-        };
-        if text.commands.is_some() {
-            return Ok(());
-        }
-        let layout = text.layout.clone();
-        unsafe {
-            let commands = self.context.CreateCommandList()?;
-            self.context.SetTarget(&commands);
-            self.context.BeginDraw();
-            // Command lists retain their resources: use immutable brushes rather than the mutable bitmap-raster brushes.
-            let black = self.context.CreateSolidColorBrush(
-                &D2D1_COLOR_F {
-                    r: 0.,
-                    g: 0.,
-                    b: 0.,
-                    a: 1.,
-                },
-                None,
-            )?;
-            let brush = self.context.CreateSolidColorBrush(
-                &D2D1_COLOR_F {
-                    r: ((color >> 16) & 255) as f32 / 255.,
-                    g: ((color >> 8) & 255) as f32 / 255.,
-                    b: (color & 255) as f32 / 255.,
-                    a: 1.,
-                },
-                None,
-            )?;
-            for (x, y) in [(2., 3.), (4., 3.), (3., 2.), (3., 4.)] {
-                self.context.DrawTextLayout(
-                    Vector2 { X: x, Y: y },
-                    &layout,
-                    &black,
-                    D2D1_DRAW_TEXT_OPTIONS_NO_SNAP,
-                );
-            }
-            self.context.DrawTextLayout(
-                Vector2 { X: 3., Y: 3. },
-                &layout,
-                &brush,
-                D2D1_DRAW_TEXT_OPTIONS_NO_SNAP,
-            );
-            self.context.EndDraw(None, None)?;
-            commands.Close()?;
-            self.context.SetTarget(self.target.as_ref().unwrap());
-            self.layouts.get_mut(&index).unwrap().commands = Some(commands);
-        }
-        Ok(())
-    }
-    fn position(
-        e: &Entry,
-        width: f32,
-        scene: &Scene,
-        time: f64,
-        viewport: Viewport,
-        phases: u8,
-    ) -> (f32, f32, u8) {
+    fn position(e: &Entry, width: f32, scene: &Scene, time: f64, viewport: Viewport) -> (f32, f32) {
         let scale = viewport.height / 720.;
         let x = if e.mode == 1 {
             let fraction = ((time - scene.settings.delay - e.time) / (e.end - e.time)) as f32;
@@ -453,7 +387,7 @@ impl Renderer {
         } else {
             e.y * scale
         };
-        pixel_phase(viewport.x + x, viewport.y + y, phases)
+        (viewport.x + x, viewport.y + y)
     }
     // Rebuild the working set at membership/size changes, not at display rate.
     fn prepare_layouts(&mut self, scene: &Scene, indices: &[usize], font: f32) -> Result<()> {
@@ -461,27 +395,6 @@ impl Renderer {
         self.visible.extend(indices.iter().copied());
         for &i in indices {
             self.layout(i, &scene.entries[i], font)?;
-        }
-        let working_bytes: usize = indices
-            .iter()
-            .filter_map(|i| self.layouts.get(i))
-            .map(|l| l.width as usize * l.height as usize * 4)
-            .sum();
-        // Adapt phase count under density/4K load, with headroom before upgrading to prevent cache churn.
-        let desired = [4u8, 2]
-            .into_iter()
-            .find(|&n| {
-                working_bytes.saturating_mul(n as usize) <= MAX_CACHE_BYTES
-                    && indices.len().saturating_mul(n as usize) <= MAX_CACHE_ENTRIES
-            })
-            .unwrap_or(2);
-        if desired < self.phases
-            || desired > self.phases
-                && working_bytes.saturating_mul(desired as usize) <= MAX_CACHE_BYTES * 3 / 4
-        {
-            self.cache.clear();
-            self.cache_bytes = 0;
-            self.phases = desired;
         }
         Ok(())
     }
@@ -508,19 +421,9 @@ impl Renderer {
         self.placements.clear();
         for &i in indices {
             if let Some(layout) = self.layouts.get(&i) {
-                let (x, y, phase) = Self::position(
-                    &scene.entries[i],
-                    layout.width,
-                    scene,
-                    time,
-                    viewport,
-                    self.phases,
-                );
-                self.placements.push((i, x, y, phase));
-                self.bitmap(i, phase, scene.entries[i].color)?;
-                if !self.cache.contains_key(&(i, phase)) {
-                    self.vector_commands(i, scene.entries[i].color)?;
-                }
+                let (x, y) = Self::position(&scene.entries[i], layout.width, scene, time, viewport);
+                self.placements.push((i, x, y));
+                self.bitmap(i, scene.entries[i].color)?;
             }
         }
         let opacity = (scene.settings.opacity / 100.).clamp(0., 1.);
@@ -536,8 +439,9 @@ impl Renderer {
                 },
                 D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
             );
-            for &(i, x, y, phase) in &self.placements {
-                if let Some(label) = self.cache.get(&(i, phase)) {
+            for &(i, x, y) in &self.placements {
+                if let Some(label) = self.cache.get(&i) {
+                    // Continuous translation: no pixel rounding, phase switching or nearest filtering.
                     self.context.DrawBitmap(
                         &label.bitmap,
                         Some(&D2D_RECT_F {
@@ -547,45 +451,10 @@ impl Renderer {
                             bottom: y + label.height,
                         }),
                         opacity,
-                        D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                        D2D1_INTERPOLATION_MODE_LINEAR,
                         None,
                         None,
                     );
-                } else {
-                    let layout = &self.layouts[&i];
-                    // Under extreme load, reuse the shaped layout directly instead of cycling GPU allocations.
-                    // Keep global opacity identical to the cached texture path, including overlapping outline passes.
-                    if opacity < 1. {
-                        self.context.PushLayer(
-                            &D2D1_LAYER_PARAMETERS1 {
-                                contentBounds: D2D_RECT_F {
-                                    left: x,
-                                    top: y,
-                                    right: x + layout.width,
-                                    bottom: y + layout.height,
-                                },
-                                maskTransform: windows_numerics::Matrix3x2::identity(),
-                                opacity,
-                                ..Default::default()
-                            },
-                            None,
-                        );
-                    }
-                    if let Some(commands) = &layout.commands {
-                        self.context.DrawImage(
-                            commands,
-                            Some(&Vector2 {
-                                X: x + f32::from(phase) / f32::from(self.phases),
-                                Y: y,
-                            }),
-                            None,
-                            D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
-                            D2D1_COMPOSITE_MODE_SOURCE_OVER,
-                        );
-                    }
-                    if opacity < 1. {
-                        self.context.PopLayer();
-                    }
                 }
             }
             self.context.PopAxisAlignedClip();
@@ -593,7 +462,7 @@ impl Renderer {
             if let Some(path) = capture {
                 self.capture(path)?;
             }
-            self.swap.Present(0, DXGI_PRESENT(0)).ok()?;
+            self.swap.Present(1, DXGI_PRESENT(0)).ok()?;
         }
         Ok(())
     }
@@ -636,22 +505,42 @@ impl Renderer {
 }
 use std::fs::File;
 
+impl Drop for Renderer {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.frame_ready);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn subpixel_positions_are_monotonic_and_bounded_across_zero() {
-        for phases in [1u8, 2, 4] {
-            let mut previous = f32::NEG_INFINITY;
-            for i in -10000..10000 {
-                let x = i as f32 / 37.;
-                let (pixel, y, phase) = pixel_phase(x, 12.4, phases);
-                let actual = pixel + f32::from(phase) / f32::from(phases);
-                assert!(actual >= previous);
-                assert!((actual - x).abs() <= 0.5 / f32::from(phases) + 0.0001);
-                assert_eq!(y, 12.);
-                assert!(phase < phases);
-                previous = actual;
+    fn continuous_positions_have_uniform_velocity_at_all_refresh_rates() {
+        let scene = Scene::default();
+        let e = Entry {
+            time: 1.,
+            end: 9.,
+            text: String::new(),
+            mode: 1,
+            color: 0xffffff,
+            width: 72.,
+            y: 0.,
+        };
+        let viewport = Viewport {
+            x: 0.,
+            y: 0.,
+            width: 1920.,
+            height: 1080.,
+        };
+        for hz in [60, 120, 144, 165, 240, 360] {
+            let step = (viewport.width + 72.) / 8. / hz as f32;
+            let mut last = Renderer::position(&e, 72., &scene, 1., viewport).0;
+            for i in 1..hz * 8 {
+                let x = Renderer::position(&e, 72., &scene, 1. + i as f64 / hz as f64, viewport).0;
+                assert!((last - x - step).abs() < 0.0005, "{hz} Hz: {}", last - x);
+                last = x;
             }
         }
     }

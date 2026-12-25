@@ -23,9 +23,12 @@ if ($Executable) {
 }
 $Resources = Join-Path $Destination 'resources\mpv'
 New-Item -ItemType Directory -Force -Path $Resources | Out-Null
-foreach ($Script in @('status.lua','rife_queue.lua','danmaku.lua','danmaku_native.lua')) {
+foreach ($Script in @('status.lua','rife_queue.lua','danmaku.lua')) {
     Copy-Item -LiteralPath (Join-Path "$ProjectRoot\native\mpv" $Script) -Destination (Join-Path $Resources $Script) -Force
 }
+# Retire the obsolete PC fallback bridge from existing portable installations.
+$ObsoleteBridge = Join-Path $Resources 'danmaku_native.lua'
+if (Test-Path -LiteralPath $ObsoleteBridge) { Remove-Item -LiteralPath $ObsoleteBridge -Force }
 # Preserve fast drag previews, but finish a split-track drag with an exact seek.
 $Timeline = Join-Path $Destination 'runtime/mpv-native/portable_config/scripts/uosc/elements/Timeline.lua'
 if (Test-Path -LiteralPath $Timeline) {

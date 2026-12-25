@@ -4,8 +4,8 @@ mod active;
 mod clock;
 mod gpu;
 use active::ActiveWindow;
-use clock::Clock;
 use anyhow::{Context, Result, bail};
+use clock::Clock;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -21,10 +21,7 @@ use std::{
 use windows::{
     Win32::{
         Foundation::*,
-        Graphics::{
-            Dwm::DwmFlush,
-            Gdi::{BeginPaint, ClientToScreen, EndPaint, PAINTSTRUCT},
-        },
+        Graphics::Gdi::{BeginPaint, ClientToScreen, EndPaint, PAINTSTRUCT},
         System::{Com::*, LibraryLoader::GetModuleHandleW},
         UI::{Accessibility::*, HiDpi::*, WindowsAndMessaging::*},
     },
@@ -113,9 +110,11 @@ impl Scene {
 struct Shared {
     clock: Clock,
     needs_frame_clock: bool,
+    enabled: Option<bool>,
     context: Arc<Value>,
     dimensions: Arc<Value>,
     closed: bool,
+    ended: bool,
 }
 type Writer = Arc<Mutex<File>>;
 fn send_reply(writer: &Writer, command: Value) -> Result<Value> {
@@ -216,6 +215,7 @@ fn observe(mut file: File, shared: Arc<Mutex<Shared>>) -> Result<()> {
         "speed",
         "osd-dimensions",
         "user-data/rife-danmaku-context",
+        "user-data/rife-danmaku-enabled",
     ]
     .iter()
     .enumerate()
@@ -229,6 +229,15 @@ fn observe(mut file: File, shared: Arc<Mutex<Shared>>) -> Result<()> {
             let Ok(v) = serde_json::from_str::<Value>(&line) else {
                 continue;
             };
+            if matches!(
+                v["event"].as_str(),
+                Some("end-file" | "start-file" | "file-loaded")
+            ) {
+                let mut s = shared.lock().unwrap();
+                s.ended = v["event"] != "file-loaded";
+                drop(s);
+                wake();
+            }
             if v["event"] != "property-change" {
                 continue;
             }
@@ -237,6 +246,7 @@ fn observe(mut file: File, shared: Arc<Mutex<Shared>>) -> Result<()> {
             match name {
                 "user-data/rife-danmaku-context" => s.context = Arc::new(v["data"].clone()),
                 "osd-dimensions" => s.dimensions = Arc::new(v["data"].clone()),
+                "user-data/rife-danmaku-enabled" => s.enabled = v["data"].as_bool(),
                 _ => s.clock.update(name, &v["data"]),
             }
             // Context, seek, resize and pause events still wake the window immediately.
@@ -462,6 +472,27 @@ fn run_inner(pid: u32, writer: &Writer, report: &std::path::Path, args: &[String
         writer,
         json!(["set_property", "user-data/rife-pc-danmaku-alive", true]),
     )?;
+    // Diagnostics and IPC writes never block the frame presentation thread.
+    let (diagnostics, updates) = std::sync::mpsc::sync_channel::<Value>(1);
+    let diagnostic_writer = writer.clone();
+    let diagnostic_report = report.to_path_buf();
+    std::thread::spawn(move || {
+        while let Ok(value) = updates.recv() {
+            let _ = crate::model::atomic_json(&diagnostic_report, &value);
+            if send(
+                &diagnostic_writer,
+                json!(["set_property", "user-data/rife-danmaku-native", value]),
+            )
+            .is_err()
+            {
+                break;
+            }
+        }
+    });
+    let mut report_at = Instant::now();
+    let mut frame_times = Vec::<f64>::with_capacity(512);
+    let mut previous_frame = None::<Instant>;
+    let mut submitted = 0u64;
     let mut context = Arc::new(Value::Null);
     let mut scene = Scene::default();
     let mut last_rect = RECT::default();
@@ -470,10 +501,12 @@ fn run_inner(pid: u32, writer: &Writer, report: &std::path::Path, args: &[String
     let mut dirty = true;
     let mut shown = false;
     let mut drawable = false;
+    let mut scene_enabled = true;
     let mut last_moving = false;
     let mut last_time = f64::NAN;
     let mut message = MSG::default();
     let mut captures = 0;
+    let mut present_pending = false;
     let mut scene_retry_at: Option<Instant> = None;
     let capture = args
         .windows(2)
@@ -498,13 +531,43 @@ fn run_inner(pid: u32, writer: &Writer, report: &std::path::Path, args: &[String
                 }
             }
         }
-        let (clock, next_context, dimensions, closed) = {
+        // A hidden/destroyed owner can stop signalling the presentation handle.
+        if shared.lock().unwrap().closed || !unsafe { IsWindow(Some(owner)).as_bool() } {
+            break;
+        }
+        // Wait BEFORE sampling the animation clock. IPC/UI wakeups must not
+        // submit extra frames or disturb the display-paced cadence.
+        if present_pending {
+            if let Some(renderer) = &renderer {
+                let event = unsafe {
+                    MsgWaitForMultipleObjectsEx(
+                        Some(&[renderer.frame_ready()]),
+                        100,
+                        QS_ALLINPUT,
+                        MWMO_INPUTAVAILABLE,
+                    )
+                };
+                if event == WAIT_FAILED {
+                    bail!(
+                        "DXGI frame wait failed: {}",
+                        std::io::Error::last_os_error()
+                    );
+                }
+                if event != WAIT_OBJECT_0 {
+                    continue;
+                }
+            }
+            present_pending = false;
+        }
+        let (clock, next_context, dimensions, closed, enabled, ended) = {
             let s = shared.lock().unwrap();
             (
                 s.clock.clone(),
                 s.context.clone(),
                 s.dimensions.clone(),
                 s.closed,
+                s.enabled,
+                s.ended,
             )
         };
         if closed || !unsafe { IsWindow(Some(owner)).as_bool() } {
@@ -532,12 +595,19 @@ fn run_inner(pid: u32, writer: &Writer, report: &std::path::Path, args: &[String
                     Scene::default()
                 }
             };
-            drawable = scene.settings.enabled && scene.settings.opacity > 0. && !scene.entries.is_empty();
+            scene_enabled = scene.settings.enabled;
+            drawable = scene.settings.opacity > 0. && !scene.entries.is_empty();
             // A pending scene still needs clock events to drive the retry deadline.
             shared.lock().unwrap().needs_frame_clock = drawable || scene_retry_at.is_some();
             if let Some(renderer) = &mut renderer {
                 renderer.invalidate_cache();
             }
+            active_window = ActiveWindow::default();
+            dirty = true;
+        }
+        let effective_enabled = enabled.unwrap_or(scene_enabled);
+        if scene.settings.enabled != effective_enabled {
+            scene.settings.enabled = effective_enabled;
             active_window = ActiveWindow::default();
             dirty = true;
         }
@@ -567,7 +637,9 @@ fn run_inner(pid: u32, writer: &Writer, report: &std::path::Path, args: &[String
         }
         let visible = unsafe { IsWindowVisible(owner).as_bool() && !IsIconic(owner).as_bool() }
             && !clock.idle
-            && drawable;
+            && !ended
+            && drawable
+            && enabled.unwrap_or(scene.settings.enabled);
         let visibility_changed = visible != shown;
         if visibility_changed {
             unsafe {
@@ -597,17 +669,57 @@ fn run_inner(pid: u32, writer: &Writer, report: &std::path::Path, args: &[String
                 slot @ None => slot.insert(gpu::Renderer::new(hwnd)?),
             };
             renderer.resize(width, height)?;
-            renderer.draw(&scene, indices, time, viewport, dirty || changed, capture_path)?;
+            renderer.draw(
+                &scene,
+                indices,
+                time,
+                viewport,
+                dirty || changed,
+                capture_path,
+            )?;
             if capture_path.is_some() {
                 captures += 1;
             }
+            let now = Instant::now();
+            if moving {
+                if let Some(previous) = previous_frame {
+                    frame_times.push(now.duration_since(previous).as_secs_f64() * 1000.);
+                }
+                previous_frame = Some(now);
+            } else {
+                previous_frame = None;
+            }
+            submitted += 1;
+            present_pending = true;
             dirty = false;
         }
-        if moving {
-            unsafe {
-                DwmFlush()?;
-            }
-        } else {
+        if clock_changed || visibility_changed || report_at.elapsed() >= Duration::from_secs(1) {
+            frame_times.sort_by(f64::total_cmp);
+            let samples = frame_times.len();
+            let percentile = |fraction: f64| {
+                frame_times
+                    .get(((samples.saturating_sub(1)) as f64 * fraction).round() as usize)
+                    .copied()
+                    .unwrap_or(0.)
+            };
+            let mean = if samples > 0 {
+                frame_times.iter().sum::<f64>() / samples as f64
+            } else {
+                0.
+            };
+            let _ = diagnostics.try_send(json!({
+                "renderer":"dcomp-d2d", "state":"ready", "pacing":"dxgi-waitable-vsync",
+                "active":indices.len(), "moving":moving, "shown":shown, "position":time,
+                "submitted":submitted, "samples":samples, "fps":if mean > 0. {1000./mean} else {0.},
+                "interval_p50_ms":percentile(0.5), "interval_p95_ms":percentile(0.95),
+                "interval_max_ms":frame_times.last().copied().unwrap_or(0.),
+                "subpixel":"continuous-linear", "fallback":false,
+            }));
+            report_at = Instant::now();
+            frame_times.clear();
+        }
+        if !moving {
+            previous_frame = None;
             unsafe {
                 if !GetMessageW(&mut message, None, 0, 0).as_bool() {
                     break;

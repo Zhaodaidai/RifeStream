@@ -116,11 +116,19 @@ pub fn parse(data: &[u8]) -> Result<Vec<Comment>> {
                 )
             } else if let Some(fields) = r["p"].as_str() {
                 let f: Vec<_> = fields.split(',').collect();
-                if f.len() < 4 { continue; }
+                if f.len() < 4 {
+                    continue;
+                }
                 let mode = f[1].parse::<u32>().unwrap_or(0);
-                if ![1, 4, 5].contains(&mode) { continue; }
-                normal(f[0].parse().unwrap_or(-1.), r["m"].as_str().unwrap_or("").into(),
-                    mode, f[2].parse().unwrap_or(0xffffff))
+                if ![1, 4, 5].contains(&mode) {
+                    continue;
+                }
+                normal(
+                    f[0].parse().unwrap_or(-1.),
+                    r["m"].as_str().unwrap_or("").into(),
+                    mode,
+                    f[2].parse().unwrap_or(0xffffff),
+                )
             } else {
                 normal(
                     num(&r["time"]),
@@ -147,9 +155,36 @@ pub fn stamp(t: f64) -> String {
         n % 100
     )
 }
+fn rolling_lane_available(
+    previous: Option<(f64, f64, f64)>,
+    time: f64,
+    velocity: f64,
+    duration: f64,
+    screen_width: f64,
+) -> bool {
+    let Some((started, width, previous_velocity)) = previous else {
+        return true;
+    };
+    let elapsed = time - started;
+    if elapsed < 0. {
+        return false;
+    }
+    let gap = elapsed * previous_velocity - width - 24.;
+    if gap < 0. {
+        return false;
+    }
+    let relative_velocity = velocity - previous_velocity;
+    if relative_velocity <= 0. {
+        return true;
+    }
+    let previous_remaining = (screen_width + width) / previous_velocity - elapsed;
+    let overlap_window = duration.min(previous_remaining);
+    gap / relative_velocity >= overlap_window
+}
+
 pub fn ass(rows: &[Comment], settings: &Value) -> (String, Vec<Value>) {
     let font = settings["fontSize"].as_f64().unwrap_or(24.).clamp(12., 36.);
-    let speed = settings["speed"].as_f64().unwrap_or(1.).clamp(0.1, 2.);
+    let scroll_time = settings["scrollTime"].as_f64().unwrap_or(8.).clamp(4., 20.);
     let area = settings["area"].as_f64().unwrap_or(50.).clamp(25., 100.);
     let alpha = (255.
         * (1.
@@ -174,13 +209,19 @@ pub fn ass(rows: &[Comment], settings: &Value) -> (String, Vec<Value>) {
         .filter_map(Value::as_str)
         .collect();
     let words = aho_corasick::AhoCorasick::new(
-        rules.iter().filter(|w| !w.is_empty() && !w.starts_with("r=")).map(|w| w.to_lowercase()),
-    ).ok();
+        rules
+            .iter()
+            .filter(|w| !w.is_empty() && !w.starts_with("r="))
+            .map(|w| w.to_lowercase()),
+    )
+    .ok();
     let patterns = compile_patterns(&rules).ok();
     for c in rows {
         let plain = online::strip_tags(&c.text);
         if !rules.is_empty()
-            && (words.as_ref().is_some_and(|set| set.is_match(&plain.to_lowercase()))
+            && (words
+                .as_ref()
+                .is_some_and(|set| set.is_match(&plain.to_lowercase()))
                 || patterns.as_ref().is_some_and(|set| set.is_match(&plain)))
         {
             continue;
@@ -194,13 +235,20 @@ pub fn ass(rows: &[Comment], settings: &Value) -> (String, Vec<Value>) {
             .chars()
             .map(|c| if c.is_ascii() { font * 0.55 } else { font })
             .sum::<f64>();
-        let duration = if c.mode == 1 { 8. / speed } else { 4. / speed };
+        let duration = if c.mode == 1 { scroll_time } else { 4. };
         let velocity = (1280. + width) / duration;
         let lane = if c.mode == 1 {
-            moving.iter().position(|&(t, w, v)| {
-                c.time >= t + (w + 24.) / v.max(1.)
-                    && (velocity <= v || c.time >= t + duration - (1280. - 24.) / velocity)
-            })
+            moving
+                .iter()
+                .position(|&(started, width, previous_velocity)| {
+                    rolling_lane_available(
+                        (started >= 0.).then_some((started, width, previous_velocity)),
+                        c.time,
+                        velocity,
+                        duration,
+                        1280.,
+                    )
+                })
         } else {
             let lanes = if c.mode == 5 {
                 &fixed_top
@@ -255,7 +303,9 @@ fn read_blocked_words(path: &Path, incoming: &mut Vec<String>) -> Result<()> {
     use std::io::Read;
     let mut xml = String::new();
     let file = fs::File::open(path).context("无法打开文件")?;
-    file.take(1024 * 1024 + 1).read_to_string(&mut xml).context("请使用 UTF-8 XML 文件")?;
+    file.take(1024 * 1024 + 1)
+        .read_to_string(&mut xml)
+        .context("请使用 UTF-8 XML 文件")?;
     if xml.len() > 1024 * 1024 {
         bail!("文件超过 1 MiB");
     }
@@ -282,7 +332,10 @@ fn read_blocked_words(path: &Path, incoming: &mut Vec<String>) -> Result<()> {
                         Event::Text(t) => text.push_str(&t.decode()?),
                         Event::CData(t) => text.push_str(&t.decode()?),
                         Event::GeneralRef(r) => {
-                            text.push_str(&quick_xml::escape::unescape(&format!("&{};", r.decode()?))?);
+                            text.push_str(&quick_xml::escape::unescape(&format!(
+                                "&{};",
+                                r.decode()?
+                            ))?);
                         }
                         Event::Comment(_) => {}
                         Event::End(_) => break,
@@ -301,8 +354,10 @@ fn read_blocked_words(path: &Path, incoming: &mut Vec<String>) -> Result<()> {
                         }
                     } else if let Some(pattern) = rule.strip_prefix("r=") {
                         let pattern = pattern.trim();
-                        let pattern = pattern.strip_prefix('/')
-                            .and_then(|s| s.strip_suffix('/')).unwrap_or(pattern);
+                        let pattern = pattern
+                            .strip_prefix('/')
+                            .and_then(|s| s.strip_suffix('/'))
+                            .unwrap_or(pattern);
                         incoming.push(format!("r={pattern}"));
                     }
                 }
@@ -319,7 +374,10 @@ fn read_blocked_words(path: &Path, incoming: &mut Vec<String>) -> Result<()> {
 }
 
 // Commit only after every selected file and the combined regex set have passed validation.
-pub fn import_blocked_words(paths: &[std::path::PathBuf], draft: &mut String) -> Result<(usize, usize)> {
+pub fn import_blocked_words(
+    paths: &[std::path::PathBuf],
+    draft: &mut String,
+) -> Result<(usize, usize)> {
     let mut incoming = Vec::new();
     for path in paths {
         read_blocked_words(path, &mut incoming)?;
@@ -328,7 +386,12 @@ pub fn import_blocked_words(paths: &[std::path::PathBuf], draft: &mut String) ->
         bail!("没有启用的文本或正则规则");
     }
     let current = normalize_words(draft.lines());
-    let merged = normalize_words(current.iter().copied().chain(incoming.iter().map(String::as_str)));
+    let merged = normalize_words(
+        current
+            .iter()
+            .copied()
+            .chain(incoming.iter().map(String::as_str)),
+    );
     compile_patterns(&merged)?;
     let added = merged.len() - current.len();
     *draft = merged.join("\n");
@@ -339,24 +402,46 @@ pub fn normalize_words<'a>(lines: impl Iterator<Item = &'a str>) -> Vec<&'a str>
     let mut seen = std::collections::HashSet::new();
     lines
         .map(str::trim)
-        .filter(|word| !word.is_empty() && seen.insert(if word.starts_with("r=") { word.to_string() } else { word.to_lowercase() }))
+        .filter(|word| {
+            !word.is_empty()
+                && seen.insert(if word.starts_with("r=") {
+                    word.to_string()
+                } else {
+                    word.to_lowercase()
+                })
+        })
         .collect()
 }
 
 pub fn settings(root: &Path) -> Value {
-    let mut base =
-        json!({"enabled":true,"opacity":100,"fontSize":24,"area":50,"speed":1.0,"delay":0.0,"blockedWords":[]});
+    let mut base = json!({"enabled":true,"opacity":100,"fontSize":24,"area":50,"scrollTime":8.0,"delay":0.0,"blockedWords":[]});
     if let Some(v) = read_json(&root.join("user-data/danmaku-settings.json"))
         && let Some(o) = v.as_object()
     {
+        let legacy_speed = o.get("speed").and_then(Value::as_f64);
         for (k, v) in o {
-            base[k] = v.clone();
+            if k != "speed" {
+                base[k] = v.clone();
+            }
+        }
+        if !o.contains_key("scrollTime")
+            && let Some(speed) = legacy_speed
+        {
+            base["scrollTime"] = json!((8. / speed.clamp(0.1, 2.)).clamp(4., 20.));
         }
     }
     base
 }
 pub fn save_settings(root: &Path, patch: Value) -> Result<Value> {
     let mut v = settings(root);
+    let mut patch = patch;
+    if let Some(object) = patch.as_object_mut() {
+        if let Some(legacy) = object.remove("speed").and_then(|v| v.as_f64()) {
+            object
+                .entry("scrollTime")
+                .or_insert_with(|| json!((8. / legacy.clamp(0.1, 2.)).clamp(4., 20.)));
+        }
+    }
     for (k, val) in patch.as_object().context("Settings object required")? {
         if k == "blockedWords" {
             let words: Vec<String> = serde_json::from_value(val.clone())
@@ -375,7 +460,7 @@ pub fn save_settings(root: &Path, patch: Value) -> Result<Value> {
                 "opacity" => (10., 100.),
                 "fontSize" => (12., 36.),
                 "area" => (25., 100.),
-                "speed" => (0.1, 2.),
+                "scrollTime" => (4., 20.),
                 "delay" => (-120., 120.),
                 _ => bail!("Unknown danmaku setting"),
             };
@@ -540,7 +625,10 @@ fn episode_query(title: &str) -> Option<(String, u32)> {
     if series.is_empty() {
         return None;
     }
-    let season = name.split_once(" - S").and_then(|(_, s)| s.split_once('E')).map(|(n, _)| n);
+    let season = name
+        .split_once(" - S")
+        .and_then(|(_, s)| s.split_once('E'))
+        .map(|(n, _)| n);
     let second = series.eq_ignore_ascii_case("Ace of Diamond S2")
         || series.eq_ignore_ascii_case("Ace of Diamond S02")
         || series == "钻石王牌 第二季";
@@ -601,10 +689,10 @@ fn bilibili_season_comments(id: &str, episode: u32) -> Result<Vec<Comment>> {
 // One versioned native document feeds Windows and Android. Retain unscheduled source
 // comments so later font/area changes never progressively discard comments.
 fn native_document(rows: &[Comment], settings: &Value, revision: u64, entries: &[Value]) -> Value {
-    let speed = settings["speed"].as_f64().unwrap_or(1.).clamp(0.1, 2.);
+    let scroll_time = settings["scrollTime"].as_f64().unwrap_or(8.).clamp(4., 20.);
     json!({"schema":1,"revision":revision,"settings":settings,
         "reference":{"width":1280,"height":720},
-        "timing":{"rolling_ms":(8000./speed) as u64,"fixed_ms":(4000./speed) as u64},
+        "timing":{"rolling_ms":(scroll_time*1000.) as u64,"fixed_ms":4000},
         "entries":entries,"source_comments":rows.iter().map(|c|json!({"time":c.time,"text":c.text,"mode":c.mode,"color":c.color})).collect::<Vec<_>>()})
 }
 pub fn prepare(
@@ -655,7 +743,9 @@ pub fn prepare_with_retry(
                 let message = format!("{error:#}");
                 let _ = fs::write(directory.join("danmaku-error.log"), &message);
                 // Credential errors require corrected configuration, not background retries.
-                if message.contains("HTTP 401") || message.contains("HTTP 403") { return; }
+                if message.contains("HTTP 401") || message.contains("HTTP 403") {
+                    return;
+                }
             }
         }
         // Keep playback/control threads free; stop retrying as soon as the session changes.
@@ -786,8 +876,12 @@ pub fn refresh_tracks(root: &Path, snapshot: &Value) -> Result<()> {
         }
     } else if tracks["subtitle_state"] != "ready" {
         let ahead = read_json(&dir.join("ahead.json"));
-        let rolling = ahead.as_ref().and_then(Value::as_str).filter(|s| pipeline::rolling_name(s));
-        for name in ["extended.mks"].into_iter()
+        let rolling = ahead
+            .as_ref()
+            .and_then(Value::as_str)
+            .filter(|s| pipeline::rolling_name(s));
+        for name in ["extended.mks"]
+            .into_iter()
             .chain(rolling)
             .chain(["preview.mks"])
             .chain(pipeline::CUE_FILES.into_iter().rev())
@@ -825,10 +919,15 @@ mod tests {
             ("ahead-00000003.mks", "extended.mks"),
         ] {
             fs::write(dir.join(file), b"published").unwrap();
-            if pipeline::rolling_name(file) { atomic_json(&dir.join("ahead.json"), &file).unwrap(); }
+            if pipeline::rolling_name(file) {
+                atomic_json(&dir.join("ahead.json"), &file).unwrap();
+            }
             refresh_tracks(&root, &state).unwrap();
             let tracks = read_json(&dir.join("tracks.json")).unwrap();
-            assert_eq!(tracks["subtitle_url"], format!("/mobile-ts/testsession/{expected}"));
+            assert_eq!(
+                tracks["subtitle_url"],
+                format!("/mobile-ts/testsession/{expected}")
+            );
         }
         fs::remove_dir_all(root).unwrap();
     }
@@ -917,13 +1016,28 @@ mod tests {
     fn xml_import_merges_enabled_rules_and_preserves_draft_on_error() {
         let path = std::env::temp_dir().join(format!("words-{}.xml", uuid::Uuid::new_v4()));
         let mut draft = String::from("原词\nSpam");
-        fs::write(&path, r#"<filters>
+        fs::write(
+            &path,
+            r#"<filters>
             <item enabled="true">t= spam </item><item enabled="false">t=停用</item>
             <item>r=/正则/</item><item>r=正则</item><item>u=用户</item><item>t=A&amp;B</item>
-            <item><![CDATA[t=A&B]]></item><item>t=新词</item></filters>"#).unwrap();
-        assert_eq!(import_blocked_words(std::slice::from_ref(&path), &mut draft).unwrap(), (3, 3));
-        assert_eq!(import_blocked_words(std::slice::from_ref(&path), &mut draft).unwrap(), (0, 6));
-        for invalid in ["<filters><item>t=半条</item>", "<other/>", "<filters/>", "<filters><item>r=[</item></filters>"] {
+            <item><![CDATA[t=A&B]]></item><item>t=新词</item></filters>"#,
+        )
+        .unwrap();
+        assert_eq!(
+            import_blocked_words(std::slice::from_ref(&path), &mut draft).unwrap(),
+            (3, 3)
+        );
+        assert_eq!(
+            import_blocked_words(std::slice::from_ref(&path), &mut draft).unwrap(),
+            (0, 6)
+        );
+        for invalid in [
+            "<filters><item>t=半条</item>",
+            "<other/>",
+            "<filters/>",
+            "<filters><item>r=[</item></filters>",
+        ] {
             fs::write(&path, invalid).unwrap();
             assert!(import_blocked_words(std::slice::from_ref(&path), &mut draft).is_err());
             assert_eq!(draft, "原词\nSpam\nr=正则\nA&B\n新词");
@@ -947,9 +1061,16 @@ mod tests {
             &json!({"source_comments":[{"time":1,"text":"有剧透"},{"time":1,"text":"Spam!"},{"time":1,"text":"保留"}]}),
         )
         .unwrap();
-        save_settings(&root, json!({"blockedWords":[" r=[剧劇]透 ","spam","SPAM",""]})).unwrap();
+        save_settings(
+            &root,
+            json!({"blockedWords":[" r=[剧劇]透 ","spam","SPAM",""]}),
+        )
+        .unwrap();
         assert!(save_settings(&root, json!({"blockedWords":[1]})).is_err());
-        assert_eq!(settings(&root)["blockedWords"], json!(["r=[剧劇]透", "spam"]));
+        assert_eq!(
+            settings(&root)["blockedWords"],
+            json!(["r=[剧劇]透", "spam"])
+        );
         refresh_tracks(&root, &state).unwrap();
         let doc = read_json(&data).unwrap();
         assert_eq!(doc["entries"].as_array().unwrap().len(), 1);
@@ -959,7 +1080,13 @@ mod tests {
         assert!(text.contains("保留") && !text.contains("剧透") && !text.contains("Spam"));
         save_settings(&root, json!({"blockedWords":[]})).unwrap();
         refresh_tracks(&root, &state).unwrap();
-        assert_eq!(read_json(&data).unwrap()["entries"].as_array().unwrap().len(), 3);
+        assert_eq!(
+            read_json(&data).unwrap()["entries"]
+                .as_array()
+                .unwrap()
+                .len(),
+            3
+        );
         fs::remove_dir_all(root).unwrap();
     }
     #[test]
@@ -1087,7 +1214,7 @@ mod tests {
         assert_eq!(settings(&root)["enabled"], false);
         save_settings(
             &root,
-            json!({"enabled":true,"fontSize":12,"area":100,"speed":2}),
+            json!({"enabled":true,"fontSize":12,"area":100,"scrollTime":4}),
         )
         .unwrap();
         refresh_tracks(&root, &state).unwrap();
@@ -1095,10 +1222,10 @@ mod tests {
         assert_eq!(data["source_comments"].as_array().unwrap().len(), 40);
         assert_eq!(data["entries"].as_array().unwrap().len(), 40);
         assert_eq!(data["timing"]["rolling_ms"], 4000);
-        assert_eq!(data["timing"]["fixed_ms"], 2000);
+        assert_eq!(data["timing"]["fixed_ms"], 4000);
         assert_eq!(data["schema"], 1);
         println!(
-            "SHARED_PC_APP settings=persisted stale_session=rejected source_comments=40 recovered_entries=40 timing=4000/2000"
+            "SHARED_PC_APP settings=persisted stale_session=rejected source_comments=40 recovered_entries=40 timing=4000/4000"
         );
         fs::remove_dir_all(root).unwrap();
     }
@@ -1125,13 +1252,67 @@ mod tests {
         assert_eq!(decode_comment_body("identity", source).unwrap(), source);
     }
     #[test]
+    fn rolling_lane_collision_uses_remaining_overlap_time() {
+        let previous = (0., 100., 172.5);
+        assert!(!rolling_lane_available(
+            Some(previous),
+            0.5,
+            345.,
+            4.,
+            1280.
+        ));
+        assert!(rolling_lane_available(
+            Some(previous),
+            1.,
+            86.25,
+            16.,
+            1280.
+        ));
+        assert!(rolling_lane_available(Some(previous), 7., 345., 4., 1280.));
+        assert!(rolling_lane_available(None, 0., 345., 4., 1280.));
+    }
+
+    #[test]
+    fn scroll_time_is_seconds_and_legacy_speed_is_migrated() {
+        let root =
+            std::env::temp_dir().join(format!("rife-danmaku-speed-{}", uuid::Uuid::new_v4()));
+        atomic_json(
+            &root.join("user-data/danmaku-settings.json"),
+            &json!({"speed":0.5}),
+        )
+        .unwrap();
+        let migrated = settings(&root);
+        assert_eq!(migrated["scrollTime"], 16.);
+        assert!(migrated.get("speed").is_none());
+        let rolling = vec![Comment {
+            time: 10.,
+            text: "rolling".into(),
+            mode: 1,
+            color: 0xffffff,
+        }];
+        let (_, slow) = ass(&rolling, &json!({"scrollTime":16.}));
+        let (_, fast) = ass(&rolling, &json!({"scrollTime":4.}));
+        assert_eq!(slow[0]["end"].as_f64().unwrap() - 10., 16.);
+        assert_eq!(fast[0]["end"].as_f64().unwrap() - 10., 4.);
+        let fixed = vec![Comment {
+            time: 10.,
+            text: "fixed".into(),
+            mode: 5,
+            color: 0xffffff,
+        }];
+        let (_, fixed_entries) = ass(&fixed, &json!({"scrollTime":16.}));
+        assert_eq!(fixed_entries[0]["end"].as_f64().unwrap() - 10., 4.);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn current_settings_round_trip_and_validation() {
         let root =
             std::env::temp_dir().join(format!("rife-danmaku-settings-{}", uuid::Uuid::new_v4()));
         let file = root.join("user-data/danmaku-settings.json");
         atomic_json(
             &file,
-            &json!({"enabled":true,"opacity":100,"fontSize":30,"area":25,"speed":0.5,"delay":0.0}),
+            &json!({"enabled":true,"opacity":100,"fontSize":30,"area":25,"scrollTime":16,"delay":0.0}),
         )
         .unwrap();
         let mut loaded = settings(&root);
@@ -1139,13 +1320,13 @@ mod tests {
         let saved = save_settings(&root, loaded).unwrap();
         assert_eq!(saved["fontSize"], 32);
         assert_eq!(saved["area"], 25);
-        assert_eq!(saved["speed"], 0.5);
+        assert_eq!(saved["scrollTime"], 16);
         assert_eq!(settings(&root), saved);
         assert!(save_settings(&root, json!({"typo_setting":1})).is_err());
         assert!(save_settings(&root, json!({"fontSize":99})).is_err());
         assert_eq!(settings(&root), saved);
         println!(
-            "DANMAKU_ROUNDTRIP current_config=clean fontSize=32 area=25 speed=0.5 persisted=true unknown_request=rejected invalid_value=rejected"
+            "DANMAKU_ROUNDTRIP current_config=clean fontSize=32 area=25 scrollTime=16 persisted=true unknown_request=rejected invalid_value=rejected"
         );
         let _ = fs::remove_dir_all(root);
     }
@@ -1189,7 +1370,10 @@ mod tests {
         }
         assert_eq!(episode_query("Ace of Diamond - S02E01.mkv"), None);
         assert_eq!(episode_query("Ace of Diamond - 76.mkv"), None);
-        assert_eq!(episode_query("[Group] 其他作品 - 03.mkv"), Some(("其他作品".into(), 3)));
+        assert_eq!(
+            episode_query("[Group] 其他作品 - 03.mkv"),
+            Some(("其他作品".into(), 3))
+        );
     }
     #[test]
     #[ignore = "live Bilibili network"]
@@ -1197,29 +1381,43 @@ mod tests {
         let item = Item::new(
             "https://example.invalid/video.mkv".into(),
             Some("[Kamigami] Ace of Diamond - 72 [BD 1080p x265 Ma10p AAC].mkv".into()),
-        ).unwrap();
+        )
+        .unwrap();
         let root = std::env::temp_dir().join(format!("rife-diamond-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&root).unwrap();
         prepare(&root, &item, &root, "test", &Settings::default()).unwrap();
         let control = read_json(&root.join("danmaku-control.json")).unwrap();
         assert!(control["scheduled"].as_u64().unwrap() > 0);
-        println!("comments={} scheduled={}", control["count"], control["scheduled"]);
+        println!(
+            "comments={} scheduled={}",
+            control["count"], control["scheduled"]
+        );
         fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn diamond_second_season_uses_absolute_episode_numbers() {
         for n in 0..=52 {
-            let name = format!("[Kamigami] Ace of Diamond S2 - {n:02} [1920×1080 x264 AAC Sub(Chs,Cht,Jap)].mkv");
-            let expected = (4..=51).contains(&n).then(|| ("钻石王牌 第二季".into(), n + 75));
+            let name = format!(
+                "[Kamigami] Ace of Diamond S2 - {n:02} [1920×1080 x264 AAC Sub(Chs,Cht,Jap)].mkv"
+            );
+            let expected = (4..=51)
+                .contains(&n)
+                .then(|| ("钻石王牌 第二季".into(), n + 75));
             assert_eq!(episode_query(&name), expected);
-            assert_eq!(episode_query(&format!("Ace of Diamond - S02E{n:02}.mkv")), expected);
+            assert_eq!(
+                episode_query(&format!("Ace of Diamond - S02E{n:02}.mkv")),
+                expected
+            );
         }
     }
     #[test]
     #[ignore = "live Bilibili network"]
     fn live_diamond_second_season() {
-        let mut item = Item::new("https://example.invalid/video.mkv".into(),
-            Some("[Kamigami] Ace of Diamond S2 - 07 [1080p].mkv".into())).unwrap();
+        let mut item = Item::new(
+            "https://example.invalid/video.mkv".into(),
+            Some("[Kamigami] Ace of Diamond S2 - 07 [1080p].mkv".into()),
+        )
+        .unwrap();
         let auto = auto_bilibili(&item).unwrap();
         item.danmaku_url = Some("https://www.bilibili.com/bangumi/play/ep114186".into());
         let bound = load(Path::new("."), &item, None).unwrap();
