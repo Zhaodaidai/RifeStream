@@ -1,8 +1,11 @@
+pub(crate) mod layout;
+pub use layout::AREA_PRESETS;
 use crate::{
     model::{Item, Settings, atomic_json, read_json},
     online, pipeline,
 };
 use anyhow::{Context, Result, bail};
+use layout::{Layout, REFERENCE_HEIGHT, REFERENCE_WIDTH};
 use quick_xml::{Reader, events::Event};
 use serde_json::{Value, json};
 use std::{fs, path::Path};
@@ -183,15 +186,17 @@ fn rolling_lane_available(
 }
 
 pub fn ass(rows: &[Comment], settings: &Value) -> (String, Vec<Value>) {
-    let font = settings["fontSize"].as_f64().unwrap_or(24.).clamp(12., 36.);
+    let layout = Layout::new(
+        settings["fontSize"].as_f64().unwrap_or(24.),
+        normalize_area(&settings["area"]),
+    );
+    let font = layout.font_size();
     let scroll_time = settings["scrollTime"].as_f64().unwrap_or(8.).clamp(4., 20.);
-    let area = f64::from(normalize_area(&settings["area"]));
     let alpha = 0;
     let mut text = format!(
-        "[Script Info]\nScriptType: v4.00+\nPlayResX: 1280\nPlayResY: 720\nWrapStyle: 2\nScaledBorderAndShadow: yes\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Danmaku,Microsoft YaHei,{font},&H{alpha:02X}FFFFFF,&H{alpha:02X}FFFFFF,&H{alpha:02X}000000,&HFF000000,0,0,0,0,100,100,0,0,1,1.2,0,7,0,0,0,1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+        "[Script Info]\nScriptType: v4.00+\nPlayResX: {REFERENCE_WIDTH}\nPlayResY: {REFERENCE_HEIGHT}\nWrapStyle: 2\nScaledBorderAndShadow: yes\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Danmaku,Microsoft YaHei,{font},&H{alpha:02X}FFFFFF,&H{alpha:02X}FFFFFF,&H{alpha:02X}000000,&HFF000000,0,0,0,0,100,100,0,0,1,1.2,0,7,0,0,0,1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
     );
-    let area_height = 720. * area / 100.;
-    let lanes = (area_height / (font * 1.4)).floor().max(1.) as usize;
+    let lanes = layout.lane_count();
     let mut moving = vec![(-1000f64, 0f64, 1f64); lanes];
     let mut fixed_top = vec![0f64; lanes];
     let mut fixed_bottom = vec![0f64; lanes];
@@ -230,7 +235,7 @@ pub fn ass(rows: &[Comment], settings: &Value) -> (String, Vec<Value>) {
             .map(|c| if c.is_ascii() { font * 0.55 } else { font })
             .sum::<f64>();
         let duration = if c.mode == 1 { scroll_time } else { 4. };
-        let velocity = (1280. + width) / duration;
+        let velocity = (REFERENCE_WIDTH + width) / duration;
         let lane = if c.mode == 1 {
             moving
                 .iter()
@@ -240,7 +245,7 @@ pub fn ass(rows: &[Comment], settings: &Value) -> (String, Vec<Value>) {
                         c.time,
                         velocity,
                         duration,
-                        1280.,
+                        REFERENCE_WIDTH,
                     )
                 })
         } else {
@@ -252,11 +257,7 @@ pub fn ass(rows: &[Comment], settings: &Value) -> (String, Vec<Value>) {
             lanes.iter().position(|&t| t <= c.time)
         };
         let Some(lane) = lane else { continue };
-        let y = if c.mode == 4 {
-            area_height - font * 1.4 * (lane + 1) as f64
-        } else {
-            font * 1.4 * lane as f64
-        };
+        let y = layout.row_y(c.mode, lane).expect("allocated lane");
         if c.mode == 1 {
             moving[lane] = (c.time, width, velocity);
         } else if c.mode == 5 {
@@ -265,9 +266,9 @@ pub fn ass(rows: &[Comment], settings: &Value) -> (String, Vec<Value>) {
             fixed_bottom[lane] = c.time + duration;
         }
         let position = if c.mode == 1 {
-            format!("\\move(1280,{y:.2},{:.2},{y:.2})", -width)
+            format!("\\move({REFERENCE_WIDTH},{y:.2},{:.2},{y:.2})", -width)
         } else {
-            format!("\\pos({:.2},{y:.2})", (1280. - width) / 2.)
+            format!("\\pos({:.2},{y:.2})", (REFERENCE_WIDTH - width) / 2.)
         };
         let color = format!(
             "{:02X}{:02X}{:02X}",
@@ -407,17 +408,8 @@ pub fn normalize_words<'a>(lines: impl Iterator<Item = &'a str>) -> Vec<&'a str>
         .collect()
 }
 
-pub const AREA_PRESETS: [u32; 5] = [10, 25, 50, 75, 100];
 fn normalize_area(value: &Value) -> u32 {
-    let requested = value.as_f64().filter(|v| v.is_finite()).unwrap_or(50.);
-    AREA_PRESETS
-        .into_iter()
-        .min_by(|a, b| {
-            (f64::from(*a) - requested)
-                .abs()
-                .total_cmp(&(f64::from(*b) - requested).abs())
-        })
-        .unwrap_or(50)
+    layout::normalize_area(value.as_f64().unwrap_or(50.))
 }
 pub fn settings(root: &Path) -> Value {
     let mut base =
@@ -706,7 +698,7 @@ fn bilibili_season_comments(id: &str, episode: u32) -> Result<Vec<Comment>> {
 fn native_document(rows: &[Comment], settings: &Value, revision: u64, entries: &[Value]) -> Value {
     let scroll_time = settings["scrollTime"].as_f64().unwrap_or(8.).clamp(4., 20.);
     json!({"schema":1,"revision":revision,"settings":settings,
-        "reference":{"width":1280,"height":720},
+        "reference":{"width":REFERENCE_WIDTH,"height":REFERENCE_HEIGHT},
         "timing":{"rolling_ms":(scroll_time*1000.) as u64,"fixed_ms":4000},
         "entries":entries,"source_comments":rows.iter().map(|c|json!({"time":c.time,"text":c.text,"mode":c.mode,"color":c.color})).collect::<Vec<_>>()})
 }

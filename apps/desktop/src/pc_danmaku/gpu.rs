@@ -1,5 +1,8 @@
 //! Cached vector text commands rasterized at final physical-pixel coordinates.
-use super::{Entry, Scene, Viewport};
+use super::{
+    Entry, Scene,
+    geometry::{ScreenLayout, Viewport},
+};
 use anyhow::{Result, ensure};
 use std::{
     collections::{HashMap, HashSet},
@@ -37,7 +40,7 @@ struct Motion {
     y: f32,
 }
 impl Motion {
-    fn new(e: &Entry, width: f32, viewport: Viewport) -> Self {
+    fn new(e: &Entry, width: f32, viewport: Viewport, y: f32) -> Self {
         Self {
             origin: viewport.x
                 + if e.mode == 1 {
@@ -51,21 +54,12 @@ impl Motion {
             } else {
                 0.
             },
-            y: viewport.y + e.y * (viewport.height / 720.),
+            y,
         }
     }
     fn x(self, source_time: f64) -> f32 {
         self.origin - ((source_time - self.start) * self.velocity) as f32
     }
-}
-// Include a physical-pixel margin for antialias coverage and round the clip
-// inward. Reject the whole row instead of cutting its first/last scanline.
-fn whole_row_fits(y: f32, top: f32, bottom: f32, clip: Viewport) -> bool {
-    y.is_finite()
-        && top.is_finite()
-        && bottom.is_finite()
-        && y + top - 1. >= clip.y.ceil()
-        && y + bottom + 1. <= (clip.y + clip.height).floor()
 }
 struct PreparedLabel {
     commands: ID2D1CommandList,
@@ -84,7 +78,7 @@ pub struct Renderer {
     visible: HashSet<usize>,
     format: Option<IDWriteTextFormat>,
     prepared: Vec<PreparedLabel>,
-    font_key: u32,
+    geometry: Option<ScreenLayout>,
     frame_ready: HANDLE,
     tick: u64,
     size: (u32, u32),
@@ -173,7 +167,7 @@ impl Renderer {
                 visible: HashSet::new(),
                 format: None,
                 prepared: Vec::new(),
-                font_key: 0,
+                geometry: None,
                 frame_ready,
                 tick: 0,
                 size: (1, 1),
@@ -223,16 +217,16 @@ impl Renderer {
             self.bind_target()?;
         }
         self.size = (width, height);
-        // Text textures belong to the device, not the swap-chain size. draw() checks actual font pixels.
+        // Vector commands survive swap-chain resizing; prepare_frame checks font pixels.
         Ok(())
     }
     pub fn invalidate_cache(&mut self) {
         self.prepared.clear();
         self.layouts.clear();
         self.format = None;
-        self.font_key = 0;
+        self.geometry = None;
     }
-    fn layout(&mut self, index: usize, entry: &Entry, font: f32) -> Result<()> {
+    fn ensure_text_layout(&mut self, index: usize, entry: &Entry, font: f32) -> Result<()> {
         if let Some(layout) = self.layouts.get_mut(&index) {
             layout.touched = self.tick;
             return Ok(());
@@ -339,27 +333,20 @@ impl Renderer {
         &mut self,
         scene: &Scene,
         indices: &[usize],
-        font: f32,
-        viewport: Viewport,
+        geometry: ScreenLayout,
     ) -> Result<()> {
         self.prepared.clear();
         self.visible.clear();
         self.visible.extend(indices.iter().copied());
-        let clip = viewport.danmaku_area(scene.settings.area);
-        let area_height = 720. * scene.settings.area.clamp(10, 100) as f32 / 100.;
         for &i in indices {
             let entry = &scene.entries[i];
-            // Revisions/stale data may still contain lanes outside the new area.
-            // A fractional lane is never a drawable row, regardless of ink bounds.
-            if entry.y < 0. || entry.y + scene.settings.font_size * 1.4 > area_height + 0.001 {
-                continue;
-            }
-            self.layout(i, entry, font)?;
+            self.ensure_text_layout(i, entry, geometry.font)?;
             if let Some(label) = self.layouts.get(&i) {
-                let motion = Motion::new(entry, label.width, viewport);
-                if !whole_row_fits(motion.y, label.bounds.top, label.bounds.bottom, clip) {
+                let Some(y) = geometry.row_origin(entry.y, label.bounds.top, label.bounds.bottom)
+                else {
                     continue;
-                }
+                };
+                let motion = Motion::new(entry, label.width, geometry.video, y);
                 self.prepared.push(PreparedLabel {
                     commands: label.commands.clone(),
                     motion,
@@ -367,6 +354,35 @@ impl Renderer {
             }
         }
         Ok(())
+    }
+
+    fn prepare_frame(
+        &mut self,
+        scene: &Scene,
+        indices: &[usize],
+        viewport: Viewport,
+        refresh_layouts: bool,
+    ) -> Result<ScreenLayout> {
+        let geometry_changed = self
+            .geometry
+            .is_none_or(|g| !g.matches(viewport, scene.settings.font_size, scene.settings.area));
+        if geometry_changed {
+            let geometry =
+                ScreenLayout::new(viewport, scene.settings.font_size, scene.settings.area);
+            if self
+                .geometry
+                .is_none_or(|g| g.font.to_bits() != geometry.font.to_bits())
+            {
+                self.invalidate_cache();
+            }
+            self.geometry = Some(geometry);
+        }
+        let geometry = self.geometry.expect("screen layout prepared");
+        self.tick += 1;
+        if refresh_layouts || geometry_changed {
+            self.prepare_labels(scene, indices, geometry)?;
+        }
+        Ok(geometry)
     }
 
     pub fn draw(
@@ -378,23 +394,11 @@ impl Renderer {
         refresh_layouts: bool,
         capture: Option<&Path>,
     ) -> Result<()> {
-        let font = viewport.font_pixels(scene.settings.font_size);
-        let font_changed = self.font_key != font.to_bits();
-        if font_changed {
-            self.invalidate_cache();
-            self.font_key = font.to_bits();
-        }
-        self.tick += 1;
-        if refresh_layouts || font_changed {
-            self.prepare_labels(scene, indices, font, viewport)?;
-        }
-        let source_time = time;
+        let geometry = self.prepare_frame(scene, indices, viewport, refresh_layouts)?;
         unsafe {
             self.context.BeginDraw();
             self.context.Clear(Some(&D2D1_COLOR_F::default()));
-            // Entry.y already includes area placement in full 720p coordinates.
-            // Restrict drawing without shrinking the font or translating lanes again.
-            let clip = viewport.danmaku_area(scene.settings.area);
+            let clip = geometry.clip;
             self.context.PushAxisAlignedClip(
                 &D2D_RECT_F {
                     left: clip.x,
@@ -405,7 +409,7 @@ impl Renderer {
                 D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
             );
             for label in &self.prepared {
-                let x = label.motion.x(source_time);
+                let x = label.motion.x(time);
                 let y = label.motion.y;
                 self.context.DrawImage(
                     &label.commands,
@@ -475,76 +479,6 @@ impl Drop for Renderer {
 mod tests {
     use super::*;
     #[test]
-    fn partial_rows_are_rejected_including_outline_and_fractional_clip_edges() {
-        let clip = Viewport {
-            x: 0.,
-            y: 10.25,
-            width: 960.,
-            height: 54.,
-        };
-        assert!(whole_row_fits(11., 2., 27., clip));
-        assert!(whole_row_fits(36., 2., 27., clip));
-        assert!(!whole_row_fits(37., 2., 27., clip));
-        assert!(!whole_row_fits(9., 2., 27., clip));
-        assert!(!whole_row_fits(f32::NAN, 2., 27., clip));
-        for percent in [10, 25, 50, 75, 100] {
-            let area = Viewport {
-                height: 540.,
-                ..clip
-            }
-            .danmaku_area(percent);
-            assert!(whole_row_fits(area.y.ceil(), 2., 27., area));
-            assert!(!whole_row_fits(area.y + area.height - 20., 2., 27., area));
-        }
-    }
-    #[test]
-    fn display_area_changes_clip_without_scaling_text_or_scheduled_coordinates() {
-        for (width, height, osd) in [
-            (1280, 720, serde_json::json!({})),
-            (1920, 1080, serde_json::json!({})),
-            (
-                2560,
-                1600,
-                serde_json::json!({"w":1280,"h":800,"mt":40,"mb":40}),
-            ),
-        ] {
-            let viewport = Viewport::from_osd(width, height, &osd);
-            for font_size in [12., 24., 36.] {
-                let font = viewport.font_pixels(font_size);
-                for area in [10, 25, 50, 75, 100] {
-                    let clip = viewport.danmaku_area(area);
-                    let area_height = 720. * area as f32 / 100.;
-                    let area_top = 0.;
-                    assert_eq!(viewport.font_pixels(font_size), font);
-                    assert!((clip.height - viewport.height * area as f32 / 100.).abs() < 0.001);
-                    for mode in [1, 4, 5] {
-                        let entry = Entry {
-                            time: 0.,
-                            end: 8.,
-                            text: String::new(),
-                            mode,
-                            color: 0xffffff,
-                            width: 180.,
-                            y: if mode == 4 {
-                                area_top + area_height - font_size * 1.4
-                            } else {
-                                area_top
-                            },
-                        };
-                        let motion = Motion::new(&entry, entry.width, viewport);
-                        let expected_y = viewport.y + entry.y * viewport.height / 720.;
-                        assert!((motion.y - expected_y).abs() < 0.001);
-                        assert!(motion.y >= clip.y - 0.001);
-                        assert!(motion.y + font * 1.4 <= clip.y + clip.height + 0.001);
-                        // Horizontal travel/centering is independent of the vertical area.
-                        let reference = Motion::new(&Entry { y: 0., ..entry }, 180., viewport);
-                        assert_eq!(motion.x(4.), reference.x(4.));
-                    }
-                }
-            }
-        }
-    }
-    #[test]
     fn prepared_motion_matches_reference_with_letterbox_and_fixed_modes() {
         for mode in [1, 4, 5] {
             let entry = Entry {
@@ -562,7 +496,12 @@ mod tests {
                 width: 2731.5,
                 height: 1535.25,
             };
-            let motion = Motion::new(&entry, entry.width, viewport);
+            let motion = Motion::new(
+                &entry,
+                entry.width,
+                viewport,
+                viewport.y + entry.y * viewport.height / 720.,
+            );
             for i in 0..2400 {
                 let time = 3600. + i as f64 / 300.;
                 let x = if mode == 1 {
@@ -596,7 +535,7 @@ mod tests {
         };
         for hz in [60, 120, 144, 165, 240, 360] {
             let step = (viewport.width + 72.) / 8. / hz as f32;
-            let motion = Motion::new(&e, 72., viewport);
+            let motion = Motion::new(&e, 72., viewport, 0.);
             let mut last = motion.x(1.);
             for i in 1..hz * 8 {
                 let x = motion.x(1. + i as f64 / hz as f64);

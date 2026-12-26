@@ -2,10 +2,12 @@
 //! MPV keeps video, audio, subtitles and controls; the server owns danmaku data/settings.
 mod active;
 mod clock;
+mod geometry;
 mod gpu;
 use active::ActiveWindow;
 use anyhow::{Context, Result, bail};
 use clock::Clock;
+use geometry::Viewport;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -416,39 +418,6 @@ fn rect(owner: HWND) -> Result<RECT> {
         Ok(rect)
     }
 }
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct Viewport {
-    pub x: f32,
-    pub y: f32,
-    pub width: f32,
-    pub height: f32,
-}
-impl Viewport {
-    fn from_osd(w: u32, h: u32, d: &Value) -> Self {
-        let sx = w as f32 / d["w"].as_f64().unwrap_or(w as f64).max(1.) as f32;
-        let sy = h as f32 / d["h"].as_f64().unwrap_or(h as f64).max(1.) as f32;
-        let n = |key: &str| d[key].as_f64().unwrap_or(0.).max(0.) as f32;
-        let x = n("ml") * sx;
-        let y = n("mt") * sy;
-        let width = (w as f32 - (n("ml") + n("mr")) * sx).max(1.);
-        let height = (h as f32 - (n("mt") + n("mb")) * sy).max(1.);
-        Self {
-            x,
-            y,
-            width,
-            height,
-        }
-    }
-    // Font and scheduled coordinates always use the full video viewport.
-    // The area setting only changes clipping, never the reference scale.
-    fn font_pixels(self, font_size: f32) -> f32 {
-        (font_size * self.height / 720.).max(1.)
-    }
-    fn danmaku_area(self, percent: u32) -> Self {
-        let height = self.height * percent.clamp(10, 100) as f32 / 100.;
-        Self { height, ..self }
-    }
-}
 fn overlay_window(owner: HWND) -> Result<HWND> {
     unsafe {
         let instance = GetModuleHandleW(None)?;
@@ -749,7 +718,7 @@ fn run_inner(
             dirty = true;
         }
         if viewport != last_view {
-            // Position/letterbox changes only move textures; the renderer tracks actual font pixels.
+            // The renderer rebuilds screen placement while retaining reusable glyph commands.
             last_view = viewport;
             dirty = true;
         }
@@ -1039,32 +1008,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(found, None);
-    }
-    #[test]
-    fn viewport_follows_video_letterbox_and_dpi() {
-        let viewport = Viewport::from_osd(
-            1920,
-            1080,
-            &json!({"w":960,"h":540,"ml":0,"mr":0,"mt":67.5,"mb":67.5}),
-        );
-        assert_eq!(
-            viewport,
-            Viewport {
-                x: 0.,
-                y: 135.,
-                width: 1920.,
-                height: 810.
-            }
-        );
-        for (percent, expected_height) in
-            [(10, 81.), (25, 202.5), (50, 405.), (75, 607.5), (100, 810.)]
-        {
-            let area = viewport.danmaku_area(percent);
-            assert_eq!(area.height, expected_height);
-            assert_eq!(area.y, viewport.y);
-            assert_eq!(area.x, viewport.x);
-            assert_eq!(area.width, viewport.width);
-        }
     }
     #[test]
     fn selection_uses_source_time_and_seek() {
