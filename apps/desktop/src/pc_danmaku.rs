@@ -22,7 +22,7 @@ use windows::{
     Win32::{
         Foundation::*,
         Graphics::Gdi::{BeginPaint, ClientToScreen, EndPaint, PAINTSTRUCT},
-        System::{Com::*, LibraryLoader::GetModuleHandleW},
+        System::{Com::*, LibraryLoader::GetModuleHandleW, Threading::*},
         UI::{Accessibility::*, HiDpi::*, WindowsAndMessaging::*},
     },
     core::{BOOL, w},
@@ -146,6 +146,7 @@ fn send_reply(writer: &Writer, command: Value) -> Result<Value> {
 fn send(writer: &Writer, command: Value) -> Result<()> {
     send_reply(writer, command).map(|_| ())
 }
+#[cfg(test)]
 fn connect(pipe: &str) -> Result<File> {
     for _ in 0..100 {
         match OpenOptions::new().read(true).write(true).open(pipe) {
@@ -327,21 +328,80 @@ unsafe extern "system" fn find_window(hwnd: HWND, param: LPARAM) -> BOOL {
         BOOL(1)
     }
 }
-fn owner_window(pid: u32) -> Result<HWND> {
-    for _ in 0..100 {
-        let mut data = FindWindow {
-            pid,
-            found: HWND::default(),
-        };
-        unsafe {
-            let _ = EnumWindows(Some(find_window), LPARAM(&mut data as *mut _ as isize));
+// Hold the original process object for the whole session: PID reuse must not
+// attach an overlay to another process after the player exits.
+struct PlayerProcess(HANDLE);
+impl PlayerProcess {
+    fn open(pid: u32) -> Result<Option<Self>> {
+        match unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) } {
+            Ok(handle) => Ok(Some(Self(handle))),
+            Err(error) if error.code() == ERROR_INVALID_PARAMETER.to_hresult() => Ok(None),
+            Err(error) => Err(error).context("Cannot monitor MPV process lifetime"),
         }
-        if !data.found.0.is_null() {
-            return Ok(data.found);
-        }
-        std::thread::sleep(Duration::from_millis(100));
     }
-    bail!("MPV window not found for pid {pid}")
+    fn running(&self, timeout: Duration) -> Result<bool> {
+        match unsafe { WaitForSingleObject(self.0, timeout.as_millis() as u32) } {
+            WAIT_TIMEOUT => Ok(true),
+            WAIT_OBJECT_0 => Ok(false),
+            _ => Err(std::io::Error::last_os_error()).context("Cannot wait for MPV process"),
+        }
+    }
+}
+impl Drop for PlayerProcess {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+fn connect_player(pipe: &str, player: &PlayerProcess) -> Result<Option<File>> {
+    while player.running(Duration::ZERO)? {
+        match OpenOptions::new().read(true).write(true).open(pipe) {
+            Ok(file) => return Ok(Some(file)),
+            Err(error) if matches!(error.raw_os_error(), Some(2 | 231)) => {
+                // ERROR_FILE_NOT_FOUND / ERROR_PIPE_BUSY: MPV may still be
+                // opening the stream or another IPC connection is being set up.
+                if !player.running(Duration::from_millis(100))? {
+                    return Ok(None);
+                }
+            }
+            Err(error) => return Err(error).context("Cannot connect to MPV IPC"),
+        }
+    }
+    Ok(None)
+}
+
+fn wait_for_window<T>(
+    mut running: impl FnMut(Duration) -> Result<bool>,
+    mut find: impl FnMut() -> Option<T>,
+) -> Result<Option<T>> {
+    // Stream probing, NVDEC and CUDA/FX initialization are not bounded by ten
+    // seconds. Only the lifetime of the actual MPV process bounds this wait.
+    while running(Duration::ZERO)? {
+        if let Some(window) = find() {
+            return Ok(Some(window));
+        }
+        if !running(Duration::from_millis(100))? {
+            break;
+        }
+    }
+    Ok(None)
+}
+fn owner_window(pid: u32, player: &PlayerProcess) -> Result<Option<HWND>> {
+    wait_for_window(
+        |timeout| player.running(timeout),
+        || {
+            let mut data = FindWindow {
+                pid,
+                found: HWND::default(),
+            };
+            unsafe {
+                let _ = EnumWindows(Some(find_window), LPARAM(&mut data as *mut _ as isize));
+            }
+            (!data.found.0.is_null()).then_some(data.found)
+        },
+    )
 }
 fn rect(owner: HWND) -> Result<RECT> {
     unsafe {
@@ -433,8 +493,35 @@ pub fn run(args: &[String]) -> Result<()> {
     let pid = arg("--pid")?.parse::<u32>()?;
     let pipe = arg("--ipc")?;
     let report = PathBuf::from(arg("--report")?);
-    let writer = Arc::new(Mutex::new(connect(&pipe)?));
-    let result = run_inner(pid, &writer, &report, args);
+    let waiting = |stage: &str| {
+        crate::model::atomic_json(
+            &report,
+            &json!({"renderer":"dcomp-d2d","state":"waiting","stage":stage,"pid":pid}),
+        )
+    };
+    let stopped = || {
+        crate::model::atomic_json(
+            &report,
+            &json!({"renderer":"dcomp-d2d","state":"stopped","pid":pid}),
+        )
+    };
+    let Some(player) = PlayerProcess::open(pid)? else {
+        stopped()?;
+        return Ok(());
+    };
+    waiting("ipc")?;
+    let Some(file) = connect_player(&pipe, &player)? else {
+        stopped()?;
+        return Ok(());
+    };
+    let writer = Arc::new(Mutex::new(file));
+    waiting("window")?;
+    let result = run_inner(pid, &writer, &report, args, &player);
+    // Closing a player during startup or rendering is not a renderer failure.
+    if !player.running(Duration::ZERO)? {
+        stopped()?;
+        return Ok(());
+    }
     if let Err(e) = &result {
         let _ = send(
             &writer,
@@ -452,18 +539,29 @@ pub fn run(args: &[String]) -> Result<()> {
     }
     result
 }
-fn run_inner(pid: u32, writer: &Writer, report: &std::path::Path, args: &[String]) -> Result<()> {
+fn run_inner(
+    pid: u32,
+    writer: &Writer,
+    report: &std::path::Path,
+    args: &[String],
+    player: &PlayerProcess,
+) -> Result<()> {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
     }
-    let owner = owner_window(pid)?;
+    let Some(owner) = owner_window(pid, player)? else {
+        return Ok(());
+    };
     let hwnd = overlay_window(owner)?;
     OWNER.store(owner.0 as isize, Ordering::Relaxed);
     OVERLAY.store(hwnd.0 as isize, Ordering::Relaxed);
     let shared = Arc::new(Mutex::new(Shared::default()));
     let pipe = args.windows(2).find(|p| p[0] == "--ipc").unwrap()[1].clone();
-    observe(connect(&pipe)?, shared.clone())?;
+    let Some(observation) = connect_player(&pipe, player)? else {
+        return Ok(());
+    };
+    observe(observation, shared.clone())?;
     let mut renderer: Option<gpu::Renderer> = None;
     let hooks = unsafe {
         [
@@ -902,6 +1000,45 @@ mod tests {
         println!(
             "BASELINE immediate-unpaused position={position:.3} target=5.000 wait=200ms ao=null"
         );
+    }
+    #[test]
+    fn window_wait_outlives_slow_player_startup() {
+        use std::cell::Cell;
+        let elapsed = Cell::new(Duration::ZERO);
+        let found = wait_for_window(
+            |timeout| {
+                elapsed.set(elapsed.get() + timeout);
+                Ok(true)
+            },
+            || (elapsed.get() >= Duration::from_secs(15)).then_some(42),
+        )
+        .unwrap();
+        assert_eq!(found, Some(42));
+        assert!(elapsed.get() >= Duration::from_secs(15));
+    }
+    #[test]
+    fn window_wait_cancels_when_player_exits_without_showing_a_window() {
+        use std::cell::Cell;
+        let elapsed = Cell::new(Duration::ZERO);
+        let found = wait_for_window::<u32>(
+            |timeout| {
+                elapsed.set(elapsed.get() + timeout);
+                Ok(elapsed.get() < Duration::from_millis(300))
+            },
+            || None,
+        )
+        .unwrap();
+        assert_eq!(found, None);
+        assert_eq!(elapsed.get(), Duration::from_millis(300));
+    }
+    #[test]
+    fn window_wait_does_not_attach_after_process_exit() {
+        let found = wait_for_window::<u32>(
+            |_| Ok(false),
+            || panic!("Must not enumerate windows of an exited player"),
+        )
+        .unwrap();
+        assert_eq!(found, None);
     }
     #[test]
     fn viewport_follows_video_letterbox_and_dpi() {
