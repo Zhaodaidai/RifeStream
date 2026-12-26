@@ -446,11 +446,7 @@ impl Viewport {
     }
     fn danmaku_area(self, percent: u32) -> Self {
         let height = self.height * percent.clamp(10, 100) as f32 / 100.;
-        Self {
-            y: self.y + (self.height - height) / 2.,
-            height,
-            ..self
-        }
+        Self { height, ..self }
     }
 }
 fn overlay_window(owner: HWND) -> Result<HWND> {
@@ -1065,9 +1061,7 @@ mod tests {
         {
             let area = viewport.danmaku_area(percent);
             assert_eq!(area.height, expected_height);
-            assert!(
-                (area.y - (viewport.y + (viewport.height - expected_height) / 2.)).abs() < 0.001
-            );
+            assert_eq!(area.y, viewport.y);
             assert_eq!(area.x, viewport.x);
             assert_eq!(area.width, viewport.width);
         }

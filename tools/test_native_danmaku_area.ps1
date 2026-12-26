@@ -1,4 +1,4 @@
-# Silent synthetic GPU regression: area changes must not resize or move a fixed label.
+# Silent synthetic GPU regression: every preset starts at the top without resizing text.
 param([string]$Executable, [string]$Work)
 $ErrorActionPreference='Stop'
 $root=Split-Path -Parent $PSScriptRoot
@@ -31,11 +31,17 @@ $results=@();$mpv=$null;$overlay=$null
 try{
     $data=Join-Path $Work 'data.json'
     $env:RIFE_DANMAKU=Join-Path $Work 'control.json'
-    [IO.File]::WriteAllText($data,'{"settings":{},"entries":[{"time":0,"end":80,"mode":5,"color":16777215,"width":300,"y":336,"text":"Area size regression"}]}',$utf8)
     $pipe='\\.\pipe\rife-area-'+[guid]::NewGuid().ToString('N')
     foreach($area in @(100,75,50,25,10)){
         $capture=Join-Path $Work "area-$area.png"
         $report=Join-Path $Work "area-$area.json"
+        $entries=@(
+            @{time=0;end=80;mode=5;color=16777215;width=300;y=0;text='Area size regression'},
+            # Intentionally invalid lanes must disappear whole, not leak half a row.
+            @{time=0;end=80;mode=5;color=16777215;width=300;y=-12;text='Partial top row'},
+            @{time=0;end=80;mode=4;color=16777215;width=300;y=(720*$area/100-12);text='Partial bottom row'}
+        )
+        [IO.File]::WriteAllText($data,(@{settings=@{};entries=$entries}|ConvertTo-Json -Depth 10),$utf8)
         [IO.File]::WriteAllText($env:RIFE_DANMAKU,(@{revision=$area;session_id='area-test';data_path=$data;state='ready';settings=@{enabled=$true;fontSize=24;area=$area};count=1;scheduled=1}|ConvertTo-Json -Depth 10),$utf8)
         if(-not $mpv){
             $mpv=Start-Process "$native/mpv.exe" -ArgumentList @('--no-config','--load-scripts=no','--vo=gpu-next','--gpu-api=vulkan','--audio=no','--force-window=yes','--geometry=960x540','--pause=yes','--keep-open=yes',"--input-ipc-server=$pipe","--script=$root/native/mpv/danmaku.lua",$media) -PassThru -RedirectStandardOutput (Join-Path $Work 'mpv.stdout') -RedirectStandardError (Join-Path $Work 'mpv.stderr')
@@ -53,6 +59,7 @@ try{
         if(-not $ready -or -not (Test-Path $capture)){throw "No rendered capture for area $area"}
         $overlay.Kill();$overlay.WaitForExit();$overlay=$null
         $bounds=Bounds $capture
+        if([int]($bounds.Split(',')[1]) -gt 10){throw "Area does not start at the top: $area=$bounds"}
         if($results.Count -gt 0 -and $bounds -ne $results[0].bounds){throw "Area changed glyph bounds: $area=$bounds vs 100=$($results[0].bounds)"}
         $results+=@{area=$area;bounds=$bounds;capture=$capture}
     }

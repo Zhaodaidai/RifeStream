@@ -191,7 +191,6 @@ pub fn ass(rows: &[Comment], settings: &Value) -> (String, Vec<Value>) {
         "[Script Info]\nScriptType: v4.00+\nPlayResX: 1280\nPlayResY: 720\nWrapStyle: 2\nScaledBorderAndShadow: yes\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Danmaku,Microsoft YaHei,{font},&H{alpha:02X}FFFFFF,&H{alpha:02X}FFFFFF,&H{alpha:02X}000000,&HFF000000,0,0,0,0,100,100,0,0,1,1.2,0,7,0,0,0,1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
     );
     let area_height = 720. * area / 100.;
-    let area_top = (720. - area_height) / 2.;
     let lanes = (area_height / (font * 1.4)).floor().max(1.) as usize;
     let mut moving = vec![(-1000f64, 0f64, 1f64); lanes];
     let mut fixed_top = vec![0f64; lanes];
@@ -254,9 +253,9 @@ pub fn ass(rows: &[Comment], settings: &Value) -> (String, Vec<Value>) {
         };
         let Some(lane) = lane else { continue };
         let y = if c.mode == 4 {
-            area_top + area_height - font * 1.4 * (lane + 1) as f64
+            area_height - font * 1.4 * (lane + 1) as f64
         } else {
-            area_top + font * 1.4 * lane as f64
+            font * 1.4 * lane as f64
         };
         if c.mode == 1 {
             moving[lane] = (c.time, width, velocity);
@@ -1356,10 +1355,10 @@ mod tests {
             assert!(entries.len() >= previous_count);
             previous_count = entries.len();
             let area_height = 720. * f64::from(area) / 100.;
-            let area_top = (720. - area_height) / 2.;
+            assert_eq!(entries[0]["y"], 0.);
             for entry in &entries {
-                assert!(entry["y"].as_f64().unwrap() >= area_top - 0.001);
-                assert!(entry["y"].as_f64().unwrap() + 24. * 1.4 <= area_top + area_height + 0.001);
+                assert!(entry["y"].as_f64().unwrap() >= -0.001);
+                assert!(entry["y"].as_f64().unwrap() + 24. * 1.4 <= area_height + 0.001);
             }
         }
         for area in [0., 9., 11., 30., 60., 99., 101., 25.5] {
@@ -1367,6 +1366,25 @@ mod tests {
         }
         assert_eq!(settings(&root)["area"], 100);
         fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn display_area_starts_at_top_for_rolling_and_fixed_comments() {
+        for area in AREA_PRESETS {
+            let height = 720. * f64::from(area) / 100.;
+            for mode in [1, 4, 5] {
+                let rows: Vec<Comment> = (0..100).map(|i| Comment {
+                    time: 1., text: format!("row {i}"), mode, color: 0xffffff,
+                }).collect();
+                let (_, entries) = ass(&rows, &json!({"area":area,"fontSize":24}));
+                assert!(!entries.is_empty());
+                let expected_first_y = if mode == 4 { height - 24. * 1.4 } else { 0. };
+                assert!((entries[0]["y"].as_f64().unwrap() - expected_first_y).abs() < 0.001);
+                for entry in entries {
+                    let y = entry["y"].as_f64().unwrap();
+                    assert!(y >= -0.001 && y + 24. * 1.4 <= height + 0.001);
+                }
+            }
+        }
     }
     #[test]
     fn current_settings_round_trip_and_validation() {

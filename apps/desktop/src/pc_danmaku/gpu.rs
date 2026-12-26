@@ -24,6 +24,7 @@ const MAX_LAYOUTS: usize = 1024;
 struct TextLayout {
     commands: ID2D1CommandList,
     width: f32,
+    bounds: D2D_RECT_F,
     touched: u64,
 }
 // Only source time changes between display ticks. Geometry and COM references
@@ -56,6 +57,15 @@ impl Motion {
     fn x(self, source_time: f64) -> f32 {
         self.origin - ((source_time - self.start) * self.velocity) as f32
     }
+}
+// Include a physical-pixel margin for antialias coverage and round the clip
+// inward. Reject the whole row instead of cutting its first/last scanline.
+fn whole_row_fits(y: f32, top: f32, bottom: f32, clip: Viewport) -> bool {
+    y.is_finite()
+        && top.is_finite()
+        && bottom.is_finite()
+        && y + top - 1. >= clip.y.ceil()
+        && y + bottom + 1. <= (clip.y + clip.height).floor()
 }
 struct PreparedLabel {
     commands: ID2D1CommandList,
@@ -263,10 +273,13 @@ impl Renderer {
                 .CreateTextLayout(&text, format, 16384., font * 3.)?;
             let mut metrics = DWRITE_TEXT_METRICS::default();
             layout.GetMetrics(&mut metrics)?;
+            let commands = self.text_commands(&layout, entry.color)?;
+            let bounds = self.context.GetImageLocalBounds(&commands)?;
             self.layouts.insert(
                 index,
                 TextLayout {
-                    commands: self.text_commands(&layout, entry.color)?,
+                    commands,
+                    bounds,
                     width: (metrics.widthIncludingTrailingWhitespace.ceil() + 6.).clamp(1., 16384.),
                     touched: self.tick,
                 },
@@ -332,12 +345,24 @@ impl Renderer {
         self.prepared.clear();
         self.visible.clear();
         self.visible.extend(indices.iter().copied());
+        let clip = viewport.danmaku_area(scene.settings.area);
+        let area_height = 720. * scene.settings.area.clamp(10, 100) as f32 / 100.;
         for &i in indices {
-            self.layout(i, &scene.entries[i], font)?;
+            let entry = &scene.entries[i];
+            // Revisions/stale data may still contain lanes outside the new area.
+            // A fractional lane is never a drawable row, regardless of ink bounds.
+            if entry.y < 0. || entry.y + scene.settings.font_size * 1.4 > area_height + 0.001 {
+                continue;
+            }
+            self.layout(i, entry, font)?;
             if let Some(label) = self.layouts.get(&i) {
+                let motion = Motion::new(entry, label.width, viewport);
+                if !whole_row_fits(motion.y, label.bounds.top, label.bounds.bottom, clip) {
+                    continue;
+                }
                 self.prepared.push(PreparedLabel {
                     commands: label.commands.clone(),
-                    motion: Motion::new(&scene.entries[i], label.width, viewport),
+                    motion,
                 });
             }
         }
@@ -450,6 +475,29 @@ impl Drop for Renderer {
 mod tests {
     use super::*;
     #[test]
+    fn partial_rows_are_rejected_including_outline_and_fractional_clip_edges() {
+        let clip = Viewport {
+            x: 0.,
+            y: 10.25,
+            width: 960.,
+            height: 54.,
+        };
+        assert!(whole_row_fits(11., 2., 27., clip));
+        assert!(whole_row_fits(36., 2., 27., clip));
+        assert!(!whole_row_fits(37., 2., 27., clip));
+        assert!(!whole_row_fits(9., 2., 27., clip));
+        assert!(!whole_row_fits(f32::NAN, 2., 27., clip));
+        for percent in [10, 25, 50, 75, 100] {
+            let area = Viewport {
+                height: 540.,
+                ..clip
+            }
+            .danmaku_area(percent);
+            assert!(whole_row_fits(area.y.ceil(), 2., 27., area));
+            assert!(!whole_row_fits(area.y + area.height - 20., 2., 27., area));
+        }
+    }
+    #[test]
     fn display_area_changes_clip_without_scaling_text_or_scheduled_coordinates() {
         for (width, height, osd) in [
             (1280, 720, serde_json::json!({})),
@@ -466,7 +514,7 @@ mod tests {
                 for area in [10, 25, 50, 75, 100] {
                     let clip = viewport.danmaku_area(area);
                     let area_height = 720. * area as f32 / 100.;
-                    let area_top = (720. - area_height) / 2.;
+                    let area_top = 0.;
                     assert_eq!(viewport.font_pixels(font_size), font);
                     assert!((clip.height - viewport.height * area as f32 / 100.).abs() < 0.001);
                     for mode in [1, 4, 5] {
