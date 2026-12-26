@@ -353,7 +353,7 @@ impl Renderer {
         refresh_layouts: bool,
         capture: Option<&Path>,
     ) -> Result<()> {
-        let font = (scene.settings.font_size * viewport.height / 720.).max(1.);
+        let font = viewport.font_pixels(scene.settings.font_size);
         let font_changed = self.font_key != font.to_bits();
         if font_changed {
             self.invalidate_cache();
@@ -367,12 +367,15 @@ impl Renderer {
         unsafe {
             self.context.BeginDraw();
             self.context.Clear(Some(&D2D1_COLOR_F::default()));
+            // Entry.y already includes area placement in full 720p coordinates.
+            // Restrict drawing without shrinking the font or translating lanes again.
+            let clip = viewport.danmaku_area(scene.settings.area);
             self.context.PushAxisAlignedClip(
                 &D2D_RECT_F {
-                    left: viewport.x,
-                    top: viewport.y,
-                    right: viewport.x + viewport.width,
-                    bottom: viewport.y + viewport.height,
+                    left: clip.x,
+                    top: clip.y,
+                    right: clip.x + clip.width,
+                    bottom: clip.y + clip.height,
                 },
                 D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
             );
@@ -446,6 +449,53 @@ impl Drop for Renderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn display_area_changes_clip_without_scaling_text_or_scheduled_coordinates() {
+        for (width, height, osd) in [
+            (1280, 720, serde_json::json!({})),
+            (1920, 1080, serde_json::json!({})),
+            (
+                2560,
+                1600,
+                serde_json::json!({"w":1280,"h":800,"mt":40,"mb":40}),
+            ),
+        ] {
+            let viewport = Viewport::from_osd(width, height, &osd);
+            for font_size in [12., 24., 36.] {
+                let font = viewport.font_pixels(font_size);
+                for area in [10, 25, 50, 75, 100] {
+                    let clip = viewport.danmaku_area(area);
+                    let area_height = 720. * area as f32 / 100.;
+                    let area_top = (720. - area_height) / 2.;
+                    assert_eq!(viewport.font_pixels(font_size), font);
+                    assert!((clip.height - viewport.height * area as f32 / 100.).abs() < 0.001);
+                    for mode in [1, 4, 5] {
+                        let entry = Entry {
+                            time: 0.,
+                            end: 8.,
+                            text: String::new(),
+                            mode,
+                            color: 0xffffff,
+                            width: 180.,
+                            y: if mode == 4 {
+                                area_top + area_height - font_size * 1.4
+                            } else {
+                                area_top
+                            },
+                        };
+                        let motion = Motion::new(&entry, entry.width, viewport);
+                        let expected_y = viewport.y + entry.y * viewport.height / 720.;
+                        assert!((motion.y - expected_y).abs() < 0.001);
+                        assert!(motion.y >= clip.y - 0.001);
+                        assert!(motion.y + font * 1.4 <= clip.y + clip.height + 0.001);
+                        // Horizontal travel/centering is independent of the vertical area.
+                        let reference = Motion::new(&Entry { y: 0., ..entry }, 180., viewport);
+                        assert_eq!(motion.x(4.), reference.x(4.));
+                    }
+                }
+            }
+        }
+    }
     #[test]
     fn prepared_motion_matches_reference_with_letterbox_and_fixed_modes() {
         for mode in [1, 4, 5] {

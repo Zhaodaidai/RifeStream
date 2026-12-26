@@ -439,6 +439,11 @@ impl Viewport {
             height,
         }
     }
+    // Font and scheduled coordinates always use the full video viewport.
+    // The area setting only changes clipping, never the reference scale.
+    fn font_pixels(self, font_size: f32) -> f32 {
+        (font_size * self.height / 720.).max(1.)
+    }
     fn danmaku_area(self, percent: u32) -> Self {
         let height = self.height * percent.clamp(10, 100) as f32 / 100.;
         Self {
@@ -731,8 +736,7 @@ fn run_inner(
         let r = rect(owner)?;
         let width = (r.right - r.left).max(1) as u32;
         let height = (r.bottom - r.top).max(1) as u32;
-        let viewport =
-            Viewport::from_osd(width, height, &dimensions).danmaku_area(scene.settings.area);
+        let viewport = Viewport::from_osd(width, height, &dimensions);
         if r != last_rect {
             unsafe {
                 SetWindowPos(
