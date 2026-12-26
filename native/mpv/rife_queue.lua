@@ -73,6 +73,17 @@ mp.add_hook('on_load', 50, function()
             local files = type(audio) == 'string' and audio ~= '' and {audio} or {}
             assert(mp.set_property_native('file-local-options/audio-files', files))
             assert(mp.set_property_native('file-local-options/http-header-fields', command.media.headers or {}))
+            -- Native maps avoid loadfile's nested comma/equals parsers. Always
+            -- replace both properties so DASH/HLS options cannot leak to MKV.
+            local input = command.input or {}
+            assert(mp.set_property_native('file-local-options/demuxer-lavf-format', input.format or ''))
+            local demuxer = input.demuxer_options or {}
+            if next(demuxer) then
+                assert(mp.set_property_native('file-local-options/demuxer-lavf-o', demuxer))
+            else
+                -- Lua's empty table is an array node, not an MPV key/value map.
+                assert(mp.set_property('file-local-options/demuxer-lavf-o', ''))
+            end
             local item = command.item
             active_session = command.session
             for name, value in pairs({
@@ -114,12 +125,6 @@ local function apply(command)
     local options = {'start=' .. tostring(command.start),
         'http-proxy=' .. escape(command.media.http_proxy),
         'length=' .. (command.length > 0 and tostring(command.length) or 'none')}
-    -- Explicitly reset the previous file's format when switching DASH -> other media.
-    options[#options+1] = 'demuxer-lavf-format=' .. (command.input_format or '')
-    if command.input_format == 'dash' then
-        options[#options+1] = 'demuxer-lavf-o-append=' .. escape('protocol_whitelist=file,http,https,tcp,tls,crypto')
-    end
-    if command.media.video:find('%.m3u8') then options[#options+1] = 'demuxer-lavf-o-append=' .. escape('http_persistent=0,allowed_extensions=ALL,extension_picky=0') end
     local ok, err = mp.commandv('loadfile', command.media.video, 'replace', '-1', table.concat(options, ','))
     if not ok then pending = nil; mp.msg.error('RIFE queue loadfile failed: ' .. tostring(err)) end
 end

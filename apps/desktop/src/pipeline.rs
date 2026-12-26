@@ -160,17 +160,40 @@ fn rate(s: &str) -> f64 {
     let n = p.next().and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.);
     n / p.next().and_then(|s| s.parse::<f64>().ok()).unwrap_or(1.)
 }
-fn input_format(source: &str) -> &'static str {
-    let dash = match url::Url::parse(source) {
-        Ok(url) if ["http", "https"].contains(&url.scheme()) => {
-            url.path().to_ascii_lowercase().ends_with(".mpd")
-        }
-        _ => Path::new(source)
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("mpd")),
-    };
-    if dash { "dash" } else { "" }
+#[derive(Debug, Serialize)]
+struct MpvInput {
+    format: &'static str,
+    demuxer_options: BTreeMap<&'static str, &'static str>,
 }
+fn mpv_input(source: &str) -> MpvInput {
+    // Inspect only the URL path: signed query parameters are not file extensions.
+    let extension = match url::Url::parse(source) {
+        Ok(url) if ["http", "https"].contains(&url.scheme()) =>
+            Path::new(url.path()).extension().map(|s| s.to_string_lossy().to_ascii_lowercase()),
+        _ => Path::new(source).extension().map(|s| s.to_string_lossy().to_ascii_lowercase()),
+    };
+    match extension.as_deref() {
+        Some("mpd") => MpvInput {
+            format: "dash",
+            demuxer_options: BTreeMap::from([("protocol_whitelist", "file,http,https,tcp,tls,crypto")]),
+        },
+        Some("m3u8") => MpvInput {
+            format: "",
+            demuxer_options: BTreeMap::from([
+                ("http_persistent", "0"), ("allowed_extensions", "ALL"), ("extension_picky", "0"),
+            ]),
+        },
+        _ => MpvInput { format: "", demuxer_options: BTreeMap::new() },
+    }
+}
+impl MpvInput {
+    fn args(&self) -> Vec<String> {
+        let mut args = vec![format!("--demuxer-lavf-format={}", self.format)];
+        args.extend(self.demuxer_options.iter().map(|(k,v)| format!("--demuxer-lavf-o-append={k}={v}")));
+        args
+    }
+}
+fn input_format(source: &str) -> &'static str { mpv_input(source).format }
 pub fn probe(
     root: &Path,
     video: String,
@@ -646,31 +669,9 @@ pub fn start(
             .map(String::from),
         );
     }
-    let format = input_format(&media.video);
-    if !format.is_empty() {
-        args.push(format!("--demuxer-lavf-format={format}"));
-        args.push(
-            "--demuxer-lavf-o-append=protocol_whitelist=file,http,https,tcp,tls,crypto".into(),
-        );
-    }
+    args.extend(mpv_input(&media.video).args());
     if length > 0. {
         args.push(format!("--length={length}"));
-    }
-    if media
-        .video
-        .split('?')
-        .next()
-        .unwrap_or("")
-        .ends_with(".m3u8")
-    {
-        args.extend(
-            [
-                "--demuxer-lavf-o-append=http_persistent=0",
-                "--demuxer-lavf-o-append=allowed_extensions=ALL",
-                "--demuxer-lavf-o-append=extension_picky=0",
-            ]
-            .map(String::from),
-        );
     }
     if !mobile && let Some(audio) = &media.audio {
         args.push(format!("--audio-file={audio}"));
@@ -811,7 +812,7 @@ pub fn start(
             local_control.as_ref().unwrap(),
             &json!({
                 "revision":1,"session":session,"directory":directory,"item":item,"media":media,
-                "start":start,"length":length,"model_path":model,"config_path":config,"fxfg":fxfg,"factor_num":numerator,"factor_den":denominator,
+                "input":mpv_input(&media.video),"start":start,"length":length,"model_path":model,"config_path":config,"fxfg":fxfg,"factor_num":numerator,"factor_den":denominator,
                 "width":w,"height":h,"output_width":ow,"output_height":oh,
                 "progress":crate::model::progress_path(root,&item.id),"target_fps":target,"root":root
             }),
@@ -1035,7 +1036,7 @@ pub fn reload_local(
     atomic_json(
         control,
         &json!({"revision":revision,"session":session,"directory":directory,
-        "item":item,"media":media,"input_format":input_format(&media.video),"start":start,"length":length,"model_path":model,"config_path":config,
+        "item":item,"media":media,"input":mpv_input(&media.video),"start":start,"length":length,"model_path":model,"config_path":config,
         "fxfg":fxfg,"factor_num":numerator,"factor_den":denominator,"width":w,"height":h,
         "output_width":ow,"output_height":oh,"progress":crate::model::progress_path(root,&item.id),
         "target_fps":target,"root":root}),
@@ -1094,6 +1095,24 @@ mod tests {
         );
         assert_eq!(input_format("https://cdn.test/video.m3u8?file=x.mpd"), "");
         assert_eq!(input_format("https://cdn.test/video.mkv"), "");
+    }
+    #[test]
+    fn startup_and_reload_share_structured_demuxer_options() {
+        for source in ["https://cdn.test/video.M3U8?file=.mpd", "C:/media/video.m3u8"] {
+            let input = mpv_input(source);
+            let reload = serde_json::to_value(&input).unwrap();
+            assert_eq!(reload["demuxer_options"]["http_persistent"], "0");
+            assert_eq!(reload["demuxer_options"]["allowed_extensions"], "ALL");
+            assert_eq!(reload["demuxer_options"]["extension_picky"], "0");
+            assert_eq!(input.args().len(), 4);
+            assert!(input.args().contains(&"--demuxer-lavf-o-append=http_persistent=0".into()));
+        }
+        let dash = mpv_input("https://cdn.test/video.mpd?auth=signed");
+        assert_eq!(dash.format, "dash");
+        assert_eq!(dash.demuxer_options["protocol_whitelist"], "file,http,https,tcp,tls,crypto");
+        let plain = mpv_input("https://cdn.test/video.mkv?file=.m3u8");
+        assert!(plain.demuxer_options.is_empty());
+        assert_eq!(plain.format, "");
     }
     #[test]
     fn compressed_transport_has_no_hls() {
