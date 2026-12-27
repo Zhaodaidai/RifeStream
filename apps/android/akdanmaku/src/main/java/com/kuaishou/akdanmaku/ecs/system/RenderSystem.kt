@@ -34,6 +34,7 @@ import androidx.core.graphics.withTranslation
 import com.badlogic.gdx.utils.Pool
 import com.kuaishou.akdanmaku.DanmakuConfig
 import com.kuaishou.akdanmaku.cache.DrawingCache
+import com.kuaishou.akdanmaku.data.DanmakuItemData
 import com.kuaishou.akdanmaku.data.DanmakuItem
 import com.kuaishou.akdanmaku.data.ItemState
 import com.kuaishou.akdanmaku.ecs.DanmakuContext
@@ -69,7 +70,7 @@ internal class RenderSystem(context: DanmakuContext) : DanmakuEntitySystem(conte
   private var pendingDiscardResults = mutableListOf<RenderResult>()
   private var lastAllGeneration = 0
 
-  private var renderResult: RenderResult? = null
+  @Volatile private var renderResult: RenderResult? = null
   private val drawPaint = Paint().apply {
     isAntiAlias = true
   }
@@ -94,47 +95,40 @@ internal class RenderSystem(context: DanmakuContext) : DanmakuEntitySystem(conte
     lastAllGeneration = config.allGeneration
     releaseDiscardResults()
 
-    val newRenderObjects = entities
-      .filter { entity ->
-        val item = entity.dataComponent?.item ?: return@filter false
-        val drawState = item.drawState
-        entity.filter?.filtered == false &&
-          item.state >= ItemState.Measured &&
-          drawState.visibility &&
-          drawState.measureGeneration == config.measureGeneration &&
-          drawState.layoutGeneration == config.layoutGeneration
+    val newRenderObjects = ArrayList<RenderObject>(entities.size())
+    for (entity in entities) {
+      val item = entity.dataComponent?.item ?: continue
+      val drawState = item.drawState
+      if (entity.filter?.filtered != false || item.state < ItemState.Measured ||
+        !drawState.visibility || drawState.measureGeneration != config.measureGeneration ||
+        drawState.layoutGeneration != config.layoutGeneration) continue
+      val cache = drawState.drawingCache
+      val action = entity.action
+      if (listener != null && item.shownGeneration != config.firstShownGeneration) {
+        item.shownGeneration = config.firstShownGeneration
+        callbackHandler.obtainMessage(MSG_DANMAKU_SHOWN, item).sendToTarget()
       }
-      .mapNotNullTo(ArrayList(entities.size())) { entity ->
-        val item = entity.dataComponent?.item ?: return@mapNotNullTo null
-        val drawState = item.drawState
-        val cache = item.drawState.drawingCache
-        val action = entity.action
-        if (listener != null && item.shownGeneration != config.firstShownGeneration) {
-          item.shownGeneration = config.firstShownGeneration
-          callbackHandler.obtainMessage(MSG_DANMAKU_SHOWN, item).sendToTarget()
+      newRenderObjects.add(renderObjectPool.obtain().apply {
+        cache.increaseReference()
+        this.item = item
+        drawingCache = cache
+        transform.reset()
+        if (action != null) {
+          action.toTransformMatrix(transform)
+          transform.postConcat(drawState.transform)
+        } else {
+          transform.set(drawState.transform)
         }
-        renderObjectPool.obtain().apply {
-          cache.increaseReference()
-          this.item = item
-          drawingCache = cache
-          transform.reset()
-          if (action != null) {
-            position.set(action.position)
-            rect.setEmpty()
-            action.toTransformMatrix(transform)
-            alpha = action.alpha
-            transform.postConcat(drawState.transform)
-          } else {
-            transform.set(drawState.transform)
-          }
-          position.set(drawState.positionX, drawState.positionY)
-          rect.set(drawState.rect)
-          if (item.isHolding) {
-            alpha = 1f
-            holding = true
-          }
-        }
-      }
+        position.set(drawState.positionX, drawState.positionY)
+        rect.set(drawState.rect)
+        holding = item.isHolding
+        rolling = !holding && action == null && item.data.mode == DanmakuItemData.DANMAKU_MODE_ROLLING
+        startTimeMs = item.timePosition
+        screenWidth = danmakuDisplayer.width.toFloat()
+        width = drawState.width
+        velocityPxPerMs = if (rolling) drawState.rollingVelocity.get(screenWidth, width, config.rollingDurationMs) else 0.0
+      })
+    }
 
     synchronized(this) {
       renderResult?.let {
@@ -155,16 +149,13 @@ internal class RenderSystem(context: DanmakuContext) : DanmakuEntitySystem(conte
     releaseDiscardResults()
   }
 
+  @Synchronized
   private fun releaseDiscardResults() {
-    val results = synchronized(this) {
-      val results = pendingDiscardResults.toList()
-      pendingDiscardResults.clear()
-      results
+    // Snapshot ownership is held until draw() returns. No temporary copied list.
+    for (result in pendingDiscardResults) {
+      for (obj in result.renderObjects) renderObjectPool.free(obj)
     }
-
-    results.forEach {
-      it.renderObjects.forEach(renderObjectPool::free)
-    }
+    pendingDiscardResults.clear()
   }
 
   private var lastRenderGeneration = -1
@@ -184,6 +175,7 @@ internal class RenderSystem(context: DanmakuContext) : DanmakuEntitySystem(conte
    * 由主线程在 onDraw 时调用
    */
   @MainThread
+  @Synchronized
   fun draw(canvas: Canvas, onRenderReady: () -> Unit) {
     val startTime = SystemClock.elapsedRealtime()
     val interval = startTime - lastDrawTime
@@ -218,12 +210,13 @@ internal class RenderSystem(context: DanmakuContext) : DanmakuEntitySystem(conte
         skipped > 0 -> {
           Log.w(DanmakuEngine.TAG, "[Engine] skipped $skipped frames results")
         }
-        renderGeneration == lastRenderGeneration && !isPaused -> {
+        inDebugMode && renderGeneration == lastRenderGeneration && !isPaused -> {
           Log.w(DanmakuEngine.TAG, "[Engine] render same frame")
         }
       }
     }
     lastRenderGeneration = renderGeneration
+    val presentationTimeMs = timer.presentationTimeMs
     var cacheHitCount = 0
     try {
       var holdingObj: RenderObject? = null
@@ -236,14 +229,12 @@ internal class RenderSystem(context: DanmakuContext) : DanmakuEntitySystem(conte
           holdingObj = renderObj
           return@forEach
         }
-        drawPaint.alpha = (config.alpha * renderObj.alpha * 255).toInt()
-        if (drawRenderObject(canvas, renderObj, displayer, config)) {
+        if (drawRenderObject(canvas, renderObj, displayer, config, presentationTimeMs)) {
           cacheHitCount++
         }
       }
       holdingObj?.let { obj ->
-        drawPaint.alpha = 255
-        if (drawRenderObject(canvas, obj, displayer, config)) {
+        if (drawRenderObject(canvas, obj, displayer, config, presentationTimeMs)) {
           cacheHitCount++
         }
       }
@@ -284,20 +275,26 @@ internal class RenderSystem(context: DanmakuContext) : DanmakuEntitySystem(conte
     canvas: Canvas,
     obj: RenderObject,
     displayer: DanmakuDisplayer,
-    config: DanmakuConfig
+    config: DanmakuConfig,
+    presentationTimeMs: Double
   ): Boolean {
+    val x = if (obj.rolling) {
+      com.kuaishou.akdanmaku.utils.RollingMotion.x(obj.screenWidth, obj.startTimeMs, obj.velocityPxPerMs, presentationTimeMs)
+    } else obj.position.x
+    if (obj.rolling && (presentationTimeMs < obj.startTimeMs || x + obj.width <= 0f)) return false
     return if (obj.drawingCache != DrawingCache.EMPTY_DRAWING_CACHE &&
       obj.drawingCache.get() != null &&
       obj.item.drawState.cacheGeneration == config.cacheGeneration &&
       obj.item.state >= ItemState.Rendered) {
       obj.drawingCache.get()?.bitmap?.let {
         if (it.isRecycled) return false
-        canvas.drawBitmap(it, obj.transform, drawPaint)
+        canvas.withTranslation(x - obj.position.x, 0f) {
+          canvas.drawBitmap(it, obj.transform, drawPaint)
+        }
         true
       } ?: false
     } else {
-      canvas.withTranslation(obj.position.x, obj.position.y) {
-        danmakuContext.renderer.updatePaint(obj.item, displayer, config)
+      canvas.withTranslation(x, obj.position.y) {
         danmakuContext.renderer.draw(obj.item, canvas, displayer, config)
       }
       false
@@ -326,6 +323,8 @@ internal class RenderSystem(context: DanmakuContext) : DanmakuEntitySystem(conte
         rect.setEmpty()
         position.set(0f, 0f)
         transform.reset()
+        rolling = false
+        velocityPxPerMs = 0.0
         alpha = 1f
         holding = false
       }

@@ -38,11 +38,10 @@ internal class RollingLocator : DanmakuRetainer.Locator {
   ) {
     val drawState = item.drawState
     if (item.state >= ItemState.Measured) {
-      val deltaTime = (currentTimeMills - item.timePosition).toFloat()
-      // FIXME optimize constraint pre calculate
-      val x =
-        displayer.width - (deltaTime / config.rollingDurationMs) * (displayer.width + drawState.width)
-      drawState.positionX = x
+      val speed = drawState.rollingVelocity.get(displayer.width.toFloat(), drawState.width, config.rollingDurationMs)
+      drawState.positionX = com.kuaishou.akdanmaku.utils.RollingMotion.x(
+        displayer.width.toFloat(), item.timePosition, speed, currentTimeMills.toDouble()
+      )
       drawState.visibility = true
     } else {
       drawState.visibility = false

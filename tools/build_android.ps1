@@ -10,7 +10,7 @@ if (Test-Path $BundledSdk) { $env:ANDROID_HOME = $BundledSdk; $env:ANDROID_SDK_R
 Push-Location $AndroidRoot
 try {
     $Tasks = @(':app:assembleStandardDebug')
-    if (-not $SkipTests) { $Tasks += ':app:testStandardDebugUnitTest' }
+    if (-not $SkipTests) { $Tasks += ':akdanmaku:testDebugUnitTest', ':app:testStandardDebugUnitTest' }
     & .\gradlew.bat @Tasks --no-daemon --max-workers=2
     if ($LASTEXITCODE -ne 0) { throw 'Android build/tests failed' }
     $Destination = Join-Path $ProjectRoot 'dist\android'

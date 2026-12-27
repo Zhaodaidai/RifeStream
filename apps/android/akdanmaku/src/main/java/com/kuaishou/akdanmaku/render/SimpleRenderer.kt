@@ -48,6 +48,7 @@ open class SimpleRenderer : DanmakuRenderer {
     color = Color.WHITE
     style = Paint.Style.FILL
     isAntiAlias = true
+    isSubpixelText = true
   }
   private val strokePaint = TextPaint().apply {
     textSize = textPaint.textSize
@@ -55,6 +56,7 @@ open class SimpleRenderer : DanmakuRenderer {
     strokeWidth = 3f
     style = Paint.Style.FILL_AND_STROKE
     isAntiAlias = true
+    isSubpixelText = true
   }
   private val debugPaint by lazy {
     Paint().apply {
@@ -68,9 +70,11 @@ open class SimpleRenderer : DanmakuRenderer {
     color = Color.WHITE
     style = Paint.Style.STROKE
     isAntiAlias = true
+    isSubpixelText = true
     strokeWidth = 6f
   }
 
+  @Synchronized
   override fun updatePaint(
     item: DanmakuItem,
     displayer: DanmakuDisplayer,
@@ -88,6 +92,7 @@ open class SimpleRenderer : DanmakuRenderer {
     strokePaint.color = if (textPaint.color == DEFAULT_DARK_COLOR) Color.WHITE else Color.BLACK
   }
 
+  @Synchronized
   override fun measure(
     item: DanmakuItem,
     displayer: DanmakuDisplayer,
@@ -100,6 +105,7 @@ open class SimpleRenderer : DanmakuRenderer {
     return Size(textWidth.roundToInt() + CANVAS_PADDING, textHeight.roundToInt() + CANVAS_PADDING)
   }
 
+  @Synchronized
   override fun draw(
     item: DanmakuItem,
     canvas: Canvas,
@@ -122,14 +128,14 @@ open class SimpleRenderer : DanmakuRenderer {
 
     private const val CANVAS_PADDING: Int = 6
 
-    private val sTextHeightCache: MutableMap<Float, Float> = HashMap()
+    private val sTextHeightCache: MutableMap<Pair<Float, Typeface?>, Float> = java.util.Collections.synchronizedMap(HashMap())
 
     private fun getCacheHeight(paint: Paint): Float {
-      val textSize = paint.textSize
-      return sTextHeightCache[textSize] ?: let {
+      val key = paint.textSize to paint.typeface
+      return sTextHeightCache[key] ?: let {
         val fontMetrics = paint.fontMetrics
         val textHeight = fontMetrics.descent - fontMetrics.ascent + fontMetrics.leading
-        sTextHeightCache[textSize] = textHeight
+        sTextHeightCache[key] = textHeight
         textHeight
       }
     }

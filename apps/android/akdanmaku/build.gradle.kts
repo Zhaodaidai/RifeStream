@@ -10,6 +10,7 @@ android {
   }
 }
 dependencies {
+  testImplementation("junit:junit:4.13.2")
   implementation("com.badlogicgames.gdx:gdx:1.10.0")
   implementation("com.badlogicgames.ashley:ashley:1.7.3")
   implementation("androidx.core:core-ktx:1.17.0")

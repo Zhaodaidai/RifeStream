@@ -35,6 +35,7 @@ import com.kuaishou.akdanmaku.utils.onChange
  * @since 2021-07-16
  */
 internal class DrawState : State() {
+  val rollingVelocity = com.kuaishou.akdanmaku.utils.RollingMotion.Velocity()
   private var rectDirty = false
   internal val rect: RectF = RectF()
     get() {

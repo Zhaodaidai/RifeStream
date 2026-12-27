@@ -23,61 +23,83 @@
 
 package com.kuaishou.akdanmaku.utils
 
-/**
- * ECS 框架的计时器
- */
-class DanmakuTimer {
+/** A monotonic source clock shared by layout and presentation. Small errors slew, never seek. */
+class DanmakuTimer(private val nanoTime: () -> Long = System::nanoTime) {
+  var lastFrameTime = nanoTime()
+    private set
+  private var currentNanoTime = 0.0
+  private var correctionNano = 0.0
 
-  companion object {
-    private fun getSystemTime(): Long {
-      return System.nanoTime()
+  var factor = 1.0f
+    @Synchronized get
+    @Synchronized set(value) {
+      val next = value.takeIf { it.isFinite() && it > 0f } ?: 1f
+      if (field == next) return
+      advance(nanoTime())
+      field = next
+    }
+
+  var paused = true
+    @Synchronized get
+    @Synchronized set(value) {
+      if (field == value) return
+      advance(nanoTime())
+      field = value
+    }
+
+  var deltaTimeSeconds = 0f
+    private set
+
+  val currentTimeMs: Long
+    @Synchronized get() = (currentNanoTime / 1_000_000).toLong()
+
+  /** Sample once per draw; no millisecond quantization in moving glyph positions. */
+  val presentationTimeMs: Double
+    @Synchronized get() {
+      val elapsed = if (paused) 0.0 else (nanoTime() - lastFrameTime).coerceAtLeast(0).toDouble() * factor
+      return (currentNanoTime + elapsed + correctionNano.coerceIn(-elapsed * .02, elapsed * .02)) / 1_000_000
+    }
+
+  @Synchronized
+  fun start(startTimeMs: Long? = null, factor: Float = this.factor) {
+    if (startTimeMs != null) {
+      currentNanoTime = startTimeMs * 1_000_000.0
+      correctionNano = 0.0
+    }
+    lastFrameTime = nanoTime()
+    this.factor = factor
+    paused = false
+    deltaTimeSeconds = 0f
+  }
+
+  /** The caller handles real seeks; this never invalidates layouts or caches. */
+  @Synchronized
+  fun synchronize(positionMs: Long) {
+    advance(nanoTime())
+    correctionNano = positionMs * 1_000_000.0 - currentNanoTime
+  }
+
+  @Synchronized
+  fun step(deltaTimeSeconds: Float? = null) {
+    val now = nanoTime()
+    if (deltaTimeSeconds == null) {
+      advance(now)
+    } else {
+      val elapsed = if (paused) 0.0 else deltaTimeSeconds.coerceAtLeast(0f) * 1_000_000_000.0 * factor
+      val correction = correctionNano.coerceIn(-elapsed * .02, elapsed * .02)
+      currentNanoTime += elapsed + correction
+      correctionNano -= correction
+      this.deltaTimeSeconds = ((elapsed + correction) / 1_000_000_000).toFloat()
+      lastFrameTime = now
     }
   }
 
-  var lastFrameTime = 0L
-    private set
-
-  /**
-   * 时间倍速
-   */
-  var factor = 1.0f
-
-  /**
-   * 是否已暂停
-   */
-  var paused = true
-
-  /**
-   * 距上一次有效 update 的 deltaTime，单位：秒
-   */
-  var deltaTimeSeconds = 0f
-
-  /**
-   * 当前时间戳
-   */
-  val currentTimeMs: Long
-    get() = currentNanoTime / 1_000_000
-
-  private var currentNanoTime = 0L
-
-  fun start(startTimeMs: Long = currentTimeMs, factor: Float = this.factor) {
-    paused = false
-    currentNanoTime = startTimeMs * 1_000_000
-    this.factor = factor
-    lastFrameTime = getSystemTime()
-  }
-
-  fun step(deltaTimeSeconds: Float? = null) {
-    val time = getSystemTime()
-    var deltaNano = if (paused) 0 else
-      (deltaTimeSeconds?.times(1_000_000_000)?.toLong() ?: (time - lastFrameTime))
-    deltaNano = (deltaNano * factor).toLong()
-    currentNanoTime += deltaNano
-    this.deltaTimeSeconds = deltaNano / 1_000_000_000f
-    /*Log.d(
-      "Timer",
-      "deltaTimeSeconds=${this.deltaTimeSeconds}, currentTimeMs=$currentTimeMs, time=$time, lastTime=$lastFrameTime, deltaNano=$deltaNano"
-    )*/
-    lastFrameTime = time
+  private fun advance(now: Long) {
+    val elapsed = if (paused) 0.0 else (now - lastFrameTime).coerceAtLeast(0).toDouble() * factor
+    val correction = correctionNano.coerceIn(-elapsed * .02, elapsed * .02)
+    currentNanoTime += elapsed + correction
+    correctionNano -= correction
+    deltaTimeSeconds = ((elapsed + correction) / 1_000_000_000).toFloat()
+    lastFrameTime = now
   }
 }

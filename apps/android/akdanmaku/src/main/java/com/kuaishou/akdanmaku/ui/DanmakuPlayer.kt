@@ -124,8 +124,6 @@ class DanmakuPlayer(renderer: DanmakuRenderer, dataSource: DataSource? = null) {
     } else {
       // Prepare next frameCallback.
       postFrameCallback()
-      // update entities before system update
-      engine.preAct()
       // Wait for acquiring a permit.
       drawSemaphore.acquire()
     }
@@ -134,6 +132,7 @@ class DanmakuPlayer(renderer: DanmakuRenderer, dataSource: DataSource? = null) {
     }
     startTrace("updateFrame")
     // Do work in actionThread.
+    engine.preAct()
     engine.act()
     // Post invalidate view to force onDraw's call on next frame.
     startTrace("postInvalidate")
@@ -151,8 +150,13 @@ class DanmakuPlayer(renderer: DanmakuRenderer, dataSource: DataSource? = null) {
       engine.step()
     }
     drawSemaphore.tryAcquire()
-    engine.draw(canvas) {
+    try {
+      // Keep the snapshot alive until Canvas has consumed every render object.
+      engine.draw(canvas) { }
+    } finally {
       releaseSemaphore()
+      // Presentation keeps following display vsync even when layout misses a tick.
+      if (started && !isManualStep) danmakuView?.postInvalidateOnAnimation()
     }
   }
 
@@ -256,7 +260,11 @@ class DanmakuPlayer(renderer: DanmakuRenderer, dataSource: DataSource? = null) {
   }
 
   fun getCurrentTimeMs(): Long {
-    return engine.getCurrentTimeMs()
+    return engine.timer.presentationTimeMs.toLong()
+  }
+
+  fun synchronizeTime(positionMs: Long) {
+    engine.timer.synchronize(positionMs)
   }
 
   fun updatePlaySpeed(speed: Float) {

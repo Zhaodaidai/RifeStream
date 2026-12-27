@@ -45,6 +45,12 @@ class RenderObject(
   var transform: Matrix
 ) : Pool.Poolable {
 
+  // Immutable rolling trajectory captured by the layout thread, sampled by Canvas.
+  var rolling = false
+  var startTimeMs = 0L
+  var velocityPxPerMs = 0.0
+  var screenWidth = 0f
+  var width = 0f
   var alpha = 1f
   var holding = false
 

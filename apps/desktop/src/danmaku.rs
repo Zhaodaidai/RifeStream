@@ -539,6 +539,12 @@ fn load(root: &Path, item: &Item, duration: Option<f64>) -> Result<Vec<Comment>>
     } else {
         return auto_bilibili(item);
     };
+    if let Some(cid) = source.strip_prefix("https://comment.bilibili.com/")
+        .and_then(|path| path.strip_suffix(".xml"))
+        .and_then(|id| id.parse::<u64>().ok())
+    {
+        return parse(&bilibili_comment_xml(cid)?);
+    }
     if source.contains("bilibili.com/bangumi/play/") {
         let u = url::Url::parse(&source)?;
         let part = u.path().rsplit('/').next().unwrap_or("");
@@ -606,6 +612,11 @@ fn episode_query(title: &str) -> Option<(String, u32)> {
     } else {
         title
     };
+    let dotted = title.to_ascii_lowercase();
+    if let Some(rest) = dotted.strip_prefix("ace.of.the.diamond.act.s02e") {
+        let episode = rest.split('.').next()?.parse::<u32>().ok()?;
+        return (1..=25).contains(&episode).then(|| ("钻石王牌 Act II 第二季".into(), episode));
+    }
     let name = Path::new(title)
         .file_stem()
         .and_then(|s| s.to_str())
@@ -636,6 +647,17 @@ fn episode_query(title: &str) -> Option<(String, u32)> {
         .split_once(" - S")
         .and_then(|(_, s)| s.split_once('E'))
         .map(|(n, _)| n);
+    let act_ii = series.eq_ignore_ascii_case("Ace of Diamond Act II")
+        || series.eq_ignore_ascii_case("钻石王牌 Act II")
+        || series == "钻石王牌 第三季";
+    if act_ii && matches!(season, None | Some("1" | "01"))
+        || series.eq_ignore_ascii_case("Ace of Diamond") && matches!(season, Some("3" | "03"))
+    {
+        return (1..=52).contains(&episode).then(|| ("钻石王牌 Act II".into(), episode));
+    }
+    if act_ii {
+        return None;
+    }
     let second = series.eq_ignore_ascii_case("Ace of Diamond S2")
         || series.eq_ignore_ascii_case("Ace of Diamond S02")
         || series == "钻石王牌 第二季";
@@ -656,6 +678,22 @@ fn auto_bilibili(item: &Item) -> Result<Vec<Comment>> {
     let Some((title, episode)) = episode_query(&item.title) else {
         return Ok(vec![]);
     };
+    if title == "钻石王牌 Act II 第二季" {
+        // The 2026 sequel is a multipart upload, separate from the 2019 PGC listings.
+        let view: Value = online::client()?
+            .get("https://api.bilibili.com/x/web-interface/view?bvid=BV1abkezzEFJ")
+            .send()?.error_for_status()?.json()?;
+        let part = format!("第{episode}话");
+        let cid = view["data"]["pages"].as_array().context("第四季分集表不可用")?
+            .iter().find(|p| p["page"] == episode && p["part"] == part)
+            .and_then(|p| p["cid"].as_u64()).context("第四季未找到对应分集")?;
+        return parse(&bilibili_comment_xml(cid)?);
+    }
+    // Act II keeps its episode numbers across two separate Bilibili listings.
+    if title == "钻石王牌 Act II" {
+        let id = if episode <= 25 { "26809" } else { "28635" };
+        return bilibili_season_comments(id, episode);
+    }
     if title == "钻石王牌 第二季" && (79..=126).contains(&episode) {
         return bilibili_season_comments("4194", episode);
     }
@@ -1070,7 +1108,7 @@ mod tests {
         .unwrap();
         save_settings(
             &root,
-            json!({"blockedWords":[" r=[剧劇]透 ","spam","SPAM",""]}),
+            json!({"area":100,"blockedWords":[" r=[剧劇]透 ","spam","SPAM",""]}),
         )
         .unwrap();
         assert!(save_settings(&root, json!({"blockedWords":[1]})).is_err());
@@ -1116,7 +1154,7 @@ mod tests {
         .unwrap();
         // Desktop number_input serializes even whole numbers as floating point.
         for (i, size) in [12.0, 36.0, 25.0].into_iter().enumerate() {
-            save_settings(&root, json!({"fontSize":size})).unwrap();
+            save_settings(&root, json!({"area":100,"fontSize":size})).unwrap();
             refresh_tracks(&root, &state).unwrap();
             let revision = i + 2;
             assert_eq!(read_json(&control).unwrap()["revision"], revision);
@@ -1496,6 +1534,59 @@ mod tests {
         let bound = load(Path::new("."), &item, None).unwrap();
         assert!(!auto.is_empty() && !bound.is_empty());
         println!("auto={} bound={}", auto.len(), bound.len());
+    }
+    #[test]
+    fn diamond_act_ii_keeps_episode_numbers() {
+        for n in 0..=53 {
+            let expected = (1..=52).contains(&n).then(|| ("钻石王牌 Act II".into(), n));
+            let name = format!("[Kamigami] Ace of Diamond Act II - {n:02} [1080p x265 Ma10p AAC].mkv");
+            assert_eq!(episode_query(&name), expected);
+            assert_eq!(episode_query(&format!("Ace of Diamond - S03E{n:02}.mkv")), expected);
+        }
+        assert_eq!(episode_query("Ace of Diamond Act II - S02E01.mkv"), None);
+    }
+    #[test]
+    #[ignore = "live Bilibili network"]
+    fn live_diamond_act_ii() {
+        for n in [25, 26, 39] {
+            let mut item = Item::new(
+                "https://example.invalid/video.mkv".into(),
+                Some(format!("[Kamigami] Ace of Diamond Act II - {n} [1080p].mkv")),
+            ).unwrap();
+            let auto = auto_bilibili(&item).unwrap();
+            assert!(!auto.is_empty());
+            println!("episode={n} auto={}", auto.len());
+            if n == 39 {
+                item.danmaku_url = Some("https://www.bilibili.com/bangumi/play/ep284614".into());
+                let bound = load(Path::new("."), &item, None).unwrap();
+                assert!(!bound.is_empty());
+                println!("bound={}", bound.len());
+            }
+        }
+    }
+    #[test]
+    #[ignore = "live Bilibili network"]
+    fn live_diamond_fourth_bound() {
+        let mut item = Item::new("https://example.invalid/video.mkv".into(), None).unwrap();
+        item.danmaku_url = Some("https://comment.bilibili.com/44183980542.xml".into());
+        item.title = "Ace.of.the.Diamond.act.S02E01.1080p.CATCHPLAY+.mkv".into();
+        let auto = auto_bilibili(&item).unwrap();
+        assert!(!auto.is_empty());
+        let root = std::env::temp_dir().join(format!("rife-act2-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let rows = load(&root, &item, None).unwrap();
+        assert!(!rows.is_empty());
+        println!("auto={} bound={}", auto.len(), rows.len());
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn diamond_fourth_season_dotted_titles() {
+        for n in 0..=26 {
+            let title = format!("Ace.of.the.Diamond.act.S02E{n:02}.1080p.CATCHPLAY+.WEB-DL.AAC2.0.H.264-BlackTV.mkv");
+            let expected = (1..=25).contains(&n).then(|| ("钻石王牌 Act II 第二季".into(), n));
+            assert_eq!(episode_query(&title), expected);
+        }
+        assert_eq!(episode_query("Ace.of.the.Diamond.S02E01.mkv"), None);
     }
     #[test]
     fn encoded_filename_decodes_before_episode_matching() {

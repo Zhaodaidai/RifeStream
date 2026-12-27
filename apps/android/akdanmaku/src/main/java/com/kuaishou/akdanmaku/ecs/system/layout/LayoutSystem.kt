@@ -87,52 +87,37 @@ internal class LayoutSystem(
     val currentTimeMills = currentTimeMs
     var needSync = false
 
-    getEntities()
-      .filter { entity ->
-        val filter = entity.filter ?: return@filter false
-        !filter.filtered  // 过滤
+    // One traversal, no filter/onEach intermediate lists on every display tick.
+    for (entity in getEntities()) {
+      if (entity.filter?.filtered != false) continue
+      val item = entity.dataComponent?.item ?: continue
+      if (item.state == ItemState.Measuring) continue
+      val needRemeasure = !item.drawState.isMeasured(config.measureGeneration)
+      if (item.state < ItemState.Measuring || needRemeasure) {
+        item.state = ItemState.Measuring
+        cacheManager.requestMeasure(item, displayer, config)
+        needSync = true
       }
-      .onEach { entity ->
-        val item = entity.dataComponent?.item ?: return@onEach
-        if (item.state == ItemState.Measuring) {
-          return@onEach
-        }
-        val needRemeasure = !item.drawState.isMeasured(config.measureGeneration)
-        if (item.state < ItemState.Measuring || needRemeasure) {
-          if (needRemeasure && item.state >= ItemState.Measuring) {
-            Log.v(DanmakuEngine.TAG, "[Layout] re-measure ${item.data}")
+      if (item.state < ItemState.Measured) continue
+      val drawState = item.drawState
+      val layout = entity.layout ?: createComponent(LayoutComponent::class.java, entity, item) ?: continue
+      if (drawState.layoutGeneration != config.layoutGeneration) {
+        drawState.visibility = false
+        layout.visibility = layouter.preLayout(item, currentTimeMills, displayer, config)
+      }
+      if (layout.visibility) {
+        synchronized(item.state) {
+          if (item.state < ItemState.Rendering) {
+            needSync = true
+            item.state = ItemState.Rendering
+            cacheManager.requestBuildCache(item, displayer, config)
           }
-          item.state = ItemState.Measuring
-          cacheManager.requestMeasure(item, displayer, config)
-          needSync = true
         }
+        layouter.layout(item, currentTimeMills, displayer, config)
+        drawState.layoutGeneration = config.layoutGeneration
       }
-      .filter { entity ->
-        val item = entity.dataComponent?.item ?: return@filter false
-        item.state >= ItemState.Measured
-      }
-      .forEach { entity ->
-        val item = entity.dataComponent?.item ?: return@forEach
-        val drawState = item.drawState
-        val layout = entity.layout ?: createComponent(LayoutComponent::class.java, entity, item) ?: return@forEach
-        val needRelayout = drawState.layoutGeneration != config.layoutGeneration
-        if (needRelayout) {
-          drawState.visibility = false
-          layout.visibility = layouter.preLayout(item, currentTimeMills, displayer, config)
-        }
-        if (layout.visibility) {
-          synchronized(item.state) {
-            if (item.state < ItemState.Rendering) {
-              needSync = true
-              item.state = ItemState.Rendering
-              cacheManager.requestBuildCache(item, displayer, config)
-            }
-          }
-          layouter.layout(item, currentTimeMills, displayer, config)
-          drawState.layoutGeneration = config.layoutGeneration
-        }
-        layout.position.set(drawState.positionX, drawState.positionY)
-      }
+      layout.position.set(drawState.positionX, drawState.positionY)
+    }
     if (isPaused) {
       if (needSync) {
         cacheManager.requestBuildSign()
