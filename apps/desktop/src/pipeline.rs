@@ -562,7 +562,7 @@ pub fn start(
     let mobile = settings.output == "mobile";
     let native = root.join("runtime/mpv-native");
     let (numerator, denominator, fxfg, target) = media.factors(settings)?;
-    let length = if settings.skip_outro {
+    let length = if settings.skip_outro && item.allows_intro_outro_skip() {
         media
             .duration
             .map(|d| (d - settings.outro - start).max(0.))
@@ -1017,7 +1017,7 @@ pub fn reload_local(
     let (w, h) = (ow.div_ceil(64) * 64, oh.div_ceil(64) * 64);
     let model = rife_model(root, &settings.model)?;
     let config = rife_config(root, &settings.model, session)?;
-    let length = if settings.skip_outro {
+    let length = if settings.skip_outro && item.allows_intro_outro_skip() {
         media
             .duration
             .map(|d| (d - settings.outro - start).max(0.))

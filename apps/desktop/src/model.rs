@@ -132,6 +132,10 @@ fn url_kind() -> String {
     "url".into()
 }
 impl Item {
+    pub fn allows_intro_outro_skip(&self) -> bool {
+        crate::sources::provider(&self.source).as_deref() != Some("hongguo")
+    }
+
     pub fn new(source: String, title: Option<String>) -> Result<Self> {
         let source = source.trim().to_string();
         if source.is_empty() {
@@ -331,6 +335,23 @@ mod tests {
             assert!(s.patch(serde_json::json!({"model":name})).is_ok());
         }
     }
+    #[test]
+    fn intro_outro_skip_excludes_only_hongguo() {
+        for (source, allowed) in [
+            ("https://rife-source.invalid/hongguo/episode", false),
+            ("https://rife-source.invalid/sorani/episode", true),
+            ("https://www.bilibili.com/bangumi/play/ep123", true),
+            ("https://example.test/hongguo/episode.mp4", true),
+        ] {
+            let item = Item::new(source.into(), None).unwrap();
+            assert_eq!(item.allows_intro_outro_skip(), allowed, "{source}");
+        }
+        let mut item = Item::new("https://example.test/video.mp4".into(), None).unwrap();
+        item.source = r"C:\videos\episode.mp4".into();
+        item.kind = "file".into();
+        assert!(item.allows_intro_outro_skip());
+    }
+
     #[test]
     fn session_path_validation() {
         assert!(session_id_valid(&"a".repeat(32)));

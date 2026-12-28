@@ -455,7 +455,7 @@ impl Controller {
             .unwrap_or(0.);
         start
             .unwrap_or(saved.max(item.requested_start))
-            .max(if settings.skip_intro {
+            .max(if settings.skip_intro && item.allows_intro_outro_skip() {
                 settings.intro
             } else {
                 0.
@@ -963,7 +963,7 @@ impl Controller {
             };
             (item.clone(), s.playlist.settings.clone())
         };
-        let start = if settings.skip_intro {
+        let start = if settings.skip_intro && item.allows_intro_outro_skip() {
             settings.intro
         } else {
             0.
@@ -1917,6 +1917,27 @@ mod episode_queue_tests {
 #[cfg(test)]
 mod preload_tests {
     use super::*;
+    #[test]
+    fn hongguo_ignores_intro_skip_but_preserves_resume_and_requested_start() {
+        let root = std::env::temp_dir().join(format!("rife-hongguo-start-{}", uuid::Uuid::new_v4()));
+        let c = Controller::open(root.clone()).unwrap();
+        let mut item = Item::new("https://rife-source.invalid/hongguo/episode".into(), None).unwrap();
+        let settings = Settings {
+            skip_intro: true,
+            intro: 90.,
+            skip_outro: true,
+            outro: 90.,
+            ..Settings::default()
+        };
+        assert_eq!(c.item_start(&item, &settings, None), 0.);
+        assert_eq!(c.item_start(&item, &settings, Some(5.)), 5.);
+        atomic_json(&crate::model::progress_path(&root, &item.id), &json!({"position":12.})).unwrap();
+        assert_eq!(c.item_start(&item, &settings, None), 12.);
+        item.requested_start = 20.;
+        assert_eq!(c.item_start(&item, &settings, None), 20.);
+        assert!(settings.skip_intro && settings.skip_outro);
+        fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     fn next_episode_start_uses_playback_rules() {
         let root = std::env::temp_dir().join(format!("rife-next-start-{}", uuid::Uuid::new_v4()));
