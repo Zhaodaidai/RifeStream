@@ -1,3 +1,5 @@
+mod queue;
+
 use crate::design as d;
 use crate::{controller::Controller, model::Settings};
 use cpui::{App, AppControl, IconName, Ui};
@@ -314,6 +316,7 @@ struct Desktop {
     _controller: Arc<Controller>,
     _port: u16,
     source: String,
+    queue_view: queue::QueueView,
     intro_time: String,
     outro_time: String,
     settings: Settings,
@@ -590,6 +593,7 @@ impl Desktop {
             _controller: c,
             _port: port,
             source: String::new(),
+            queue_view: queue::QueueView::default(),
             intro_time: Self::format_duration(settings.intro),
             outro_time: Self::format_duration(settings.outro),
             settings,
@@ -798,158 +802,6 @@ impl Desktop {
             });
         ui.separator();
     }
-    fn queue_width(window_width: f32) -> i32 {
-        if window_width >= 1120. { 280 } else { 184 }
-    }
-    fn clear_menu(ui: &mut Ui<'_>, label: &str) {
-        let trigger = ui
-            .button(label)
-            .ghost()
-            .small()
-            .icon(IconName::Trash)
-            .icon_only()
-            .tooltip("清空播放列表")
-            .response();
-        ui.dropdown_menu(&trigger).children(|ui| {
-            if ui
-                .menu_item("清空播放列表")
-                .icon(IconName::Trash)
-                .danger()
-                .clicked()
-            {
-                ui.open_dialog("clear-playlist");
-            }
-        });
-    }
-    fn queue(&mut self, ui: &mut Ui<'_>, state: &Value) {
-        let queue_width = Self::queue_width(ui.window_size().0);
-        let style = cpui::Style::column()
-            .w(queue_width)
-            .h((ui.window_size().1 - 49.).max(1.))
-            .bg(d::SIDE)
-            .p(10)
-            .gap(10);
-        ui.column().style(style).children(|ui| {
-            let items = state["items"].as_array().map(Vec::as_slice).unwrap_or(&[]);
-            ui.row().w_fill().gap(4).items_center().children(|ui| {
-                if queue_width >= 240 {
-                    ui.icon(IconName::List).size(14).text_color(d::SECONDARY);
-                }
-                ui.text("播放队列").text_size(12).font_semibold();
-                ui.text(items.len()).text_sm().muted();
-                ui.spacer();
-                if d::icon_button(ui, IconName::Plus, "添加媒体") {
-                    ui.open_dialog("add-media");
-                }
-                Self::clear_menu(ui, "队列操作");
-            });
-            ui.separator();
-            match state["next_preload"]["phase"].as_str() {
-                Some("loading") => {
-                    ui.text("正在预缓冲下一集…").text_sm().muted();
-                }
-                Some("ready") => {
-                    let bytes = state["next_preload"]["prefetched_bytes"]
-                        .as_u64()
-                        .unwrap_or(0);
-                    ui.text(if bytes > 0 {
-                        format!("下一集已准备 · 预取 {} KB", bytes.div_ceil(1024))
-                    } else {
-                        "下一集地址已准备".into()
-                    })
-                    .text_sm()
-                    .text_color(d::ACCENT);
-                }
-                Some("failed") => {
-                    ui.text("下一集预缓冲暂不可用，切集时自动重试")
-                        .text_sm()
-                        .muted();
-                }
-                _ => {}
-            }
-            if items.is_empty() {
-                ui.column()
-                    .w_fill()
-                    .py(28)
-                    .gap(10)
-                    .items_center()
-                    .children(|ui| {
-                        ui.icon(IconName::Film).size(28).text_color(d::QUIET);
-                        ui.text("队列暂时为空").text_sm().muted();
-                        if ui
-                            .button("添加文件或链接")
-                            .small()
-                            .icon(IconName::Plus)
-                            .clicked()
-                        {
-                            ui.open_dialog("add-media");
-                        }
-                    });
-                return;
-            }
-            let current_id = state["current_id"].as_str();
-            let mut locate = false;
-            if current_id.is_some() && items.len() > 1 {
-                locate = ui
-                    .button("定位当前项")
-                    .small()
-                    .w_fill()
-                    .tooltip("滚动到当前媒体，不切换播放")
-                    .clicked();
-            }
-            let list = ui
-                .list(items.len())
-                .row_height(58)
-                .h_fill()
-                .show(|ui, index| {
-                    let item = &items[index];
-                    let id = item["id"].as_str().unwrap_or("");
-                    let current = current_id == Some(id);
-                    let (label, series) = queue_title(item);
-                    let (_, row_response) = ui
-                        .row()
-                        .w_fill()
-                        .h(54)
-                        .px(4)
-                        .gap(4)
-                        .items_center()
-                        .bg(if current { d::SELECTED } else { d::SIDE })
-                        .hover(|s| s.bg(if current { d::SELECTED } else { d::PANEL }))
-                        .rounded(8)
-                        .children_with_response(|ui| {
-                            ui.text(format_args!("{:02}", index + 1))
-                                .text_sm()
-                                .text_color(if current { d::ACCENT } else { d::QUIET })
-                                .w(26);
-                            ui.column()
-                                .w(queue_width - 92)
-                                .gap(1)
-                                .items_center()
-                                .children(|ui| {
-                                    ui.text(label).w_fill().truncate();
-                                    if current {
-                                        ui.text("当前媒体").text_sm().text_color(d::ACCENT);
-                                    } else if let Some(series) = series {
-                                        ui.text(series).text_sm().muted().truncate();
-                                    }
-                                });
-                            if d::icon_button(ui, IconName::Trash, "删除队列媒体") {
-                                self.send(Action::Remove(id.into()));
-                            }
-                        });
-                    if row_response.clicked() {
-                        self.send(Action::Play(Some(id.into()), 0));
-                    }
-                });
-            if locate
-                && let Some(index) = items
-                    .iter()
-                    .position(|row| row["id"].as_str() == current_id)
-            {
-                ui.scroll_to_row(&list, index);
-            }
-        });
-    }
     fn title(&self, ui: &mut Ui<'_>, eyebrow: &str, title: &str, description: &str) {
         ui.text(eyebrow)
             .text_sm()
@@ -960,54 +812,13 @@ impl Desktop {
             ui.text(description).muted().line_height(20);
         }
     }
-    fn playlist(&mut self, ui: &mut Ui<'_>, state: &Value) {
+    fn playlist(&mut self, ui: &mut Ui<'_>) {
         ui.row().w_fill().items_center().gap(8).children(|ui| {
             ui.title("播放设置").font_semibold();
             ui.spacer();
             ui.text("自动保存").text_sm().muted();
             Self::clear_menu(ui, "列表操作");
         });
-        let item = &state["current"];
-        let output = if self.settings.output == "mobile" {
-            "手机 APP"
-        } else {
-            "本地 MPV"
-        };
-        ui.row()
-            .w_fill()
-            .items_center()
-            .gap(14)
-            .bg(d::PANEL)
-            .rounded(12)
-            .p(14)
-            .children(|ui| {
-                if item.is_object() {
-                    self.poster(ui, item, 56, 78);
-                } else {
-                    ui.icon(IconName::Film).size(26).text_color(d::ACCENT);
-                }
-                ui.column().w_fill().gap(6).children(|ui| {
-                    ui.row().w_fill().gap(10).items_center().children(|ui| {
-                        ui.text(output).text_sm().text_color(d::ACCENT);
-                        let duration = state["duration"].as_f64().unwrap_or(0.);
-                        if duration > 0. {
-                            let position = state["position"].as_f64().unwrap_or(0.);
-                            ui.text(format!("{} / {}", d::clock(position), d::clock(duration)))
-                                .text_sm()
-                                .muted();
-                        }
-                    });
-                    if item.is_object() {
-                        let (title, series) = queue_title(item);
-                        ui.heading(title).font_semibold().truncate();
-                        if let Some(series) = series {
-                            ui.text(series).muted().truncate();
-                        }
-                    } else {
-                        ui.text("在右侧添加媒体，或从片库选择作品").muted();
-                    }
-                });
-            });
     }
     fn catalog(&mut self, ui: &mut Ui<'_>) {
         let browsing_episodes = self.episode_work.is_some();
@@ -1800,6 +1611,9 @@ impl Desktop {
                     button
                 };
                 if button.clicked() {
+                    if let Some(source) = source {
+                        self.queue_view.request_source(source);
+                    }
                     self.send(Action::PlayEpisodes(episodes.to_vec(), index));
                 }
             }
@@ -2059,13 +1873,46 @@ impl Desktop {
             .rounded(12)
             .bg(d::SIDE)
             .children(|ui| {
-                ui.row().w_fill().items_center().gap(8).children(|ui| {
-                    ui.switch(&mut self.settings.skip_intro, "跳过片头");
-                    Self::skip_duration(ui, &mut self.settings.intro, &mut self.intro_time, "片头");
-                    ui.spacer();
-                    ui.switch(&mut self.settings.skip_outro, "跳过片尾");
-                    Self::skip_duration(ui, &mut self.settings.outro, &mut self.outro_time, "片尾");
-                });
+                if ui.window_size().0 < 1120. {
+                    ui.row().w_fill().items_center().gap(8).children(|ui| {
+                        ui.switch(&mut self.settings.skip_intro, "跳过片头");
+                        ui.spacer();
+                        Self::skip_duration(
+                            ui,
+                            &mut self.settings.intro,
+                            &mut self.intro_time,
+                            "片头",
+                        );
+                    });
+                    ui.row().w_fill().items_center().gap(8).children(|ui| {
+                        ui.switch(&mut self.settings.skip_outro, "跳过片尾");
+                        ui.spacer();
+                        Self::skip_duration(
+                            ui,
+                            &mut self.settings.outro,
+                            &mut self.outro_time,
+                            "片尾",
+                        );
+                    });
+                } else {
+                    ui.row().w_fill().items_center().gap(8).children(|ui| {
+                        ui.switch(&mut self.settings.skip_intro, "跳过片头");
+                        Self::skip_duration(
+                            ui,
+                            &mut self.settings.intro,
+                            &mut self.intro_time,
+                            "片头",
+                        );
+                        ui.spacer();
+                        ui.switch(&mut self.settings.skip_outro, "跳过片尾");
+                        Self::skip_duration(
+                            ui,
+                            &mut self.settings.outro,
+                            &mut self.outro_time,
+                            "片尾",
+                        );
+                    });
+                }
             });
         ui.column()
             .w_fill()
@@ -2291,7 +2138,7 @@ impl App for Desktop {
                                             }
                                             match self.tab {
                                                 0 => {
-                                                    self.playlist(ui, &state);
+                                                    self.playlist(ui);
                                                     self.playback_options(ui);
                                                 }
                                                 1 | 4 | 5 => self.catalog(ui),
@@ -2591,7 +2438,13 @@ mod ui_tests {
             .accessibility()
             .nodes
             .iter()
-            .find(|(_, n)| n.value() == Some(text) && n.role() != cpui::accesskit::Role::Button)
+            .find(|(_, n)| {
+                n.value() == Some(text)
+                    && !matches!(
+                        n.role(),
+                        cpui::accesskit::Role::Button | cpui::accesskit::Role::TextInput
+                    )
+            })
             .and_then(|(_, n)| n.bounds())
             .expect("visible queue text");
         ctx.input.pointer = Some((
@@ -3375,7 +3228,7 @@ mod ui_tests {
                     > 8
             })
             .collect();
-        drop(pixels);
+        let _ = pixels;
         for (index, label) in labels.into_iter().enumerate() {
             assert!(icon_visible[index], "{label} has no visible icon");
             click(&mut ctx, &mut target, &mut app, label);
@@ -3426,6 +3279,225 @@ mod ui_tests {
         drop(app);
         fs_cleanup(&root);
     }
+    fn assert_queue_row_centered(ctx: &Context, app: &Desktop, title: &str) {
+        let nodes = ctx.accessibility().nodes;
+        let title_bounds = nodes
+            .iter()
+            .find(|(_, n)| n.value() == Some(title))
+            .and_then(|(_, n)| n.bounds())
+            .expect("current queue title is visible");
+        let title_y = (title_bounds.y0 + title_bounds.y1) / 2.;
+        let row_bounds = nodes
+            .iter()
+            .filter(|(_, n)| n.label() == Some("删除队列媒体"))
+            .filter_map(|(_, n)| n.bounds())
+            .min_by(|a, b| {
+                let distance = |r: &cpui::accesskit::Rect| ((r.y0 + r.y1) / 2. - title_y).abs();
+                distance(a).total_cmp(&distance(b))
+            })
+            .expect("current queue row action");
+        let viewport = app.queue_view.viewport.expect("queue viewport");
+        let row_center = (row_bounds.y0 + row_bounds.y1) / 2.;
+        let list_center = (viewport.y + viewport.h / 2.) as f64;
+        assert!(
+            (row_center - list_center).abs() <= 2.,
+            "queue row is not centered: row={row_center} list={list_center}"
+        );
+    }
+
+    #[test]
+    fn queue_platform_episode_selection_auto_centers_without_search() {
+        for (provider, tab, width) in [
+            ("hongguo", 4, 800.),
+            ("sorani", 5, 1240.),
+            ("bilibili", 1, 1240.),
+        ] {
+            let root =
+                std::env::temp_dir().join(format!("rife-queue-follow-{}", uuid::Uuid::new_v4()));
+            let mut app = Desktop::new(Arc::new(Controller::open(root.clone()).unwrap()), 10000);
+            let (tx, actions) = mpsc::channel();
+            app.tx = tx;
+            app.tab = tab;
+            app.provider = provider.into();
+            app.episode_work = Some(json!({"title":"测试作品","provider":provider}));
+            let episodes: Vec<_> = (1..=120)
+                .map(|i| {
+                    json!({
+                        "title":format!("第{i}集"), "url":format!("https://example.com/{i}")
+                    })
+                })
+                .collect();
+            *app.results.lock().unwrap() = Arc::new(json!({"items":episodes}));
+            let mut ctx = Context::new(d::theme());
+            let mut target = Offscreen::with_fonts(width, 800., 1., &d::fonts()).unwrap();
+            for _ in 0..4 {
+                ctx.frame(&mut target, &mut app);
+            }
+            click(&mut ctx, &mut target, &mut app, "51-100");
+            click(&mut ctx, &mut target, &mut app, "57");
+            assert!(matches!(
+                actions.try_recv(),
+                Ok(Action::PlayEpisodes(_, 56))
+            ));
+            // Model the worker publishing its newly selected series after the click.
+            let mut state = app._controller.snapshot();
+            state["items"] = json!(
+                (1..=120)
+                    .map(|i| json!({
+                        "id":format!("ep{i}"), "title":format!("测试作品 - 第{i}集"),
+                        "source":format!("https://example.com/{i}"),
+                        "online_work":{"title":"测试作品","provider":provider}
+                    }))
+                    .collect::<Vec<_>>()
+            );
+            state["current_id"] = json!("ep57");
+            state["current"] = state["items"][56].clone();
+            *app.view.lock().unwrap() = Arc::new(state.clone());
+            for _ in 0..6 {
+                ctx.frame(&mut target, &mut app);
+            }
+            assert_queue_row_centered(&ctx, &app, "第57集");
+            assert!(
+                !ctx.accessibility()
+                    .nodes
+                    .iter()
+                    .any(|(_, n)| n.label() == Some("搜索播放队列"))
+            );
+            assert!(
+                actions.try_recv().is_err(),
+                "auto locate must not trigger playback"
+            );
+            ctx.input.pointer = Some((width - 60., 500.));
+            for _ in 0..5 {
+                ctx.input.scroll = 400.;
+                ctx.frame(&mut target, &mut app);
+            }
+            state["position"] = json!(99.);
+            *app.view.lock().unwrap() = Arc::new(state);
+            for _ in 0..4 {
+                ctx.frame(&mut target, &mut app);
+            }
+            assert!(
+                !ctx.accessibility()
+                    .nodes
+                    .iter()
+                    .any(|(_, n)| n.value() == Some("第57集")),
+                "progress updates must preserve manual queue scrolling"
+            );
+            // Reselecting the same episode should locate it again as well.
+            click(&mut ctx, &mut target, &mut app, "57");
+            assert!(matches!(
+                actions.try_recv(),
+                Ok(Action::PlayEpisodes(_, 56))
+            ));
+            for _ in 0..6 {
+                ctx.frame(&mut target, &mut app);
+            }
+            assert_queue_row_centered(&ctx, &app, "第57集");
+            drop(app);
+            fs_cleanup(&root);
+        }
+    }
+    #[test]
+    fn queue_visual_layout_at_compact_and_wide_sizes() {
+        let root = std::env::temp_dir().join(format!("rife-queue-layout-{}", uuid::Uuid::new_v4()));
+        for (width, height) in [(800., 600.), (1000., 700.), (1240., 820.), (1600., 900.)] {
+            let mut app = Desktop::new(Arc::new(Controller::open(root.clone()).unwrap()), 10000);
+            let mut state = app._controller.snapshot();
+            state["items"] = json!(
+                (1..=120)
+                    .map(|i| json!({
+                        "id":format!("ep-{i}"), "title":format!("海边的夏天 - 第{i}集"),
+                        "online_work":{"title":"海边的夏天","provider":"sorani"}
+                    }))
+                    .collect::<Vec<_>>()
+            );
+            state["current_id"] = json!("ep-2");
+            state["current"] = state["items"][1].clone();
+            state["phase"] = json!("ready");
+            state["position"] = json!(386.);
+            state["duration"] = json!(1440.);
+            state["next_preload"]["phase"] = json!("ready");
+            *app.view.lock().unwrap() = Arc::new(state);
+            let mut ctx = Context::new(d::theme());
+            let mut target = Offscreen::with_fonts(width, height, 1., &d::fonts()).unwrap();
+            for _ in 0..3 {
+                ctx.frame(&mut target, &mut app);
+            }
+            // Playback metadata belongs only to the queue, not the settings page.
+            assert_eq!(
+                ctx.accessibility()
+                    .nodes
+                    .iter()
+                    .filter(|(_, n)| n.value() == Some("海边的夏天 - 第2集"))
+                    .count(),
+                1,
+                "current-media summary must appear only in the queue"
+            );
+            assert_eq!(
+                ctx.accessibility()
+                    .nodes
+                    .iter()
+                    .filter(|(_, n)| n.value() == Some("第2集"))
+                    .count(),
+                1,
+                "episode title must appear only in the queue list"
+            );
+            assert!(
+                !ctx.accessibility()
+                    .nodes
+                    .iter()
+                    .any(|(_, n)| n.value() == Some("00:06:26 / 00:24:00")),
+                "settings page must not duplicate the playback progress"
+            );
+            for text in [
+                "播放队列",
+                "海边的夏天 - 第2集",
+                "第1集",
+                "第2集",
+                "下一集已准备就绪",
+            ] {
+                let nodes = ctx.accessibility().nodes;
+                let bounds = nodes
+                    .iter()
+                    .find(|(_, n)| n.value() == Some(text))
+                    .and_then(|(_, n)| n.bounds())
+                    .unwrap_or_else(|| panic!("missing {text} at {width}"));
+                assert!(
+                    bounds.x0 >= (width - Desktop::queue_width(width) as f32) as f64,
+                    "queue escaped its panel: {text} at {width}: {bounds:?}"
+                );
+                assert!(
+                    bounds.x1 <= width as f64 && bounds.y0 >= 49. && bounds.y1 <= height as f64,
+                    "queue clipped: {text} at {width}: {bounds:?}"
+                );
+            }
+            if let Some(dir) = std::env::var_os("RIFE_QUEUE_SCREENSHOT_DIR") {
+                let pixels = target.snapshot();
+                let path =
+                    std::path::PathBuf::from(dir).join(format!("queue-redesign-{width}.png"));
+                let mut encoder = png::Encoder::new(
+                    std::fs::File::create(path).unwrap(),
+                    pixels.width,
+                    pixels.height,
+                );
+                encoder.set_color(png::ColorType::Rgba);
+                encoder.set_depth(png::BitDepth::Eight);
+                let bytes: Vec<u8> = pixels
+                    .pixels
+                    .iter()
+                    .flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8, (p >> 24) as u8])
+                    .collect();
+                encoder
+                    .write_header()
+                    .unwrap()
+                    .write_image_data(&bytes)
+                    .unwrap();
+            }
+            drop(app);
+        }
+        fs_cleanup(&root);
+    }
     #[test]
     fn queue_locate_keeps_playback_and_targets_correct_episode() {
         let root = std::env::temp_dir().join(format!("rife-locate-{}", uuid::Uuid::new_v4()));
@@ -3453,6 +3525,12 @@ mod ui_tests {
         }
         assert!(events.try_recv().is_err(), "unexpected event before locate");
         let title = "第 117 集";
+        assert_queue_row_centered(&ctx, &app, title);
+        ctx.input.pointer = Some((750., 420.));
+        for _ in 0..5 {
+            ctx.input.scroll = -400.;
+            ctx.frame(&mut target, &mut app);
+        }
         assert!(
             !ctx.accessibility()
                 .nodes
@@ -3467,6 +3545,7 @@ mod ui_tests {
             events.try_recv().is_err(),
             "locate triggered a playback action"
         );
+        assert_queue_row_centered(&ctx, &app, title);
         click_queue_text(&mut ctx, &mut target, &mut app, title);
         assert!(matches!(events.try_recv().unwrap(), Action::Play(Some(id), 0) if id == "item117"));
         drop(app);
@@ -3549,11 +3628,15 @@ mod ui_tests {
                 }
                 let header = queue_rect(&ctx).unwrap();
                 assert!((header.y0 - after.unwrap().y0).abs() < 1.);
-                assert!(
-                    !ctx.accessibility()
+                // The pinned current-media card still names item 1; its list row must scroll away.
+                assert_eq!(
+                    ctx.accessibility()
                         .nodes
                         .iter()
-                        .any(|(_, n)| n.value() == Some("queue-1.mp4"))
+                        .filter(|(_, n)| n.value() == Some("queue-1.mp4"))
+                        .count(),
+                    1,
+                    "first queue row did not scroll away"
                 );
                 let content_after = ctx
                     .accessibility()

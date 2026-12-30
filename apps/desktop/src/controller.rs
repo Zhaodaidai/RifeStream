@@ -89,6 +89,11 @@ fn track_ttl(video: &str, audio: Option<&str>, now: u64) -> Duration {
     Duration::from_secs(seconds.min(3600))
 }
 
+fn progress_completed(progress: &Value) -> bool {
+    progress["completed"] == true || progress["duration"].as_f64()
+        .filter(|d| d.is_finite() && *d > 0.)
+        .is_some_and(|d| progress["position"].as_f64().is_some_and(|p| p.is_finite() && p >= d))
+}
 fn preload_due(position: f64, duration: f64, paused: bool, buffering: bool) -> bool {
     position.is_finite()
         && duration.is_finite()
@@ -432,6 +437,8 @@ impl Controller {
                 s.playlist.current_id.as_deref() == Some(item.id.as_str())
                     && s.active_output == s.playlist.settings.output
                     && matches!(s.phase.as_str(), "ready" | "preparing")
+                    && !read_json(&crate::model::progress_path(&self.root, &item.id))
+                        .is_some_and(|v| progress_completed(&v))
             };
             if same {
                 let mut running = self.running.lock().unwrap();
@@ -451,7 +458,9 @@ impl Controller {
     }
     fn item_start(&self, item: &Item, settings: &Settings, start: Option<f64>) -> f64 {
         let saved = read_json(&crate::model::progress_path(&self.root, &item.id))
+            .filter(|v| !progress_completed(v))
             .and_then(|v| v["position"].as_f64())
+            .filter(|p| p.is_finite() && *p >= 0.)
             .unwrap_or(0.);
         start
             .unwrap_or(saved.max(item.requested_start))
@@ -1197,12 +1206,13 @@ impl Controller {
                 || p.generation != sample.generation
                 || p.position != position
         });
+        let completed = s.duration.is_some_and(|d| d.is_finite() && d > 0. && position >= d);
         if moved && let Some(item) = s.playlist.current() {
             atomic_json(
                 &crate::model::progress_path(&self.root, &item.id),
                 &json!({
-                    "position":position,"duration":s.duration,"session_id":s.session,"title":item.title,
-                    "official_url":item.source,"online_work":item.online_work,"completed":false
+                    "position":if completed { 0. } else { position },"duration":s.duration,"session_id":s.session,"title":item.title,
+                    "official_url":item.source,"online_work":item.online_work,"completed":completed
                 }),
             )?;
         }
@@ -1917,6 +1927,63 @@ mod episode_queue_tests {
 #[cfg(test)]
 mod preload_tests {
     use super::*;
+    #[test]
+    fn completed_episodes_restart_but_unfinished_episodes_resume() {
+        let root = std::env::temp_dir().join(format!("rife-completed-start-{}", uuid::Uuid::new_v4()));
+        let c = Controller::open(root.clone()).unwrap();
+        let item = Item::new("https://test.invalid/episode.mp4".into(), None).unwrap();
+        let path = crate::model::progress_path(&root, &item.id);
+        let mut settings = Settings::default();
+        for record in [
+            json!({"position":899.5,"duration":900.,"completed":true}),
+            json!({"position":900.,"duration":900.}),
+            json!({"position":901.,"duration":900.}),
+            json!({"position":0.,"duration":900.,"completed":true})
+        ] {
+            atomic_json(&path, &record).unwrap();
+            assert_eq!(c.item_start(&item, &settings, None), 0.);
+            settings.skip_intro = true;
+            settings.intro = 15.;
+            assert_eq!(c.item_start(&item, &settings, None), 15.);
+            assert_eq!(c.item_start(&item, &settings, Some(120.)), 120.);
+            settings.skip_intro = false;
+        }
+        atomic_json(&path, &json!({"position":450.,"duration":900.,"completed":false})).unwrap();
+        assert_eq!(c.item_start(&item, &settings, None), 450.);
+        atomic_json(&path, &json!({"position":450.})).unwrap();
+        assert_eq!(c.item_start(&item, &settings, None), 450.);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn phone_completion_clears_saved_clock_but_preserves_live_clock_and_history() {
+        let root = std::env::temp_dir().join(format!("rife-mobile-completed-{}", uuid::Uuid::new_v4()));
+        let c = Controller::open(root.clone()).unwrap();
+        let item = c.add(vec!["https://test.invalid/episode.mp4".into()], vec![Some("测试剧集".into())]).unwrap().remove(0);
+        {
+            let mut s = c.state.lock().unwrap();
+            s.session = Some("complete-session".into());
+            s.playlist.play_generation = 1;
+            s.active_output = "mobile".into();
+            s.duration = Some(900.);
+        }
+        let report = |position| json!({"session_id":"complete-session","playback_id":1,"position":position,"paused":true});
+        c.mobile_progress(report(450.)).unwrap();
+        assert_eq!(c.item_start(&item, &Settings::default(), None), 450.);
+        c.mobile_progress(report(900.)).unwrap();
+        let path = crate::model::progress_path(&root, &item.id);
+        let saved = read_json(&path).unwrap();
+        assert_eq!(saved["position"], 0.);
+        assert_eq!(saved["completed"], true);
+        assert_eq!(c.snapshot()["position"], 900.);
+        assert_eq!(c.item_start(&item, &Settings::default(), None), 0.);
+        assert_eq!(crate::history::history(&root).unwrap()["items"][0]["completed"], true);
+        // An actual backward seek is a new unfinished viewing position.
+        c.mobile_progress(report(40.)).unwrap();
+        assert_eq!(read_json(&path).unwrap()["completed"], false);
+        assert_eq!(c.item_start(&item, &Settings::default(), None), 40.);
+        fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     fn hongguo_ignores_intro_skip_but_preserves_resume_and_requested_start() {
         let root = std::env::temp_dir().join(format!("rife-hongguo-start-{}", uuid::Uuid::new_v4()));

@@ -9,6 +9,7 @@ local last_saved
 local last_status
 local confirmed_position
 local seek_pending = false
+local playback_completed = false
 mp.enable_messages('error')
 mp.register_event('log-message', function(event)
     if (event.prefix and event.prefix:find('rife-cuda', 1, true)) or
@@ -38,7 +39,7 @@ end
 local function save_progress(position, completed)
     if not progress_path or position == nil or (position == last_saved and not completed) then return end
     metadata.session_id = session
-    metadata.position = position
+    metadata.position = completed and 0 or position
     local duration = mp.get_property_number('duration')
     if duration and duration > 0 and duration < math.huge then metadata.duration = duration end
     metadata.completed = completed == true
@@ -54,7 +55,7 @@ local function update()
     local buffering = mp.get_property_bool('paused-for-cache', false)
     -- time-pos can expose the requested seek time or a temporary zero while the
     -- demuxer waits for an uncached range. Commit only a restarted playback clock.
-    if playing and not seeking and not buffering then
+    if playing and not playback_completed and not seeking and not buffering then
         local position = mp.get_property_number('playback-time') or mp.get_property_number('time-pos')
         if position and position == position and position >= 0 and position < math.huge then
             confirmed_position = position
@@ -70,6 +71,7 @@ local function update()
         paused = paused,
         seeking = seeking,
         buffering = buffering,
+        completed = playback_completed,
         hwdec = mp.get_property('hwdec-current'),
         danmaku = mp.get_property_native('user-data/rife-danmaku'),
     }
@@ -91,6 +93,7 @@ mp.register_script_message('rife-set-context', function(text)
     path, session, progress_path, metadata = context.status, context.session, context.progress, context.metadata or {}
     playing = false
     seek_pending = false
+    playback_completed = false
     confirmed_position = nil
     last_saved = nil
     last_status = nil
@@ -98,6 +101,7 @@ end)
 mp.register_event('start-file', function()
     playing = false
     seek_pending = false
+    playback_completed = false
     confirmed_position = nil
     last_saved = nil
     last_status = nil
@@ -117,15 +121,26 @@ mp.register_event('file-loaded', function()
     update()
 end)
 mp.register_event('playback-restart', function()
+    playback_completed = false
     playing = true
     seek_pending = false
     update()
     sync_timer()
 end)
+local function complete_playback()
+    if not playing or playback_completed or seek_pending or
+       mp.get_property_bool('seeking', false) or
+       mp.get_property_native('user-data/rife-seek-recovery') == true then return end
+    save_progress(confirmed_position or last_saved or 0, true)
+    playback_completed = true
+    update()
+end
+-- With keep-open, EOF leaves the final frame visible without an end-file event.
+mp.observe_property('eof-reached', 'bool', function(_, value)
+    if value then complete_playback() end
+end)
 mp.register_event('end-file', function(event)
-    if playing and not seek_pending and
-       mp.get_property_native('user-data/rife-seek-recovery') ~= true and
-       event.reason == 'eof' then save_progress(last_saved or 0, true) end
+    if event.reason == 'eof' then complete_playback() end
     playing = false
     timer:kill()
     last_saved = nil
@@ -135,7 +150,7 @@ mp.observe_property('pause', 'bool', function()
 end)
 mp.observe_property('user-data/rife-danmaku', 'native', update)
 mp.register_event('shutdown', function()
-    if playing then save_progress(confirmed_position) end
+    if playing and not playback_completed then save_progress(confirmed_position) end
     if path then
         os.remove(path)
         os.remove(path .. '.tmp')

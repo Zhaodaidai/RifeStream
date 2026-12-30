@@ -22,7 +22,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Native RIFE adapter configure failed.' }
 if ($LASTEXITCODE -ne 0) { throw 'Native RIFE adapter build failed.' }
 Copy-Item -LiteralPath "$BuildRoot\rife-aji-build\rife_cuda.dll" -Destination $Output -Force
 $Fx = Join-Path $Root 'native\vendor\frayxel'
-if ((Get-FileHash "$Fx\frayxel_gpu.dll").Hash -ne '018E966A8729FE1CC46AC7916ED881376CDC1E9B3E4B670BE9AA8AC76B02E40D') { throw 'Unexpected Frayxel SDK DLL.' }
+if ((Get-FileHash "$Fx\frayxel_gpu.dll").Hash -ne '99227BF65BFCF7D99E8F84C0AEB5D6A8A44CC002CE90A3F0B76C348B35568DBF') { throw 'Unexpected Frayxel SDK DLL.' }
 Copy-Item "$Fx\frayxel_gpu.dll" $Output -Force
 Copy-Item "$Fx\LICENSE" "$Output\Frayxel-LICENSE.txt" -Force
 Copy-Item "$Fx\SOURCE.txt" "$Output\Frayxel-SOURCE.txt" -Force

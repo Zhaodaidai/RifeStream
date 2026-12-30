@@ -2,6 +2,10 @@
 use cpui::{Color, FontSet, FontSpec, IconName, Options, Style, Theme, Ui};
 pub const BG: Color = Color::hex(0x0a101a);
 pub const SIDE: Color = Color::hex(0x101927);
+// Queue surfaces stay quieter than content panels, with a raised now-playing card.
+pub const QUEUE: Color = Color::hex(0x0d1622);
+pub const QUEUE_CARD: Color = Color::hex(0x142536);
+pub const QUEUE_ACTIVE_HOVER: Color = Color::hex(0x245363);
 pub const PANEL: Color = Color::hex(0x172438);
 pub const HOVER: Color = Color::hex(0x20344a);
 pub const SELECTED: Color = Color::hex(0x1c4050);

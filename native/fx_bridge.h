@@ -50,8 +50,10 @@ struct FxBridge {
         dll=LoadLibraryExW(path.c_str(),nullptr,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
         auto get=dll ? reinterpret_cast<FxRtGetApi11Fn>(GetProcAddress(dll,"fxGetRealtimeApiD3D11")) : nullptr;
         api.structSize=sizeof(api);
-        if (!get || get(FXRT_ABI_V1,&api)!=FXRT_OK || api.abiVersion!=FXRT_ABI_V1)
-            throw std::runtime_error("Cannot load Frayxel D3D11 V1 SDK");
+        if (!get || get(FXRT_ABI_V2,&api)!=FXRT_OK || api.abiVersion!=FXRT_ABI_V2 ||
+            api.structSize<sizeof(api) || !api.getCaps || !api.create || !api.queryFormat ||
+            !api.submit || !api.reset || !api.destroy || !api.lastError)
+            throw std::runtime_error("Cannot load Frayxel D3D11 V2 SDK");
         CUdevice gpu; checked(cuCtxGetDevice(&gpu));
         ComPtr<IDXGIFactory1> factory;
         dxcheck(CreateDXGIFactory1(IID_PPV_ARGS(&factory)));
@@ -64,6 +66,10 @@ struct FxBridge {
                 D3D11_SDK_VERSION,&dev,nullptr,&dc));
             break;
         }
+        FxRtCaps11 device_caps{}; device_caps.structSize=sizeof(device_caps);
+        if (api.getCaps(dev.Get(),&device_caps)!=FXRT_OK || !(device_caps.flags & FXRT_CAP_FLOW) ||
+            device_caps.maxFlowMultiplier<static_cast<uint32_t>(n))
+            throw std::runtime_error("FXFG multiplier unavailable on this GPU");
         FxRtConfig11 cfg{}; cfg.structSize=sizeof(cfg); cfg.algorithm=FXRT_FLOW; cfg.shaderVariant=FXRT_STANDARD;
         if (api.create(dev.Get(),&cfg,&session)!=FXRT_OK) throw std::runtime_error(api.lastError());
         depth=f.bit_depth;

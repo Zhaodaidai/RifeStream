@@ -1,5 +1,10 @@
-Frayxel v0.7.0-dev19 D3D11 Windows x64, unmodified SDK DLL and headers.
-License: Mozilla Public License 2.0 (see LICENSE).
+Frayxel v0.9.1 Windows x64, locally built D3D11 DLL and unmodified headers (ABI V2).
+License: MIT (see LICENSE).
 Source: https://github.com/shiquc/Frayxel-Frame-Generation
-Package: packages/Frayxel-SDK-0.7.0-dev19-D3D11-win64.zip
-SHA256: 10f85bd6a788ce3172c2ee04fe52d1903dd056636e879170cd23b19a3709303e
+Commit: 95fecdcc826d6d46037a4f56fc64ea6f2c8f5886
+This is a pinned source build, not an upstream Windows release package.
+Compiler: LLVM-MinGW clang 23.1.8 (llvm-mingw-20261215-ucrt-x86_64).
+Build: CMake Release, default FRAYXEL_AUTO_PAN=ON, embedded shaders, static C++ runtime.
+Reproduction: tools/build_frayxel.ps1 (build only; does not replace vendored files).
+DLL SHA256: 99227bf65bfcf7d99e8f84c0aeb5d6a8a44cc002ce90a3f0b76c348b35568dbf
+The DLL is renamed from the MinGW output libfrayxel_gpu.dll to frayxel_gpu.dll.
